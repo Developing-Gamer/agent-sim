@@ -39,8 +39,9 @@ enum Command {
     /// --device, adds another phone.
     Setup {
         /// fast: drawn at 2x with Reduce Transparency and Reduce Motion (scrolls faster). high: the model's own 3x
-        /// and every visual effect, as Apple's simulator shows it.
-        #[arg(long, default_value = "fast", value_parser = ["fast", "high"])]
+        /// and every visual effect, as Apple's simulator shows it. compact: fast's effects drawn at 1x, a quarter of
+        /// the pixels, for many phones animating at once.
+        #[arg(long, default_value = "fast", value_parser = ["fast", "high", "compact"])]
         fidelity: String,
         /// Device model, e.g. "iPhone 17 Pro" (`x86sim device models` lists them).
         #[arg(long)]

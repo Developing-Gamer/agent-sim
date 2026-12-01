@@ -45,6 +45,7 @@ From a checkout instead: `cargo build --release`, then `scripts/setup-vm.sh` and
 
 `agent-sim setup --fidelity high --device hifi` adds a phone that looks exactly like Apple's simulator (3x, every
 blur and animation) for screenshots; the default draws at 2x with reduced effects and scrolls twice as fast.
+`--fidelity compact` draws at 1x for pools of many phones that animate at once (six at 27 fps on one 8-vCPU VM).
 
 ## Use it from an agent
 

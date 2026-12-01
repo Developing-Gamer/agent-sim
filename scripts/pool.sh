@@ -7,8 +7,9 @@
 #   scripts/pool.sh status        each phone: running or not, held or free
 #   scripts/pool.sh down          stop every pool phone
 #
-# A new phone is prepared like the first (scripts/setup-vm.sh with DEVICE set), which reuses the runtime and its
-# pre-translated code: about a minute each. With two or more, phones share memory through KSM (pool.sh turns it on,
+# The first phone is prepared by scripts/setup-vm.sh (as a phone named base-pool, which never boots again); the others
+# are copies of it (x86sim clone: about 15 s each instead of a minute or more). AGENT_SIM_POOL_CLONE=0 prepares each
+# phone with setup-vm.sh instead. With two or more, phones share memory through KSM (pool.sh turns it on,
 # which needs root: sudo asks on a terminal, and without one a cached sudo is used or KSM is skipped with a note;
 # AGENT_SIM_KSM=0 leaves it off); see docs/BENCHMARKS.md for how many fit.
 # Everything phone.sh reads from the environment (LP_NUM_THREADS, AGENT_SIM_EXTRA_JOBS...) applies to each phone.
@@ -22,6 +23,35 @@ export DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTI
 mkdir -p "$HELD"
 
 phones() { for d in "$DATA"/var/device-a64-pool*; do [ -d "$d" ] && echo "${d##*/device-a64-}"; done | sort -V; }
+# x86Sim's launcher, as phone.sh finds it
+x86sim() {
+	local root=${AGENT_SIM_HOME:-$HOME/.local/share/agent-sim} v=${X86SIM_VERSION:-}
+	if [ -z "$v" ]; then
+		v=0.8.1
+		[ -x "$root/x86sim-$v/AppRun" ] ||
+			v=$(find "$root" -maxdepth 2 -path "$root/x86sim-*/AppRun" 2>/dev/null | sed 's|.*/x86sim-||; s|/AppRun$||' | sort -V | tail -1)
+	fi
+	echo "$root/x86sim-$v/AppRun"
+}
+# Phone $1, made as a copy of the base phone (prepared first, once)
+clone_phone() {
+	local base=base-pool d=$1 x
+	x=$(x86sim)
+	if [ ! -e "$DATA/var/device-a64-$base/.agent-sim-granted" ]; then
+		echo "pool.sh: preparing the base phone"
+		DEVICE=$base "$HERE/setup-vm.sh" >"$HELD/$base.setup.log" 2>&1 ||
+			{ echo "pool.sh: preparing the base phone failed; see $HELD/$base.setup.log" >&2; exit 1; }
+	fi
+	if [ ! -d "$DATA/var/device-a64-$d" ]; then
+		"$HERE/phone.sh" stop "$base" >/dev/null 2>&1 || true
+		(cd "$DATA" && "$x" x86sim clone "$base" "$d" >/dev/null) ||
+			{ echo "pool.sh: cloning $base to $d failed" >&2; exit 1; }
+	fi
+	# what setup-vm.sh records about a prepared phone
+	for m in "$DATA/var/device-a64-$base"/.agent-sim-*; do
+		[ -e "$m" ] && cp -p "$m" "$DATA/var/device-a64-$d/"
+	done
+}
 running() { [ "$("$HERE/phone.sh" status "$1")" = active ]; }
 
 case ${1:-} in
@@ -45,8 +75,12 @@ up)
 		d=pool$i
 		if [ ! -e "$DATA/var/device-a64-$d/.agent-sim-granted" ]; then
 			echo "pool.sh: preparing $d"
-			DEVICE=$d "$HERE/setup-vm.sh" >"$HELD/$d.setup.log" 2>&1 ||
-				{ echo "pool.sh: preparing $d failed; see $HELD/$d.setup.log" >&2; exit 1; }
+			if [ "${AGENT_SIM_POOL_CLONE:-1}" = 1 ]; then
+				clone_phone "$d"
+			else
+				DEVICE=$d "$HERE/setup-vm.sh" >"$HELD/$d.setup.log" 2>&1 ||
+					{ echo "pool.sh: preparing $d failed; see $HELD/$d.setup.log" >&2; exit 1; }
+			fi
 		fi
 		running "$d" && continue
 		"$HERE/phone.sh" start "$d" >/dev/null

@@ -14,7 +14,8 @@
 #                             Settings row icon and left them gray)
 #   LP_NUM_THREADS            lavapipe's threads: two fewer than the CPUs, 2 to 6
 #   A64_JOBS=slim             x86Sim's smaller list of background services
-#   AGENT_SIM_SERVICES=apps   which services to add to that list (see APPS_JOBS below; =lean for the minimum)
+#   AGENT_SIM_SERVICES=apps   which services to add to that list (see APPS_JOBS below; =lean for what the built-in apps
+#                             need, =min for sleepd alone: Safari and the Settings app open, Photos and Wallet do not)
 #   AGENT_SIM_EXTRA_JOBS      launchd labels to run on top of that list instead (space-separated). The lean set adds back
 #                             what slim leaves out but the phone needs: sleepd (without it SpringBoard retries
 #                             reaching it about 780 times a second and keeps more than a core busy at rest), and the
@@ -32,6 +33,8 @@ set -Eeuo pipefail
 # System/Library/LaunchDaemons in the phone's Darling prefix, and Darling's launchd loads no system daemon from a folder
 # others can write. Under a umask of 0002 (Ubuntu's default for a user with their own group) the phone then never drew
 # a frame. The phone's systemd unit gets the same umask below (it takes the user manager's, not this shell's).
+# x86Sim 0.7.5 and later write those folders correctly under umask 002 themselves (a 0.8.1 phone made without this
+# umask boots and draws), so this only matters for 0.7.2 to 0.7.4.
 umask 022
 
 ACTION=${1:?usage: phone.sh start|wait|stop|status [DEVICE]}
@@ -40,7 +43,7 @@ ROOT=${AGENT_SIM_HOME:-$HOME/.local/share/agent-sim}
 if [ -z "${X86SIM_VERSION:-}" ]; then
 	# the default release, else the newest one installed (a machine set up before the default moved keeps working
 	# until setup runs again)
-	X86SIM_VERSION=0.7.3
+	X86SIM_VERSION=0.8.1
 	if [ ! -x "$ROOT/x86sim-$X86SIM_VERSION/AppRun" ]; then
 		newest=$(find "$ROOT" -maxdepth 2 -path "$ROOT/x86sim-*/AppRun" 2>/dev/null | sed 's|.*/x86sim-||; s|/AppRun$||' | sort -V | tail -1)
 		[ -n "$newest" ] && X86SIM_VERSION=$newest
@@ -111,6 +114,7 @@ APPS_JOBS="
 	com.apple.syncdefaultsd com.apple.telephonyutilities.callservicesd com.apple.translationd
 	com.apple.UsageTrackingAgent com.apple.usernotificationsd com.apple.videosubscriptionsd com.apple.voiced"
 case ${AGENT_SIM_SERVICES:-apps} in
+min) DEFAULT_EXTRA_JOBS=com.apple.sleepd ;;
 lean) DEFAULT_EXTRA_JOBS=$LEAN_JOBS ;;
 *) DEFAULT_EXTRA_JOBS="$LEAN_JOBS $APPS_JOBS" ;;
 esac
@@ -183,6 +187,9 @@ runtime_root() {
 # ("shared code cache full"), and SpringBoard restarted over and over. Daemons, most of a phone's memory, keep the
 # image. Programs are named by executable, from the runtime's and the installed apps' bundles; AGENT_SIM_JIT_LIVE=0
 # keeps the image for every program.
+# x86Sim 0.8.0 reworked the code cache's overflow handling: on 0.8.1 the same apps launch and snapshot with
+# AGENT_SIM_JIT_LIVE=0 and no "cache full" in the log. The setting stays on by default because every benchmark in
+# docs/BENCHMARKS.md ran with it, and it is needed on 0.7.x.
 live_room_lines() {
 	[ "${AGENT_SIM_JIT_LIVE:-1}" = 1 ] || return 0
 	local rr
@@ -231,6 +238,19 @@ ensure_accessibility() {
 	echo "phone.sh: $DEVICE: turned on app accessibility (it was off)" >&2
 }
 
+# Whether simhid (the phone's touch and key socket) accepts connections. Now and then a phone reaches the home screen
+# with simhid never listening (one phone in eight on a cold pool start), and every touch then fails until the phone is
+# restarted. Waits up to ${1:-30} s for it.
+simhid_up() {
+	local i
+	for ((i = 0; i < ${1:-30}; i++)); do
+		python3 -I -c 'import socket, sys; s = socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect(sys.argv[1])' \
+			"$DIR/data/simhid.sock" 2>/dev/null && return 0
+		sleep 1
+	done
+	return 1
+}
+
 case $ACTION in
 start)
 	stop_phone
@@ -269,11 +289,22 @@ start)
 	elif ! x86sim_config_sets X86SIM_METAL; then
 		passthrough+=(--setenv=X86SIM_METAL=backboardd,iconservicesagent)
 	fi
+	# A phone made with FIDELITY=compact has a device type of agent-sim's own, which a new x86Sim release's list lacks
+	if [ "$(cat "$DIR/model" 2>/dev/null)" = "iPhone 17 Pro (at 1x)" ]; then
+		"$(dirname "${BASH_SOURCE[0]}")/add-1x-type.py" "$DATA/cli/lib/devicetypes-a64.json" ||
+			{ echo "phone.sh: $DEVICE: this x86Sim release has no device type to make the 1x one from" >&2; exit 1; }
+	fi
+	# Open files: since x86Sim 0.8.0 each thread of a phone process keeps its Darling RPC socket dup'ed to fd 1001 or
+	# above (fcntl F_DUPFD), and a user unit starts with a soft limit of 1024: the 24th thread of launchd_sim got EMFILE,
+	# its "Failed to create socket" abort took launchd_sim down and the phone never drew a frame. The unit's processes
+	# start with the soft limit raised to the hard one (a LimitNOFILE= property could ask for more than the user
+	# manager's hard limit allows).
 	systemd-run --user --quiet --unit="$UNIT" --collect --property=UMask=0022 "${passthrough[@]}" \
 		--setenv=SIMFB_RING="/Volumes/SystemRoot$RING" \
 		--setenv=LP_NUM_THREADS="${LP_NUM_THREADS:-$(n=$(($(nproc) - 2)); echo $((n < 2 ? 2 : n > 6 ? 6 : n)))}" \
 		--setenv=A64_JOBS="${A64_JOBS:-slim}" \
 		--setenv=X86SIM_IO_MAX="${X86SIM_IO_MAX:-0}" \
+		bash -c 'ulimit -Sn "$(ulimit -Hn)" 2>/dev/null; exec "$@"' phone-nofile \
 		"$X" shell -c "A64_DEVICE=$DIR A64_KEEP=1 SECS=7200 cli/libexec/arm64/boot-a64.sh ${AGENT_SIM_EXTRA_JOBS-$DEFAULT_EXTRA_JOBS}"
 	echo "phone.sh: starting $DEVICE (journalctl --user -u $UNIT)"
 	;;
@@ -300,6 +331,14 @@ wait)
 		done
 		if X86SIM_DEVICE=$DIR SIMFB_RING_LINUX=$RING "$X" x86sim wait home 30 >/dev/null 2>&1; then
 			echo "phone.sh: $DEVICE home screen after $(($(date +%s) - start)) s"
+			if ! simhid_up; then
+				[ "$restarted" = 0 ] || { echo "phone.sh: $DEVICE: the touch socket (simhid) is not up" >&2; exit 1; }
+				echo "phone.sh: $DEVICE's touch socket (simhid) is not listening; restarting it" >&2
+				"$0" start "$DEVICE" >/dev/null
+				restarted=1
+				prev=""
+				continue
+			fi
 			ensure_accessibility
 			exit 0
 		fi

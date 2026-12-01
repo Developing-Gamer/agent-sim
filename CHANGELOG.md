@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- New setups use x86Sim 0.8.1 (from 0.7.3). Its own translator already has what `patches/x86sim` fixed (web workers
+  work unpatched), so setup now uses it as it is. x86Sim 0.8 gives freed guest memory back to the machine, and it
+  copies a frame into the ring only for a reader that asks.
+- agent-sim asks x86Sim for frames when it reads the ring (`want_ns`, ring version 3 and up): screenshots, `record`,
+  `snapshot`'s settling and `serve` would see a screen up to a second old, and a recording one frame a second,
+  from a phone on 0.8 without it.
+- `agent-sim setup --fidelity compact` makes a phone that draws the iPhone 17 Pro's 402x874 points at 1x, a quarter of
+  fast's pixels: six of them playing a game at once ran at 27 frames per second each on one 8-vCPU VM, against 17 at 2x
+  (docs/BENCHMARKS.md). `AGENT_SIM_SERVICES=min` starts only sleepd on top of x86Sim's slim list (Safari and Settings
+  open; Photos and Wallet do not).
+- `scripts/pool.sh up N` makes the phones as copies of one prepared phone (`x86sim clone`, about 15 s each) instead
+  of running setup for each; `AGENT_SIM_POOL_CLONE=0` brings the old way back.
+- Phones start with their open-files limit raised to the hard one: since x86Sim 0.8 every thread of a phone process
+  keeps a dup'ed socket at fd 1001 or above, a user unit starts at 1024, and the 24th thread of `launchd_sim` died
+  ("Failed to create socket", SIGABRT), so no phone drew a frame.
+- `phone.sh wait` checks that the touch socket (simhid) accepts connections once the home screen is up and restarts the
+  phone once when it does not (one phone in eight on a cold pool start came up without it, and every touch failed);
+  `agent-sim`'s touch client also retries a missing socket for a second. `add-1x-type.py` exits with an error, and
+  `phone.sh` stops with a message, when an x86Sim release's device list no longer has the iPhone 17 Pro it copies.
+- Tested on x86Sim 0.8.1: phones boot under umask 002 and launch and snapshot Safari, Settings, Maps, Photos and
+  Files without the per-app code caches, so the umask 022 and `AGENT_SIM_JIT_LIVE` workarounds are needed only on
+  0.7.x (0.7.5 and 0.8.0 fixed them in x86Sim). They stay on by default: the benchmarks ran with them.
 - `agent-sim test` (and the MCP tool `test`) runs XCTest and XCUITest bundles on the phone through x86Sim 0.7's
   `x86sim test`: an `.xctestrun` from `xcodebuild build-for-testing`, an app's unit tests, logic tests, a UI test
   runner with its app, or a Swift package; `--only-testing`, `--skip-testing`, `--junit`. Exit status 0 when every
@@ -12,7 +34,7 @@
   when sudo needs no password, so the restart is not refused as "already loaded".
 - `clipboard` without text prints the pasteboard again, through x86Sim's `pbpaste` (0.6 and later; 0.2 s, also when an
   app owns the pasteboard). It never reads it from SpringBoard, which hung the phone.
-- New setups use x86Sim 0.7.3 (from 0.5.3): about half the memory per phone, native fast and high fidelity
+- Earlier setups use x86Sim 0.7.3 (from 0.5.3): about half the memory per phone, native fast and high fidelity
   (`x86sim fidelity`, so no "(at 2x)" device type is added, and a phone made for an older release is moved to the new
   setting when setup runs again), and its own XCUITest runs (`x86sim test`). Machines set up earlier keep the release
   they have until `agent-sim setup` runs.

@@ -3,16 +3,29 @@
 //! Layout (little endian): "SFBR" magic; u32 slot count at 8 and slot size at 12; u64 sequence at 32 and u32 latest
 //! slot at 40; 32-byte slot descriptors from 64 (u64 seq, u64 publish time ns, u32 width, height, stride); pixels
 //! (BGRA) from 4096, one slot after another. simfb wakes futex waiters on the low word of the sequence.
+//!
+//! Since x86Sim 0.8 (ring version 3) simfb copies frames only for a reader that asks: a u64 `want_ns` at 48 holds the
+//! CLOCK_REALTIME time (ns) until which frames are wanted, and past it simfb publishes a changed screen at most once a
+//! second, holding the newest present (u64 `held` at 56 is 1 meanwhile). Every read here moves `want_ns` three
+//! seconds ahead, as x86Sim's own readers do; without that a screenshot is up to a second old and a recording runs at
+//! one frame a second.
 
 use memmap2::Mmap;
-use std::fs::File;
-use std::os::unix::fs::MetadataExt;
+use std::fs::{File, OpenOptions};
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const HEADER: usize = 4096;
 const MAGIC: &[u8; 4] = b"SFBR";
+/// Offsets of `want_ns` and `held` in the header, and the ring version that has them.
+const WANT_NS: usize = 48;
+const HELD: usize = 56;
+const WANT_VERSION: u32 = 3;
+/// How long one stamp keeps frames wanted, and how often it is renewed.
+const WANT_FOR: Duration = Duration::from_secs(3);
+const WANT_EVERY: Duration = Duration::from_millis(250);
 
 /// One frame copied out of the ring, rows packed to `width * 4` bytes.
 pub struct Frame {
@@ -27,6 +40,9 @@ pub struct Ring {
     path: PathBuf,
     map: Option<Mmap>,
     id: (u64, u64, u64),
+    /// The ring opened for writing, for `want_ns` only (None until the first stamp, or when the ring is older).
+    rw: Option<File>,
+    stamped: Option<Instant>,
 }
 
 impl Ring {
@@ -35,6 +51,8 @@ impl Ring {
             path: path.to_path_buf(),
             map: None,
             id: (0, 0, 0),
+            rw: None,
+            stamped: None,
         }
     }
 
@@ -64,7 +82,40 @@ impl Ring {
         }
         self.map = Some(map);
         self.id = id;
+        self.rw = None;
+        self.stamped = None;
         true
+    }
+
+    /// Tells simfb frames are wanted for the next three seconds (ring version 3 and up), at most every 250 ms.
+    fn want(&mut self) {
+        let Some(map) = self.map.as_ref() else { return };
+        if Self::u32_at(map, 4) < WANT_VERSION {
+            return;
+        }
+        if self.stamped.is_some_and(|t| t.elapsed() < WANT_EVERY) {
+            return;
+        }
+        if self.rw.is_none() {
+            self.rw = OpenOptions::new().write(true).open(&self.path).ok();
+        }
+        let Some(rw) = self.rw.as_ref() else { return };
+        let until = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64)
+            + WANT_FOR.as_nanos() as u64;
+        if rw.write_all_at(&until.to_le_bytes(), WANT_NS as u64).is_ok() {
+            self.stamped = Some(Instant::now());
+        }
+    }
+
+    /// Whether simfb holds a newer present than the latest slot (it publishes it within 100 ms of being wanted).
+    fn held(map: &Mmap) -> bool {
+        // SAFETY: offset 56 of a page-aligned map is 8-byte aligned and inside the header.
+        #[allow(unsafe_code)]
+        unsafe {
+            (*(map.as_ptr().add(HELD) as *const AtomicU64)).load(Ordering::Acquire) != 0
+        }
     }
 
     fn u32_at(map: &Mmap, off: usize) -> u32 {
@@ -92,6 +143,7 @@ impl Ring {
         if !self.open() {
             return 0;
         }
+        self.want();
         Self::seq_atomic(self.map.as_ref().unwrap()).load(Ordering::Acquire)
     }
 
@@ -101,11 +153,19 @@ impl Ring {
             std::thread::sleep(timeout.min(Duration::from_millis(100)));
             return self.seq();
         }
+        self.want();
         let map = self.map.as_ref().unwrap();
         let cur = Self::seq_atomic(map).load(Ordering::Acquire);
         if cur != seen {
             return cur;
         }
+        // One stamp lasts three seconds: a longer wait is made in slices that renew it.
+        if timeout > WANT_FOR / 2 {
+            let slice = WANT_FOR / 2;
+            let cur = self.wait(seen, slice);
+            return if cur != seen { cur } else { self.wait(seen, timeout - slice) };
+        }
+        let map = self.map.as_ref().unwrap();
         let word = map.as_ptr().wrapping_add(32) as *const AtomicU32;
         let ts = libc::timespec {
             tv_sec: timeout.as_secs() as libc::time_t,
@@ -138,6 +198,12 @@ impl Ring {
     pub fn latest(&mut self) -> Option<Frame> {
         if !self.open() {
             return None;
+        }
+        self.want();
+        // A held present (a screen that changed while no one read) is published within 100 ms of being wanted.
+        let held_seq = Self::seq_atomic(self.map.as_ref().unwrap()).load(Ordering::Acquire);
+        if Self::held(self.map.as_ref().unwrap()) {
+            self.wait(held_seq, Duration::from_millis(250));
         }
         let map = self.map.as_ref().unwrap();
         let slots = Self::u32_at(map, 8) as usize;

@@ -90,13 +90,27 @@ impl Hid {
         }
     }
 
+    /// Connects to simhid, retrying for a second: a phone that has just booted can lack the socket for a moment.
+    fn connect(&self) -> Result<UnixStream> {
+        let mut tries = 0;
+        loop {
+            match UnixStream::connect(&self.path) {
+                Ok(s) => return Ok(s),
+                Err(_) if tries < 5 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| format!("connecting to {}", self.path.display()));
+                }
+            }
+        }
+    }
+
     fn send(&mut self, line: &str) -> Result<()> {
         for attempt in 0..2 {
             if self.sock.is_none() {
-                self.sock = Some(
-                    UnixStream::connect(&self.path)
-                        .with_context(|| format!("connecting to {}", self.path.display()))?,
-                );
+                self.sock = Some(self.connect()?);
             }
             let sock = self.sock.as_mut().unwrap();
             if sock.write_all(format!("{line}\n").as_bytes()).is_ok() {

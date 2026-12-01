@@ -5,13 +5,16 @@
 #   scripts/setup-vm.sh
 #
 # Environment:
-#   X86SIM_VERSION   x86Sim release (default 0.7.3)
+#   X86SIM_VERSION   x86Sim release (default 0.8.1)
 #   RUNTIME_BUILD    iOS runtime build from Apple's catalogue (default 24B8117, iOS 27.2); the phone is created on
 #                    it, and a phone already made on another runtime needs another DEVICE
 #   DEVICE, MODEL    the phone to create (default p, "iPhone 17 Pro")
 #   FIDELITY=high    a phone that looks exactly like Apple's simulator: the model's own pixel density ("iPhone 17 Pro",
 #                    3x) and every visual effect (blur, transparency, motion). The default, fast, draws at 2x with
 #                    Reduce Transparency and Reduce Motion on: it scrolls faster (docs/BENCHMARKS.md).
+#   FIDELITY=compact the same 402x874 points drawn at 1x ("iPhone 17 Pro (at 1x)"): a quarter of fast's pixels, so
+#                    about 1.5 times the frame rate when several phones animate at once (docs/BENCHMARKS.md). Text and
+#                    icons are coarser; the screen is what an agent sees when it asks for a screenshot.
 #   AGENT_SIM_PATCH_X86SIM=0   keep x86Sim's own translator (skips the fixes in patches/x86sim)
 #
 # Apple's iOS runtime is downloaded from Apple onto this machine (about 8 GB) and never leaves it.
@@ -19,13 +22,13 @@ set -Eeuo pipefail
 # what x86Sim creates for the phone must not be group-writable (scripts/phone.sh says why)
 umask 022
 
-X86SIM_VERSION=${X86SIM_VERSION:-0.7.3}
+X86SIM_VERSION=${X86SIM_VERSION:-0.8.1}
 RUNTIME_BUILD=${RUNTIME_BUILD:-24B8117}
 DEVICE=${DEVICE:-p}
 FIDELITY=${FIDELITY:-fast}
 case $FIDELITY in
-high | fast) ;;
-*) echo "setup-vm.sh: FIDELITY is fast or high" >&2; exit 2 ;;
+high | fast | compact) ;;
+*) echo "setup-vm.sh: FIDELITY is fast, high or compact" >&2; exit 2 ;;
 esac
 ROOT=${AGENT_SIM_HOME:-$HOME/.local/share/agent-sim}
 X=$ROOT/x86sim-$X86SIM_VERSION/AppRun
@@ -168,7 +171,12 @@ RUNTIME_ROOT=$RUNTIME_DIR/RuntimeRoot
 # device type that is the iPhone 17 Pro at 2x, which is added to their list.
 NATIVE_FIDELITY=0
 if "$X" x86sim --help 2>&1 | grep -q '^  fidelity'; then NATIVE_FIDELITY=1; fi
-if [ "$NATIVE_FIDELITY" = 1 ]; then
+if [ "$FIDELITY" = compact ]; then
+	# x86Sim has no 1x setting: a device type of its own, added to x86Sim's lists
+	MODEL=${MODEL:-"iPhone 17 Pro (at 1x)"}
+	"$HERE/add-1x-type.py" "$DATA/cli/lib/devicetypes-a64.json" "$DATA"/app/"$X86SIM_VERSION"*/cli/lib/devicetypes-a64.json \
+		"$ROOT/x86sim-$X86SIM_VERSION"/usr/share/x86sim/payload/cli/lib/devicetypes-a64.json
+elif [ "$NATIVE_FIDELITY" = 1 ]; then
 	MODEL=${MODEL:-"iPhone 17 Pro"}
 else
 	case $FIDELITY in high) MODEL=${MODEL:-"iPhone 17 Pro"} ;; *) MODEL=${MODEL:-"iPhone 17 Pro (at 2x)"} ;; esac
@@ -195,7 +203,8 @@ if [ ! -d "$DIR" ]; then
 	# on RUNTIME_BUILD: without --ios, x86Sim takes its default runtime whatever RUNTIME_BUILD says
 	"$X" x86sim device create --model "$MODEL" --ios "$RUNTIME_BUILD" "$DEVICE"
 	if [ "$NATIVE_FIDELITY" = 1 ]; then
-		(cd "$DATA" && X86SIM_DEVICE=$DIR "$X" x86sim fidelity "$FIDELITY" >/dev/null)
+		# compact is a device type, drawn as fast's fidelity
+		(cd "$DATA" && X86SIM_DEVICE=$DIR "$X" x86sim fidelity "${FIDELITY/compact/fast}" >/dev/null)
 	fi
 elif [ -s "$DIR/runtime" ] && [[ $(<"$DIR/runtime") != *-"$RUNTIME_BUILD"-arm64 ]]; then
 	die "$DEVICE runs $(<"$DIR/runtime"), not $RUNTIME_BUILD: pick another DEVICE for this runtime"
