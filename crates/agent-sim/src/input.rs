@@ -101,7 +101,8 @@ impl Hid {
                     std::thread::sleep(Duration::from_millis(200));
                 }
                 Err(e) => {
-                    return Err(e).with_context(|| format!("connecting to {}", self.path.display()));
+                    return Err(e)
+                        .with_context(|| format!("connecting to {}", self.path.display()));
                 }
             }
         }

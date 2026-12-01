@@ -104,7 +104,10 @@ impl Ring {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos() as u64)
             + WANT_FOR.as_nanos() as u64;
-        if rw.write_all_at(&until.to_le_bytes(), WANT_NS as u64).is_ok() {
+        if rw
+            .write_all_at(&until.to_le_bytes(), WANT_NS as u64)
+            .is_ok()
+        {
             self.stamped = Some(Instant::now());
         }
     }
@@ -163,7 +166,11 @@ impl Ring {
         if timeout > WANT_FOR / 2 {
             let slice = WANT_FOR / 2;
             let cur = self.wait(seen, slice);
-            return if cur != seen { cur } else { self.wait(seen, timeout - slice) };
+            return if cur != seen {
+                cur
+            } else {
+                self.wait(seen, timeout - slice)
+            };
         }
         let map = self.map.as_ref().unwrap();
         let word = map.as_ptr().wrapping_add(32) as *const AtomicU32;
