@@ -82,6 +82,39 @@ costs nearly nothing, but a phone that is scrolling or animating keeps up to six
 (`LP_NUM_THREADS`); set it lower when many phones animate at once. KSM pays off only with several phones: with one
 it just scans, so `scripts/pool.sh` turns it on when it starts two or more.
 
+### Six phones animating at once (Boat `large`, 8 vCPU / 16 GB, AMD EPYC)
+
+Six phones each ran Safari with a small browser game (a Chrome-dino-style runner built from composited layers, capped
+at 30 fps) that a bot plays through the frame ring and the touch socket. Frames per second are what each phone
+published, from the ring's sequence number; mean of the six phones over 60 s, one run each.
+
+| Setup | Frames per second per phone | VM CPU |
+|---|---|---|
+| x86Sim 0.7.3, `lean` services, 2x | 10 to 14 (one run lost a phone to the out-of-memory killer) | 7.1 to 7.7 of 8 |
+| x86Sim 0.8.1, only `sleepd` added to the slim list, 2x | 17 | 7.0 |
+| 0.8.1 again with the game capped at 24 fps | 18 | 6.7 |
+| 0.8.1 with backboardd drawing without Metal (`X86SIM_METAL=iconservicesagent`) | 12 | 6.8 |
+| 0.8.1 with one of the six phones at 1x | 21 (all six) | 6.9 |
+| **0.8.1, all six at 1x (402×874)** | **26 (lowest second 22)** | **5.8** |
+| the same, with one ffmpeg recording the 3×2 mosaic | 24 (lowest second 19) | 6.4 |
+| all six at 1x, pre-translated image up to date (`aot update`), `AGENT_SIM_SERVICES=min` | 27 | |
+| the same with `LP_NUM_THREADS=1` | 25 | |
+| the same with eight phones | about 17.5 | |
+| the same, game uncapped | 30 (mean; lowest tenth of seconds 23) | |
+
+Drawing at 1x gave the largest step (17 to 26 fps): a 1x phone has a quarter of the pixels of a 2x one, and the
+recording shows the phones at that size anyway. The step from 0.7.3 to 0.8.1 (10 to 14, then 17) also changed the
+services to `sleepd` alone, which Safari needs; the two were not measured apart. Software drawing in backboardd (no
+Metal) was slower. A phone that animates costs far more than the at-rest figures above: darlingserver, mtlvk,
+WebContent, MobileSafari and backboardd together use about one core per phone, and the VM runs 130 000 to 220 000
+context switches a second. The 1x phones are `--fidelity compact` (a device type of agent-sim's own, "iPhone 17 Pro
+(at 1x)": the iPhone 17 Pro at 402×874, scale 1, added to x86Sim's `devicetypes-a64.json`). Six phones is the point
+where all of them stay smooth; eight dropped to about 17.
+
+x86Sim 0.8 publishes a frame only for a reader that asks for it (the frame ring's `want_ns`, offset 48): a phone that
+nothing reads publishes one frame a second. agent-sim's readers ask; a tool that reads the ring itself must too
+(`crates/agent-sim/src/ring.rs`).
+
 ## Fidelity: fast and high (Zen 5 EPYC 4585PX, 8 vCPU)
 
 `agent-sim setup --fidelity high` makes a phone that looks like Apple's simulator: the iPhone 17 Pro's own 3x and every
