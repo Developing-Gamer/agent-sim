@@ -10,6 +10,33 @@
 - `pool.sh up` slows KSM's scan to 100 pages (`AGENT_SIM_KSM_IDLE_SCAN`) two minutes after the last boot: the fast scan
   cost 0.15 to 0.3 of a core with eight phones (now 0.02 to 0.05).
 
+- `agent-sim test --shards N` splits a test run over N phones from the pool at once: the tests are listed once
+  (`x86sim test --enumerate-tests`), dealt out by class (or by test target with `--shard-by bundle`) so each phone
+  gets about as many, and the results merged into one JUnit file (`--junit`) and a per-shard summary with timings.
+  `--devices a,b` names the phones instead. Exit status 0 when every test passed, 1 when one failed or a shard could
+  not run, 2 when nothing ran.
+- `--retry-failed N` runs failed tests again on the same phone; one that then passes is reported flaky (a
+  `flakyFailure` per failed attempt in the JUnit file) and does not fail the run.
+- A phone that goes down or stops answering while it tests (or a shard past `--shard-timeout`) is no longer reported
+  as failed tests: the phone is replaced from the pool, or restarted when none is free, and its shard runs again once.
+- `--artifacts DIR` writes, for each failed test, the screenshot, the 12 seconds of screen before the failure (kept in
+  memory while the tests run, 3 frames a second at half size), the UI snapshot, the app's logs and crash report and
+  the phone's state, at the moment the failure line comes out, plus index.html and summary.md (also written to
+  `$GITHUB_STEP_SUMMARY`). `--artifacts-all` does it for every test. `agent-sim artifacts collect DIR` does the same
+  for a phone at any time.
+- `agent-sim env` sets appearance, language and region, time zone, text size, status bar, location, permissions and
+  the keychain in one command (`--restart` reboots the phone for a new time zone). The phone's clock cannot be set:
+  it reads the machine's time and x86Sim has no override.
+- `agent-sim snapshot-phone save|restore|list|delete` saves a phone (apps, data, settings) as a copy made with x86Sim's
+  `clone` while it is off (about 15 s) and makes a phone that copy again; `agent-sim up --snapshot NAME` and
+  `agent-sim test --snapshot NAME` start from one.
+- `agent-sim screenshot --compare BASELINE.png` compares the screen with a baseline and exits 1 when more than
+  `--tolerance` percent of the pixels differ (`--threshold` per channel, `--mask` for regions to leave out, `--diff`
+  for an image of what changed, `--update` to write a missing baseline).
+- A GitHub Action (`uses: Developing-Gamer/agent-sim@main`) installs agent-sim, caches the iOS runtime, x86Sim and the
+  prepared phone, and boots N phones; `Developing-Gamer/agent-sim/cleanup` collects the phones' screens, uploads the
+  artifacts and stops them. `scripts/ci-action.sh` is the same steps for GitLab CI, CircleCI and other systems
+  (docs/CI.md). A workflow checks the action with actionlint, a metadata check and shellcheck.
 - New setups use x86Sim 0.8.1 (from 0.7.3). Its own translator already has what `patches/x86sim` fixed (web workers
   work unpatched), so setup now uses it as it is. x86Sim 0.8 gives freed guest memory back to the machine, and it
   copies a frame into the ring only for a reader that asks.

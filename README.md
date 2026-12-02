@@ -127,6 +127,33 @@ with sudo (it asks on a terminal; without one it needs a cached sudo, or skips K
 leaves it off). On a cloud provider with VM memory snapshots, a booted phone can be saved and brought back running in
 about 20 seconds ([docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
 
+## In CI
+
+A UI suite split across several phones on one Linux machine, with a screenshot, a video and the screen's text for
+every failed test:
+
+```sh
+agent-sim pool up 3
+agent-sim test --xctestrun build/App.xctestrun --shards 3 --retry-failed 1 --artifacts out/ --junit out/junit.xml
+```
+
+Each shard runs on its own phone at once; a phone that dies or hangs is replaced and its shard run again; a test that
+passes on a retry is reported flaky; the JUnit file covers every shard; `out/index.html` shows each failure's
+screenshot and video. `agent-sim env` sets appearance, language, time zone, status bar and permissions in one go,
+`agent-sim snapshot-phone save|restore` brings a phone back to a saved state, and `agent-sim screenshot --compare
+baseline.png` fails on a visual change. For GitHub Actions:
+
+```yaml
+- uses: Developing-Gamer/agent-sim@main
+  with: { phones: 3 }
+- run: agent-sim test --xctestrun build/App.xctestrun --shards 3 --artifacts agent-sim-artifacts
+- uses: Developing-Gamer/agent-sim/cleanup@main
+  if: always()
+```
+
+[docs/CI.md](docs/CI.md) has the machine it needs, GitHub Actions, GitLab CI and CircleCI setups, and what has and
+has not been run end to end.
+
 ## What it can and cannot tell you
 
 Pick the checks you need before putting agent-sim in CI:
@@ -134,7 +161,8 @@ Pick the checks you need before putting agent-sim in CI:
 | Check | agent-sim today |
 |---|---|
 | Agent-driven or scripted UI checks (launch, tap, type, read the screen, record) | yes |
-| XCTest and XCUITest suites | `agent-sim test` runs Xcode-built bundles (`--xctestrun`, `--ui-test-runner` with `--app`) through x86Sim 0.7; needs XCTest's frameworks from Xcode on the machine; not yet run end to end here |
+| XCTest and XCUITest suites | `agent-sim test` runs Xcode-built bundles (`--xctestrun`, `--ui-test-runner` with `--app`) through x86Sim 0.7, sharded over pooled phones with `--shards`; needs XCTest's frameworks from Xcode on the machine; not yet run end to end here |
+| Visual regressions | `agent-sim screenshot --compare baseline.png` (pixel diff, tolerance, masks) |
 | Real-device behavior (camera, push delivery, signing, FairPlay/DRM, device performance) | no: use a real device |
 
 [docs/PARITY.md](docs/PARITY.md) compares every feature with Apple's Simulator on a Mac.
@@ -156,6 +184,7 @@ metal2vulkan. agent-sim builds the agent-facing product on top of it:
 
 ## Documentation
 
+- [docs/CI.md](docs/CI.md): sharded test runs, failure artifacts, the GitHub Action, GitLab CI and CircleCI
 - [docs/PARITY.md](docs/PARITY.md): feature by feature against Apple's Simulator on a Mac
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md): speed, memory, several phones, snapshots
 - [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md): what does not work yet and why

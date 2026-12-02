@@ -38,6 +38,8 @@ pub fn status() -> Result<()> {
             .and_then(|m| m.get("SIMULATOR_MODEL_IDENTIFIER").cloned())
             .unwrap_or_default();
         let state = match phone::health(&dev) {
+            // a phone kept by `agent-sim snapshot-phone save`, never booted itself
+            phone::Health::Stopped if name.starts_with("snap-") => "saved (snapshot-phone)",
             phone::Health::Running => match phone::springboard_answers(&dev) {
                 Some(false) => "hung (SpringBoard does not answer; `agent-sim up` restarts it)",
                 _ => "running",
@@ -1219,7 +1221,7 @@ pub fn clipboard(dev: &Device, set: Option<&str>) -> Result<String> {
 }
 
 /// What to test, as `x86sim test` takes it (x86Sim's docs/TESTING.md).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct TestRun {
     /// an .xctestrun from `xcodebuild build-for-testing`, its products next to it
     pub xctestrun: Option<String>,
@@ -1651,6 +1653,64 @@ pub fn record(dev: &Device, out: &Path, secs: f64, fps: u32) -> Result<String> {
         bail!("ffmpeg failed");
     }
     Ok(format!("{} ({secs:.1} s at {fps} fps)", out.display()))
+}
+
+/// Frames (BGRA, `w`x`h`, oldest first) as an H.264 MP4 at `fps`, turned upright as `record` turns them.
+pub fn encode_mp4(
+    out: &Path,
+    w: usize,
+    h: usize,
+    fps: u32,
+    orientation: &str,
+    frames: &[&[u8]],
+) -> Result<()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    // H.264 in yuv420p wants even sides
+    let mut vf = String::from("scale=trunc(iw/2)*2:trunc(ih/2)*2");
+    if let Some(r) = record_vf(orientation) {
+        vf = format!("{r},{vf}");
+    }
+    let mut ff = Command::new("ffmpeg")
+        .args([
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "bgra",
+            "-s",
+        ])
+        .arg(format!("{w}x{h}"))
+        .args(["-r", &fps.max(1).to_string(), "-i", "-", "-vf", &vf])
+        .args([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(out)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("running ffmpeg (sudo apt install ffmpeg)")?;
+    let mut stdin = ff.stdin.take().unwrap();
+    for f in frames {
+        if f.len() == w * h * 4 {
+            stdin.write_all(f)?;
+        }
+    }
+    drop(stdin);
+    let o = ff.wait_with_output()?;
+    if !o.status.success() {
+        bail!("ffmpeg: {}", String::from_utf8_lossy(&o.stderr).trim());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
