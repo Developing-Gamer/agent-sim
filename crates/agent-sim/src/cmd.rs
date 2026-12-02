@@ -42,9 +42,18 @@ pub fn status() -> Result<()> {
             phone::Health::Stopped if name.starts_with("snap-") => "saved (snapshot-phone)",
             phone::Health::Running => match phone::springboard_answers(&dev) {
                 Some(false) => "hung (SpringBoard does not answer; `agent-sim up` restarts it)",
+                _ if dev.healing_marker().exists() => {
+                    "recovering (its touch input stopped; the watchdog is bringing it back)"
+                }
+                _ if !phone::touch_answers(&dev) => {
+                    "touch input down (backboardd stopped; `agent-sim up` restarts it)"
+                }
                 _ => "running",
             },
             phone::Health::Stopped => "stopped",
+            phone::Health::Crashed if dev.healing_marker().exists() => {
+                "recovering (Darling's server exited; the watchdog is restarting the phone)"
+            }
             phone::Health::Crashed => {
                 "crashed (Darling's server exited; `agent-sim up` restarts it)"
             }
@@ -273,7 +282,7 @@ fn describe(e: &ax::Element) -> String {
 }
 
 fn hid(dev: &Device) -> Hid {
-    Hid::new(dev.hid_socket())
+    phone::hid(dev)
 }
 
 pub fn tap(dev: &Device, target: &[String], hold_ms: u64) -> Result<String> {

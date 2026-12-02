@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- Eight and ten phones on one VM no longer lose a phone: in most such sessions one phone stopped all at once (no new
+  frame, its touch socket refusing connections, every process including backboardd ending in `native abort()` with
+  no frames printed). The cause was Darling's server (darlingserver) crashing: when a thread waiting in a Mach call with
+  a continuation got a signal (a `thread_suspend`) and the interrupted continuation blocked again, the server freed the
+  microthread stack the interrupt was still being handled on, another thread took it, and the return to the handler
+  ran on its frames. `patches/x86sim/0004-darlingserver-keep-the-interrupt-handlers-stack.patch` keeps that stack
+  until the handler is back on it. `scripts/patch-x86sim.sh` now also builds darlingserver from x86Sim's Darling (only
+  that target) and installs it next to the translator, keeping each original as `<name>.orig`. Numbers in
+  docs/BENCHMARKS.md ("Eight phones and more").
+- A watchdog beside every phone (`phone.sh watch`, unit `agent-sim-watch-<phone>`, started and stopped with the phone;
+  `AGENT_SIM_WATCH=0` turns it off) brings a phone back when its touch socket stops being served after the boot: a
+  backboardd that hangs is ended so launchd_sim starts a new one (then `launchctl kickstart`, then a restart of the
+  phone), and a phone whose Darling server exited is restarted (about 45 s). Touch and key commands wait for it instead
+  of failing (up to 3 minutes; they also wait the 15 s the watchdog takes to notice), and `agent-sim status` and
+  `doctor` show a phone it is bringing back as recovering, and a touch socket that does not answer.
+- `setup-vm.sh` repairs a pre-translated image that x86Sim's builders left mostly out: on a fresh machine all builders
+  but the first could fail to reach the container's shellspawn, and 928 of 1725 chunks stayed "failed" while the
+  image counted as current (`update --force` does not retry them). With more than 300 failed, setup builds them again
+  one builder at a time (about 3 minutes); a setup run with phones running only says so.
 - Many phones on one VM (docs/BENCHMARKS.md, "Eight phones and more", with a CPU profile of eight phones playing a
   game): `setup-vm.sh` adds compressed swap in RAM (zram, half of RAM, zstd) and lets phones use it where the cloud
   image forbids swap to user services (Boat sets `user.slice` `memory.swap.max=0` at every boot; `phone.sh` lifts it
