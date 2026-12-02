@@ -167,6 +167,21 @@ Pick the checks you need before putting agent-sim in CI:
 
 [docs/PARITY.md](docs/PARITY.md) compares every feature with Apple's Simulator on a Mac.
 
+## A real Mac, when you need one
+
+`agent-sim mac` runs a real macOS 26 VM on the same Linux host, for Xcode, `xcodebuild` and Apple's own iOS
+Simulator next to the x86Sim phones. No GPU is needed (Reims vGPU's paravirtual Apple GPU runs Metal on Mesa's
+lavapipe, or on a GPU when there is one), the install from Apple's recovery image has no human steps, and each Mac
+is a copy-on-write clone of one installed disk. Inspired by [macbox](https://github.com/0xdaniell/macbox); see
+[docs/MAC.md](docs/MAC.md) for how it works, what was measured, every dependency's license, and Apple's licensing
+terms (macOS's license limits it to Apple hardware; agent-sim ships no Apple software).
+
+```sh
+agent-sim mac build && agent-sim mac install    # once: the host's tools, then macOS to a golden disk
+agent-sim mac create m1 && agent-sim mac -m m1 up
+agent-sim mac -m m1 ssh sw_vers
+```
+
 ## How it works
 
 [x86Sim](https://github.com/x86sim/x86sim) runs Apple's arm64 simulator runtime on x86-64 Linux: Darling provides
@@ -184,6 +199,7 @@ metal2vulkan. agent-sim builds the agent-facing product on top of it:
 
 ## Documentation
 
+- [docs/MAC.md](docs/MAC.md): a real macOS VM for Xcode and Apple's Simulator, inspired by macbox
 - [docs/CI.md](docs/CI.md): sharded test runs, failure artifacts, the GitHub Action, GitLab CI and CircleCI
 - [docs/PARITY.md](docs/PARITY.md): feature by feature against Apple's Simulator on a Mac
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md): speed, memory, several phones, snapshots
@@ -205,6 +221,12 @@ agent-sim is an independent project. It is not affiliated with, endorsed by or s
 Xcode are trademarks of Apple Inc. Apple's simulator runtimes come with Apple's own license terms; check that your use
 complies with them.
 
+`agent-sim mac` is inspired by [macbox](https://github.com/0xdaniell/macbox) by 0xdaniell and runs
+[Reims vGPU](https://github.com/steelbrain/reims-vgpu), its QEMU, [reims-util](https://github.com/steelbrain/reims-util)
+and [metal2vulkan](https://github.com/steelbrain/metal2vulkan) as separate programs (GPL-2.0-or-later OR
+LGPL-3.0-or-later), with [Tesseract](https://github.com/tesseract-ocr/tesseract) for OCR; docs/MAC.md lists them all.
+
 ## License
 
-[Apache-2.0](LICENSE), except the patches in `patches/x86sim`, which follow x86Sim's GPL-3.0-or-later.
+[Apache-2.0](LICENSE), except the patches in `patches/x86sim`, which follow x86Sim's GPL-3.0-or-later, and the patch
+in `patches/reims-qemu`, which follows QEMU's GPL-2.0-or-later.

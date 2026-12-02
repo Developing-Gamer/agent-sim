@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- `agent-sim mac`: a real macOS 26 VM next to the phones, for Xcode and Apple's iOS Simulator (docs/MAC.md; inspired
+  by macbox). `mac build` builds QEMU with Reims vGPU's paravirtual Apple GPU, reims-ctl and reims-util from their own
+  repositories (scripts/mac-host.sh); `mac doctor` checks the host. No GPU is needed: Reims runs on Mesa's lavapipe,
+  and on Linux before 7.2 agent-sim lets Reims's device start when the Vulkan device is a CPU one
+  (patches/reims-qemu). `mac install` goes from Apple's recovery image to a provisioned golden disk with no clicks
+  (OCR of QMP screendumps, Recovery's Terminal, `startosinstall`, a first-boot LaunchDaemon for the user, SSH and
+  Setup Assistant); `mac create` makes Macs as copy-on-write overlays of it. `up`, `down`, `status`, `ssh`,
+  `screenshot`, `snapshot` (OCR with `@e` references), `click`, `type`, `key`, `scroll`, `wait`, `checkpoint`
+  (savevm/loadvm), `provision`, `xcode PATH.xip` and `sims pool`. Phone commands with `-d mac:MAC/SIMULATOR` go to
+  Apple's Simulator in a Mac (simctl, xcodebuild and agent-device over SSH; built, not yet run: it needs Xcode).
+
 - Many phones on one VM (docs/BENCHMARKS.md, "Eight phones and more", with a CPU profile of eight phones playing a
   game): `setup-vm.sh` adds compressed swap in RAM (zram, half of RAM, zstd) and lets phones use it where the cloud
   image forbids swap to user services (Boat sets `user.slice` `memory.swap.max=0` at every boot; `phone.sh` lifts it
