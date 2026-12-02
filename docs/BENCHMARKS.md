@@ -229,9 +229,9 @@ there and vary from session to session with the host):
 
 | | darlingserver as x86Sim 0.8.1 ships it | with the fix |
 |---|---|---|
-| Phones lost to a darlingserver crash | 4 of 8 in the first session (within 40 s of each other, during the warm-up), 2 of 8 in the second | none in 4 sessions of 8 phones (32 phones, 16 runs) and VTEN_SESSIONS of 10 phones |
+| Phones lost to a darlingserver crash | 4 of 8 in the first session (within 40 s of each other, during the warm-up), 2 of 8 in the second | none in 4 sessions of 8 phones (32 phones, 16 runs) and 2 sessions of 10 phones (20 phones, 8 runs) |
 | Frames per second per phone, eight phones (mean of the session's phones in each run) | 8 to 13 for the phones that ran (second session, while a 6 GB download ran) | 16.3, 14.9, 11.6, 11.8 / 11.0, 10.8, 13.3, 12.3 / 7.7, 10.6, 11.4, 8.7 / 13.3, 14.0, 12.2, 11.6 (the first of each session is the warm-up); the slowest phone of a run 6.3 (a warm-up), every phone played every run |
-| Ten phones | | 3.8, 7.1, 9.3, 10.9; lowest phone 7.7 and 9.6 in the last two runs, 7.4 GB in zram. In the warm-up and the first run some bots saw the game only late or not in their window: the pages loaded slowly with 0.5 GB of RAM free, though every phone ran throughout VTEN_B |
+| Ten phones | | 3.8, 7.1, 9.3, 10.9 / 7.1, 6.5, 7.3, 6.5; every phone played the last two runs of each session (slowest 9.6, 7.7 / 5.9, 4.3). In the warm-up and the first run of both, a few bots found the game late or not at all within their minute: with the CPU saturated (8.0 of 8) and 6.6 to 7.4 GB in zram, the page took longer than the rig's 40 s to load, though every phone ran throughout |
 | CPU | 7.4 to 8.0 of 8 | 7.7 to 8.0 of 8 |
 
 To bring a phone back whatever stops it, each phone now has a watchdog (`phone.sh watch`, a unit of its own beside the
