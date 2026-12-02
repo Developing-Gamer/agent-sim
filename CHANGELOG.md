@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Many phones on one VM (docs/BENCHMARKS.md, "Eight phones and more", with a CPU profile of eight phones playing a
+  game): `setup-vm.sh` adds compressed swap in RAM (zram, half of RAM, zstd) and lets phones use it where the cloud
+  image forbids swap to user services (Boat sets `user.slice` `memory.swap.max=0` at every boot; `phone.sh` lifts it
+  again when zram is on). Without it, eight phones on 16 GB lost one to the kernel's OOM killer with 10 GB of swap free;
+  with it, 8, 10 and 12 phones ran without one. `AGENT_SIM_HOST_MEMORY=0` leaves the machine as it is.
+- `pool.sh up` slows KSM's scan to 100 pages (`AGENT_SIM_KSM_IDLE_SCAN`) two minutes after the last boot: the fast scan
+  cost 0.15 to 0.3 of a core with eight phones (now 0.02 to 0.05).
+
 - `agent-sim test --shards N` splits a test run over N phones from the pool at once: the tests are listed once
   (`x86sim test --enumerate-tests`), dealt out by class (or by test target with `--shard-by bundle`) so each phone
   gets about as many, and the results merged into one JUnit file (`--junit`) and a per-shard summary with timings.

@@ -11,7 +11,10 @@
 # are copies of it (x86sim clone: about 15 s each instead of a minute or more). AGENT_SIM_POOL_CLONE=0 prepares each
 # phone with setup-vm.sh instead. With two or more, phones share memory through KSM (pool.sh turns it on,
 # which needs root: sudo asks on a terminal, and without one a cached sudo is used or KSM is skipped with a note;
-# AGENT_SIM_KSM=0 leaves it off); see docs/BENCHMARKS.md for how many fit.
+# AGENT_SIM_KSM=0 leaves it off); see docs/BENCHMARKS.md for how many fit. KSM scans fast while the phones boot
+# (1000 pages every 20 ms) and slowly once they are up (AGENT_SIM_KSM_IDLE_SCAN, default 100 pages, two minutes after
+# the last boot): the fast scan's own CPU (ksmd, about 0.2 of a core with eight phones) cost 1.2-1.5 fps per phone
+# when eight phones animate, and nearly everything that merges has merged by then. =1000 keeps the fast scan.
 # Everything phone.sh reads from the environment (LP_NUM_THREADS, AGENT_SIM_EXTRA_JOBS...) applies to each phone.
 set -Eeuo pipefail
 
@@ -71,6 +74,8 @@ up)
 				"run 'echo 1 | sudo tee $ksm/run' or set AGENT_SIM_KSM=0 to skip it" >&2
 		fi
 	fi
+	ksm_on=0
+	[ "$n" -ge 2 ] && [ "${AGENT_SIM_KSM:-1}" = 1 ] && [ "$(cat "$ksm/run" 2>/dev/null)" = 1 ] && ksm_on=1
 	for i in $(seq 1 "$n"); do
 		d=pool$i
 		if [ ! -e "$DATA/var/device-a64-$d/.agent-sim-granted" ]; then
@@ -86,6 +91,12 @@ up)
 		"$HERE/phone.sh" start "$d" >/dev/null
 		TIMEOUT=${TIMEOUT:-900} "$HERE/phone.sh" wait "$d"
 	done
+	# slow KSM down once what the boots brought has merged (see the top); a later `up` speeds it up again first
+	idle_scan=${AGENT_SIM_KSM_IDLE_SCAN:-100}
+	if [ "$ksm_on" = 1 ] && [ "$idle_scan" -lt 1000 ]; then
+		(sleep 120 && echo "$idle_scan" | sudo -n tee "$ksm/pages_to_scan" >/dev/null 2>&1) </dev/null >/dev/null 2>&1 &
+		disown
+	fi
 	;;
 take)
 	for d in $(phones); do

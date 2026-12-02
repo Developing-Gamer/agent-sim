@@ -26,6 +26,10 @@
 #   X86SIM_IO_MAX=0           x86Sim's desktop throttle off: by default it runs the phone in a scope with disk reads
 #                             and writes capped at 40 MB/s and low CPU and IO weight, which on a server only slows
 #                             cold boots (and moves the phone out of this unit's accounting)
+#   AGENT_SIM_HOST_MEMORY=1   let the phone swap to compressed RAM (zram, which scripts/setup-vm.sh sets up): some cloud
+#                             images forbid swap to every user service at boot (user.slice memory.swap.max=0, which
+#                             Boat writes again at every resume); without swap the kernel killed one phone in most
+#                             runs of eight on 16 GB. Only when zram swap is on and sudo needs no password; =0 leaves it
 # The frame ring lives under x86Sim's cache directory (~/.cache/x86sim) rather than /run/user: x86Sim's container does not always see the host's
 # /run/user (no login session on a server), and then no frame ever reaches the host.
 set -Eeuo pipefail
@@ -269,6 +273,11 @@ start)
 		X86SIM_* | A64_* | LP_* | VK_* | MESA_* | SIMFB_* | DSERVER_*) passthrough+=(--setenv="$name") ;;
 		esac
 	done < <(env)
+	# swap for phones (AGENT_SIM_HOST_MEMORY above): only to zram, never only to a disk
+	if [ "${AGENT_SIM_HOST_MEMORY:-1}" = 1 ] && [ "$(cat /sys/fs/cgroup/user.slice/memory.swap.max 2>/dev/null)" = 0 ] &&
+		grep -q '^/dev/zram' /proc/swaps; then
+		echo max | sudo -n tee /sys/fs/cgroup/user.slice/memory.swap.max >/dev/null 2>&1 || true
+	fi
 	# let the kernel merge this phone's memory pages with identical ones of other phones (KSM; takes effect while
 	# /sys/kernel/mm/ksm/run is 1, which pool.sh sets for two or more phones; AGENT_SIM_KSM=0 opts out)
 	# Needs Linux 6.4+ (per-process merging); on older kernels systemd refuses to start the unit, so probe first.
