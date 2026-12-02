@@ -17,6 +17,10 @@
   phone), and a phone whose Darling server exited is restarted (about 45 s). Touch and key commands wait for it instead
   of failing (up to 3 minutes; they also wait the 15 s the watchdog takes to notice), and `agent-sim status` and
   `doctor` show a phone it is bringing back as recovering, and a touch socket that does not answer.
+- `setup-vm.sh` repairs a pre-translated image that x86Sim's builders left mostly out: on a fresh machine all builders
+  but the first could fail to reach the container's shellspawn, and 928 of 1725 chunks stayed "failed" while the
+  image counted as current (`update --force` does not retry them). With more than 300 failed, setup builds them again
+  one builder at a time (about 3 minutes); a setup run with phones running only says so.
 - Many phones on one VM (docs/BENCHMARKS.md, "Eight phones and more", with a CPU profile of eight phones playing a
   game): `setup-vm.sh` adds compressed swap in RAM (zram, half of RAM, zstd) and lets phones use it where the cloud
   image forbids swap to user services (Boat sets `user.slice` `memory.swap.max=0` at every boot; `phone.sh` lifts it

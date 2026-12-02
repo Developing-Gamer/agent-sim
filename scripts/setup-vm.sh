@@ -332,5 +332,22 @@ if [[ $(aot_status) != *"(current)"* ]] || [ ! -e "$calm" ] || [ ! -e "$granted"
 	done
 	aot_status
 fi
+# x86sim-aot's builders start together, and on a fresh machine all but the first could fail to reach the
+# container's shellspawn ("Error connecting to shellspawn ... No such file or directory" in their logs): 928 of
+# 1725 chunks were left out of the image as "failed" (their code is then translated as it runs), and
+# `update --force` does not retry them; the image still counts as current. One builder at a time builds them (about
+# 3 minutes on 8 vCPU). Checked at every setup, so running setup again repairs such an image.
+status=$("$X" aot --device "$DATA/var/device-a64-$DEVICE" status 2>/dev/null) || true
+failed=$(awk 'match($0, /[0-9]+ failed/) { print substr($0, RSTART, RLENGTH) + 0; exit }' <<<"$status")
+if [ "${failed:-0}" -gt 300 ]; then
+	if [ -n "$(systemctl --user list-units 'agent-sim-phone-*' --state=active --no-legend 2>/dev/null)" ]; then
+		echo "setup-vm.sh: $failed chunks of the pre-translated image failed to build; stop the phones and run setup" \
+			"again to build them" >&2
+	else
+		echo "setup-vm.sh: $failed chunks of the pre-translated image failed to build; building them one at a time"
+		"$X" aot --device "$DATA/var/device-a64-$DEVICE" update --only / --force --workers 1 ||
+			echo "setup-vm.sh: that pass failed too; the phone runs on the image as it is" >&2
+	fi
+fi
 
 log "Done. Start the phone with:  scripts/phone.sh start $DEVICE && scripts/phone.sh wait $DEVICE"
