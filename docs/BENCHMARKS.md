@@ -109,11 +109,106 @@ Metal) was slower. A phone that animates costs far more than the at-rest figures
 WebContent, MobileSafari and backboardd together use about one core per phone, and the VM runs 130 000 to 220 000
 context switches a second. The 1x phones are `--fidelity compact` (a device type of agent-sim's own, "iPhone 17 Pro
 (at 1x)": the iPhone 17 Pro at 402×874, scale 1, added to x86Sim's `devicetypes-a64.json`). Six phones is the point
-where all of them stay smooth; eight dropped to about 17.
+where all of them stay smooth; eight dropped to about 17 (later measurements, below, put eight at 23 to 27 with a
+healthy pre-translated image).
 
 x86Sim 0.8 publishes a frame only for a reader that asks for it (the frame ring's `want_ns`, offset 48): a phone that
 nothing reads publishes one frame a second. agent-sim's readers ask; a tool that reads the ring itself must too
 (`crates/agent-sim/src/ring.rs`).
+
+### Eight phones and more: a profile and what it changed (Boat `large`, 8 vCPU / 16 GB, AMD EPYC with AVX-512)
+
+The same game and bots as above (capped at 30 fps, compact 1x, `AGENT_SIM_SERVICES=min`, `LP_NUM_THREADS=2`), measured
+more carefully: each configuration boots its phones, plays one warm-up run that is thrown away (after a boot, Safari
+and SpringBoard translate their code live and the first minute is 2 to 6 fps slower), then three runs of 60 s, each
+with Safari started fresh. Frames per second are the bots' (frames seen from the ring), mean per phone over the
+minute; "lowest p10" is the worst phone's tenth-percentile second. Run-to-run noise is about ±2 fps at eight phones.
+The rig is in `bench/many-phones` (`final.sh before|after N ANIM TAG`).
+
+**Where the CPU goes** (`perf record -a -g` for 25 s with six phones playing, 5.5 of 8 cores busy, 227 000 context
+switches a second; `x86sim profile` for each process's guest functions):
+
+| Share of busy CPU | What |
+|---|---|
+| 35% | translated guest code: MobileSafari 10%, WebContent 8%, the Core Animation commit threads 7%, SpringBoard, backboardd, iosurfaced, metalhostd 1 to 2% each. Flat profiles: `objc_msgSend`, `CA::Render::Updater`, `HitTestTree`, WebCore layout, nothing above 5% |
+| 28% | the kernel inside system calls, almost all of it Darling's Mach messaging: `sendmsg`/`sendmmsg` 6.7%, `recvmsg`/`recvmmsg` 4.3%, `futex` 3.9%, `read` 4.1% (3.4% is darlingserver reading `/proc/<pid>/maps`), `epoll` 2.1%, `process_vm_readv`/`writev` 1.5% |
+| 7% | darlingserver's own code (locks, message queues). With its kernel time, darlingserver is 18% of all CPU |
+| 6% | drawing: mtlvk 3.2% and lavapipe's rasterizer 3.1% (at 1x the drawing is cheap) |
+| 3.4% / 3.3% | reschedule IPIs and interrupts / KSM's scanner (ksmd) |
+| 1.9% | the bots (Python) |
+| 0.5% | the translator itself (dynarmic compiling); the AOT image covers nearly everything |
+
+So the CPU is not in rendering and not in translating: it is in running translated UI code and in Darling's
+message passing between a phone's processes (each `mach_msg` is a round trip through darlingserver over a Unix
+socket). darlingserver answers every `mach_vm_map` of a shared memory entry (XPC and IOSurface buffers, every frame)
+by opening and parsing `/proc/<pid>/maps` again (`Process::memoryRegionInfo`), 3 to 4% of the machine; caching it
+would have to happen in x86Sim's Darling. IPC is low (0.87 instructions per cycle) and the VM takes 38 million iTLB
+misses a second. backboardd's frame log shows the drawing chain is latency-bound: "1201 swaps waited for the GPU to
+catch up (16.1 ms on average)".
+
+**Per phone memory** (eight phones, PSS): mtlvk 216 MB (mostly heap and 53 MB of buffers shared with the phone),
+SpringBoard 140, MobileSafari 99, WebContent 79, backboardd 67; 73 processes and about 1.2 GB a phone, plus 160 to
+195 MB of page tables a phone (1.3 to 1.5 GB for eight: page tables cannot be shared or swapped). KSM shares 2 to
+4.7 GB across eight phones.
+
+**What changed and what it bought** (eight phones unless said; before = this repository's previous defaults):
+
+| | Before | After |
+|---|---|---|
+| Six phones playing | 27.3, 26.8, 27.4 fps (lowest p10 24.0); 5.1 to 5.5 cores | (unchanged) |
+| Eight phones playing, fps of the phones that ran | 24.9, 25.3, 26.7 (7 of 8 ran: one phone's backboardd died) | 25.2, 23.0, 27.1 (7, 7 and 6 of 8 ran, same cause) |
+| CPU, eight phones | 5.6 to 6.4 cores, ksmd 0.18 to 0.23 | 5.2 to 6.6 cores, ksmd 0.03 |
+| Phones killed for memory | one OOM kill in three clean sessions of eight phones (three more while a 1.7 GB tmpfs, below, also held memory), with 10 GB of swap free that phones could not use | none in 3 sessions of 8, 10 and 12 phones |
+| Ten phones playing | (not run: no memory) | 17.0, 13.8, 22.5 fps (10, 9 and 9 of 10 ran); 6.7 to 7.7 cores, 4.9 GB in zram |
+| Twelve phones booted, six playing, six at the home screen | (not run: no memory) | 17.1, 18.1, 15.4 fps (5 of 6 ran); 6.7 to 6.9 cores; 10.2 GB used, 2.8 GB in zram |
+| Twelve phones at the home screen | | 0.8 cores in all; 7.1 GB used, 6.3 GB in zram |
+
+Eight phones all smooth is within reach of the CPU (the seven that ran averaged 23 to 27 fps on 5.2 to 6.6 cores,
+both before and after); what stops it is the backboardd crash below. Ten phones fit in memory now and play at 14 to
+22 fps; twelve fit at rest. The six phones at the home screen in the mixed run cost more CPU than at rest (6.7 to 6.9
+cores against 5.3 for six playing alone), most likely swapping in and out of zram under pressure.
+
+The two changes kept:
+
+- **Compressed swap that phones can use** (`scripts/setup-vm.sh`, `AGENT_SIM_HOST_MEMORY`): Boat's image sets
+  `memory.swap.max=0` on `user.slice` at every boot, so phones could never swap and with eight phones the kernel
+  killed one (SpringBoard or MobileSafari) in most sessions with 10 GB of swap free. Setup now adds zram (half of RAM,
+  zstd, about 4 to 1 here: 5.9 GB of phone memory in 1.4 GB) and `phone.sh` lifts the cgroup limit when zram is on.
+  A disk swap file instead let the kernel push 8.9 GB to disk and fps fell to 15.
+- **KSM slows down after the boots** (`scripts/pool.sh`, `AGENT_SIM_KSM_IDLE_SCAN=100`): ksmd at 1000 pages per 20 ms
+  used 0.15 to 0.3 of a core with eight phones; 100 pages keeps merging new pages and costs 0.02 to 0.05. In
+  interleaved runs: 17.3 and 22.2 fps against 17.5 and 19.0 with the fast scan (a slow session); stopping KSM entirely
+  gave 26.1 and 23.9 against 24.5 and 23.1. The CPU saving is certain; the fps gain (about 1.3) is within the noise
+  of single runs but showed in both sessions.
+
+Tried and not kept (eight phones, interleaved with the default in the same session):
+
+| Change | Result | Why not |
+|---|---|---|
+| Each phone pinned to one CPU (`CPUAffinity`, Seastar-style) | 19.5 fps against 26.2; worst p10 7.9 | a frame is a chain of four or five processes that needs bursts above one core |
+| Two phones per pair of CPUs | 15.6 against 23.4 and 24.9 | the same, worse |
+| Each phone on two CPUs, rings overlapping | 24.5 against 23.4 and 24.9 | no gain; the scheduler already spreads them |
+| EEVDF `base_slice_ns` 1 ms / 6 ms (default 2.8) | 22.4, 23.0 / 19.4, 19.6 against 24.5, 23.1 | shorter slices cost switches, longer ones latency |
+| WebContent without JavaScriptCore's JIT (`JSC_useJIT=0`, like V8's jitless) | 11.9, 16.9 fps against 19.0, 21.2; a JS-heavy page 690 to 740 ms against 320 to 370 (loops 5 times slower) | the game's JIT code is translated once and stays hot; the interpreter is slower |
+| The AOT image on 2 MB pages (`X86SIM_A64_AOT_HUGE=1`, `X86SIM_A64_THP=1`, a `huge=always` tmpfs at `/tmp/x86sim-a64-img`) | the copy was built (1744 MB on 2 MB pages) but no process mapped it: guest processes inherit `PR_SET_THP_DISABLE` and x86Sim's exception needs Linux 6.18 (the VM has 6.8); the 1.7 GB copy pushed two of eight phones into the OOM killer | needs a newer kernel; costs 1.7 GB of RAM |
+| App accessibility off | 19.9, 19.5 against 19.0, 17.5 | inside the noise, and `agent-sim snapshot` needs it on |
+| `AGENT_SIM_JIT_LIVE=0` (apps use the shared image instead of their own code caches) | 21.6 against about 21 (one run, one phone lost) | not shown to help; kept as is |
+| `LP_NUM_THREADS=1` | 25 against 27 (six phones, earlier) | slower frames |
+| CPU frequency governor | not available: the VM has no cpufreq | |
+
+Things that matter more than any setting:
+
+- **A healthy pre-translated image.** An `aot update` that ran while Boat was still restoring the VM's disk (its home
+  is a FUSE filesystem for the first minutes after a resume, where Darling cannot bind sockets: "Invalid cross-device
+  link") marked 1233 chunks failed, and x86Sim's boot-time upkeep then assembled an image of 337 chunks (0.9 million
+  blocks) instead of 1720 (10.7 million): with it, eight phones played at 14 to 17 fps on 7.6 cores. `x86sim aot
+  update --force` with no phone running rebuilt it. Check `x86sim aot status` when phones are slower than expected.
+- **The host.** The VM moved between three physical hosts during this work (a resume can land anywhere), and on one
+  of them the same eight phones ran at 0.59 instructions per cycle instead of 0.87.
+- **backboardd dying under load.** In most eight- and ten-phone sessions one phone's backboardd hit a native `abort()`
+  in the translator (no frames printed, right after a JIT cache save and a touch client disconnecting) and launchd did
+  not start it again: that phone shows no new frames and its touch socket refuses connections. This is x86Sim's, and
+  it is what keeps "eight phones, all smooth" from being reliable; it was not seen with six.
 
 ## Fidelity: fast and high (Zen 5 EPYC 4585PX, 8 vCPU)
 
@@ -189,5 +284,5 @@ them again). For the 2x phone at full size (804×1748):
 ## Not measured yet
 
 - Scrolling performance per phone with several phones animating at once.
-- Pinning the drawing threads to their own cores; Linux 6.11+.
+- Pinning only lavapipe's drawing threads to their own cores (whole phones pinned were slower, above).
 - End-to-end touch-to-pixels in a browser.

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Many phones on one VM (docs/BENCHMARKS.md, "Eight phones and more", with a CPU profile of eight phones playing a
+  game): `setup-vm.sh` adds compressed swap in RAM (zram, half of RAM, zstd) and lets phones use it where the cloud
+  image forbids swap to user services (Boat sets `user.slice` `memory.swap.max=0` at every boot; `phone.sh` lifts it
+  again when zram is on). Without it, eight phones on 16 GB lost one to the kernel's OOM killer with 10 GB of swap free;
+  with it, 8, 10 and 12 phones ran without one. `AGENT_SIM_HOST_MEMORY=0` leaves the machine as it is.
+- `pool.sh up` slows KSM's scan to 100 pages (`AGENT_SIM_KSM_IDLE_SCAN`) two minutes after the last boot: the fast scan
+  cost 0.15 to 0.3 of a core with eight phones (now 0.02 to 0.05).
+
 - New setups use x86Sim 0.8.1 (from 0.7.3). Its own translator already has what `patches/x86sim` fixed (web workers
   work unpatched), so setup now uses it as it is. x86Sim 0.8 gives freed guest memory back to the machine, and it
   copies a frame into the ring only for a reader that asks.

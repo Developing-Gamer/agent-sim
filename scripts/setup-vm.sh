@@ -16,6 +16,8 @@
 #                    about 1.5 times the frame rate when several phones animate at once (docs/BENCHMARKS.md). Text and
 #                    icons are coarser; the screen is what an agent sees when it asks for a screenshot.
 #   AGENT_SIM_PATCH_X86SIM=0   keep x86Sim's own translator (skips the fixes in patches/x86sim)
+#   AGENT_SIM_HOST_MEMORY=0    leave swap alone (by default setup adds zram, compressed swap in RAM, and lets phones
+#                              use it; several phones on one machine need it, docs/BENCHMARKS.md)
 #
 # Apple's iOS runtime is downloaded from Apple onto this machine (about 8 GB) and never leaves it.
 set -Eeuo pipefail
@@ -97,6 +99,48 @@ fi
 for _ in $(seq 20); do [ -S "/run/user/$(id -u)/bus" ] && break; sleep 0.5; done
 export XDG_RUNTIME_DIR=/run/user/$(id -u)
 export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
+
+# Memory for several phones (docs/BENCHMARKS.md, "Eight phones and more"): a phone holds a few hundred MB it rarely
+# touches, which compressed swap in RAM (zram, zstd: about 4 to 1 here) keeps at a quarter of the size, with no disk
+# I/O. Some cloud images (Boat's among them) also forbid swap to every user service (user.slice MemorySwapMax=0): phones
+# then never swap however much swap there is, and with eight phones on 16 GB the kernel killed a phone in most runs.
+# AGENT_SIM_HOST_MEMORY=0 leaves the machine as it is.
+if [ "${AGENT_SIM_HOST_MEMORY:-1}" = 1 ]; then
+	log "Letting phones use compressed swap (zram)"
+	sudo=(sudo)
+	[ -t 0 ] || sudo=(sudo -n)
+	if [ "$(cat /sys/fs/cgroup/user.slice/memory.swap.max 2>/dev/null)" = 0 ]; then
+		"${sudo[@]}" systemctl set-property user.slice MemorySwapMax=infinity ||
+			echo "setup-vm.sh: could not allow swap for user services (needs root)" >&2
+	fi
+	# half of RAM as zram (its pages take about an eighth of RAM once compressed), set up again at every boot
+	if ! grep -q '^/dev/zram' /proc/swaps; then
+		"${sudo[@]}" tee /usr/local/sbin/agent-sim-zram >/dev/null <<-'SH' &&
+		#!/bin/sh
+		# agent-sim: compressed swap in RAM for phones (scripts/setup-vm.sh)
+		grep -q '^/dev/zram' /proc/swaps && exit 0
+		modprobe zram num_devices=1 || exit 0
+		[ -e /sys/block/zram0 ] || exit 0
+		echo zstd > /sys/block/zram0/comp_algorithm 2>/dev/null || true
+		echo "$(($(awk '/^MemTotal/{print $2}' /proc/meminfo) / 2))K" > /sys/block/zram0/disksize
+		mkswap /dev/zram0 >/dev/null && swapon -p 100 /dev/zram0
+		SH
+			"${sudo[@]}" chmod 755 /usr/local/sbin/agent-sim-zram &&
+			"${sudo[@]}" tee /etc/systemd/system/agent-sim-zram.service >/dev/null <<-'UNIT' &&
+			[Unit]
+			Description=agent-sim: compressed swap in RAM (zram) for phones
+			[Service]
+			Type=oneshot
+			RemainAfterExit=yes
+			ExecStart=/usr/local/sbin/agent-sim-zram
+			[Install]
+			WantedBy=multi-user.target
+			UNIT
+			"${sudo[@]}" systemctl daemon-reload &&
+			"${sudo[@]}" systemctl enable --now agent-sim-zram.service >/dev/null 2>&1 ||
+			echo "setup-vm.sh: zram swap not set up (needs root and the zram module)" >&2
+	fi
+fi
 
 if [ ! -x "$X" ]; then
 	log "Downloading x86Sim $X86SIM_VERSION"
