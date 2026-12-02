@@ -266,9 +266,50 @@ pub fn hid(dev: &Device) -> crate::input::Hid {
     })
 }
 
-/// Whether the phone's touch socket (simhid, served by backboardd) takes a connection.
+/// Whether the phone's touch socket (simhid, served by backboardd) takes a connection. The connect never blocks: a
+/// backboardd that stopped accepting but keeps its socket fills the accept queue, where a blocking connect would wait
+/// for good.
 pub fn touch_answers(dev: &Device) -> bool {
-    std::os::unix::net::UnixStream::connect(dev.hid_socket()).is_ok()
+    connects_now(&dev.hid_socket())
+}
+
+#[cfg(target_os = "linux")]
+fn connects_now(path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: a zeroed sockaddr_un is valid; the path is copied in bounds (checked) and NUL-terminated by the zeroing.
+    #[allow(unsafe_code)]
+    unsafe {
+        let mut addr: libc::sockaddr_un = std::mem::zeroed();
+        if bytes.len() >= addr.sun_path.len() {
+            return false;
+        }
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        for (d, s) in addr.sun_path.iter_mut().zip(bytes) {
+            *d = *s as libc::c_char;
+        }
+        let fd = libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        );
+        if fd < 0 {
+            return false;
+        }
+        // A full accept queue gives EAGAIN at once instead of waiting.
+        let ok = libc::connect(
+            fd,
+            &addr as *const libc::sockaddr_un as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+        ) == 0;
+        libc::close(fd);
+        ok
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn connects_now(path: &std::path::Path) -> bool {
+    std::os::unix::net::UnixStream::connect(path).is_ok()
 }
 
 /// What to do about a phone that does not answer.

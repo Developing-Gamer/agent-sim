@@ -418,8 +418,8 @@ start)
 		"$X" shell -c "A64_DEVICE=$DIR A64_KEEP=1 SECS=7200 cli/libexec/arm64/boot-a64.sh ${AGENT_SIM_EXTRA_JOBS-$DEFAULT_EXTRA_JOBS}"
 	echo "phone.sh: starting $DEVICE (journalctl --user -u $UNIT)"
 	# the watchdog (phone.sh watch, below), in a unit of its own; a restart by the watchdog keeps the one running
+	[ -z "${AGENT_SIM_IN_WATCH:-}" ] && rm -f "$HEALING"
 	if [ "${AGENT_SIM_WATCH:-1}" = 1 ] && [ -z "${AGENT_SIM_IN_WATCH:-}" ]; then
-		rm -f "$HEALING"
 		wenv=()
 		while IFS='=' read -r name _; do
 			case $name in
@@ -516,6 +516,9 @@ penv)
 	;;
 stop)
 	stop_phone
+	# an explicit stop ends any recovery: a marker left by a watchdog stopped mid-heal would make the phone look
+	# like it is recovering, and make touches wait for it, after the next start
+	rm -f "$HEALING"
 	;;
 status)
 	systemctl --user is-active "$UNIT" || true
