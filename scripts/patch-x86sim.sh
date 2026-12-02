@@ -5,7 +5,7 @@
 #   scripts/patch-x86sim.sh           build and install
 #   scripts/patch-x86sim.sh restore   put x86Sim's own library back
 #
-# The patches change x86Sim source and are under x86Sim's license (GPL-3.0-or-later); they are meant for upstream.
+# The patches change x86Sim source and are under x86Sim's license (GPL-3.0-or-later).
 # The build fetches x86Sim's tagged source and dynarmic from GitHub, needs about 2 GB and takes 5-10 minutes.
 set -Eeuo pipefail
 
@@ -66,8 +66,8 @@ if [ ! -d "$SRC/.git" ]; then
 	git clone -q --depth 1 --branch "v$X86SIM_VERSION" https://github.com/x86sim/x86sim.git "$SRC"
 fi
 git -C "$SRC" checkout -q -- .
-# Each patch is meant to land upstream. One that x86Sim's source already contains, or no longer matches because
-# upstream fixed the same code its own way, is skipped with a note, so setup keeps working on newer releases.
+# A patch that x86Sim's source already contains, or that no longer matches because a release changed the same code
+# its own way, is skipped with a note, so setup keeps working on newer releases.
 applied=0
 for p in "$PATCHES"/*.patch; do
 	name=$(basename "$p")
@@ -77,8 +77,8 @@ for p in "$PATCHES"/*.patch; do
 	elif git -C "$SRC" apply --check --reverse "$p" 2>/dev/null; then
 		echo "patch-x86sim.sh: x86Sim $X86SIM_VERSION already includes $name; skipping it"
 	else
-		echo "patch-x86sim.sh: $name does not apply to x86Sim $X86SIM_VERSION (upstream changed that code," \
-			"likely fixing it there); skipping it. See patches/x86sim/README.md" >&2
+		echo "patch-x86sim.sh: $name does not apply to x86Sim $X86SIM_VERSION (that release changed the code," \
+			"likely fixing it); skipping it. See patches/x86sim/README.md" >&2
 	fi
 done
 if [ "$applied" = 0 ]; then

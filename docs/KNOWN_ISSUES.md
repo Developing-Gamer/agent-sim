@@ -89,7 +89,7 @@ problem. `snapshot` waits up to 10 s for the app (8 s for web content) rather th
 
 `x86sim aot update` sometimes stops with "constant pool conflict" on one library (seen on SpringBoard after training
 runs from several phones). The image already built stays in use, so the phone runs; that library's newly hot code is
-translated as it runs instead. setup-vm.sh carries on with a warning. An x86Sim issue, to report upstream.
+translated as it runs instead. setup-vm.sh carries on with a warning.
 
 ### Siri does not open
 
