@@ -135,6 +135,15 @@ pub fn signal(pid: u32, sig: i32) -> Result<()> {
     Ok(())
 }
 
+/// Ends a process group (a test run started with its own group) and everything in it.
+pub fn kill_group(pgid: u32) {
+    // SAFETY: kill(2) on a process group we started; a negative pid names the group. No memory is shared.
+    #[allow(unsafe_code)]
+    unsafe {
+        libc::kill(-(pgid as libc::pid_t), libc::SIGKILL);
+    }
+}
+
 /// agent-sim's home: `$AGENT_SIM_HOME`, else `~/.local/share/agent-sim`.
 pub fn home() -> Result<PathBuf> {
     if let Some(d) = std::env::var_os("AGENT_SIM_HOME") {

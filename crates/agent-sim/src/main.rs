@@ -1,3 +1,4 @@
+mod artifacts;
 mod ax;
 mod cmd;
 mod device;
@@ -10,7 +11,11 @@ mod mcp;
 mod phone;
 mod ring;
 mod serve;
+mod shard;
+mod testenv;
+mod testrun;
 mod video;
+mod visual;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -57,7 +62,11 @@ enum Command {
     /// say what is missing. Exits 1 when something blocks.
     Doctor,
     /// Boot the phone and wait for its home screen.
-    Up,
+    Up {
+        /// Restore the phone from this saved phone first (`agent-sim snapshot-phone save NAME`).
+        #[arg(long)]
+        snapshot: Option<String>,
+    },
     /// Shut the phone down.
     Down,
     /// List the phones on this machine and whether they run.
@@ -68,11 +77,33 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Save the screen as a PNG.
+    /// Save the screen as a PNG, or compare it with a baseline (--compare): exit 1 when more than --tolerance
+    /// percent of the pixels differ.
     Screenshot {
-        /// Output file.
+        /// Output file (with --compare: also save the screenshot here).
         #[arg(short, long)]
         out: Option<PathBuf>,
+        /// A baseline PNG to compare the screen with.
+        #[arg(long)]
+        compare: Option<PathBuf>,
+        /// Percent of the pixels that may differ.
+        #[arg(long, default_value_t = 0.1, requires = "compare")]
+        tolerance: f64,
+        /// Largest difference in a color channel (0-255) that still counts as the same pixel.
+        #[arg(long, default_value_t = 8, requires = "compare")]
+        threshold: u8,
+        /// Write the difference as a PNG: the baseline in gray, differing pixels red, masked ones blue.
+        #[arg(long, requires = "compare")]
+        diff: Option<PathBuf>,
+        /// Leave a rectangle out: X,Y,W,H in image pixels (repeatable), e.g. a clock or an animation.
+        #[arg(long, requires = "compare")]
+        mask: Vec<String>,
+        /// Compare this PNG instead of the phone's screen.
+        #[arg(long, requires = "compare")]
+        image: Option<PathBuf>,
+        /// Write the screenshot as the baseline when there is none yet, and pass.
+        #[arg(long, requires = "compare")]
+        update: bool,
     },
     /// Tap an element (@e3 from the last snapshot), a point (x y, in screen points), or the first element whose
     /// text matches.
@@ -171,9 +202,85 @@ enum Command {
         /// Skip this test (repeatable).
         #[arg(long)]
         skip_testing: Vec<String>,
-        /// Also write a JUnit report here.
+        /// Also write a JUnit report here (with --shards, one report for every phone).
         #[arg(long)]
         junit: Option<String>,
+        /// Split the run over this many phones from the pool at once (`agent-sim pool up N` first).
+        #[arg(long, default_value_t = 1)]
+        shards: usize,
+        /// What stays together on one phone: a test class, or a whole test target.
+        #[arg(long, default_value = "class", value_parser = ["class", "bundle"])]
+        shard_by: String,
+        /// Phones to test on instead of the pool (comma-separated); a shard on each unless --shards says fewer.
+        #[arg(long, value_delimiter = ',')]
+        devices: Vec<String>,
+        /// Run failed tests again up to N times; one that then passes is reported flaky and does not fail the run.
+        #[arg(long, default_value_t = 0)]
+        retry_failed: u32,
+        /// Write what a CI job uploads here: per failed test a screenshot and video of the failure, the UI snapshot,
+        /// the app's logs and crash report and the phone's state; index.html, summary.md, junit.xml.
+        #[arg(long)]
+        artifacts: Option<PathBuf>,
+        /// Capture artifacts for every test, not only failed ones.
+        #[arg(long, requires = "artifacts")]
+        artifacts_all: bool,
+        /// The app whose logs go into the artifacts (default: --app's bundle id).
+        #[arg(long)]
+        bundle_id: Option<String>,
+        /// Restore each phone from this saved phone (`agent-sim snapshot-phone save NAME`) before its tests.
+        #[arg(long)]
+        snapshot: Option<String>,
+        /// Seconds a shard may run before its phone counts as hung: it is replaced and the shard runs again once.
+        #[arg(long, default_value_t = 3600)]
+        shard_timeout: u64,
+    },
+    /// Set the phone up for a test run in one go: appearance, language and region, time zone, text size, status
+    /// bar, location, permissions, keychain. With nothing given, prints the current settings. The phone's clock cannot
+    /// be set (it reads this machine's time); --status-bar-time fixes the time screenshots show.
+    Env {
+        #[arg(long, value_parser = ["light", "dark"])]
+        appearance: Option<String>,
+        /// Preferred languages, e.g. fr-CA,en (apps take them at their next start).
+        #[arg(long)]
+        language: Option<String>,
+        /// Region format, e.g. fr_CA.
+        #[arg(long)]
+        locale: Option<String>,
+        /// Time zone, e.g. Europe/Paris, or host (applies at the next boot; see --restart).
+        #[arg(long)]
+        timezone: Option<String>,
+        /// Dynamic Type size: extra-small ... extra-extra-extra-large, accessibility-medium ... accessibility-extra-extra-extra-large.
+        #[arg(long)]
+        content_size: Option<String>,
+        /// Status bar time, e.g. 9:41.
+        #[arg(long)]
+        status_bar_time: Option<String>,
+        /// Status bar battery percentage.
+        #[arg(long)]
+        battery: Option<u8>,
+        /// Simulated location, LAT,LON.
+        #[arg(long, allow_hyphen_values = true)]
+        location: Option<String>,
+        /// Grant a permission without a prompt: SERVICE=BUNDLE_ID (repeatable), e.g. photos=com.example.app.
+        #[arg(long)]
+        grant: Vec<String>,
+        /// Delete every keychain item.
+        #[arg(long)]
+        keychain_reset: bool,
+        /// Reboot the phone so a new time zone and language apply now.
+        #[arg(long)]
+        restart: bool,
+    },
+    /// Save the phone's state (apps, data, settings) and go back to it: a copy made with x86Sim's clone while the
+    /// phone is off (about 15 s).
+    SnapshotPhone {
+        #[command(subcommand)]
+        action: SnapAction,
+    },
+    /// What a CI job uploads when something fails: `artifacts collect DIR`.
+    Artifacts {
+        #[command(subcommand)]
+        action: ArtifactsAction,
     },
     /// An app's os_log messages and the report of its last run (a crash's cause and backtrace).
     Logs {
@@ -304,6 +411,37 @@ enum Command {
 }
 
 #[derive(Subcommand)]
+enum SnapAction {
+    /// Save the phone as NAME (a running phone is stopped for the copy and booted again).
+    Save { name: String },
+    /// Make the phone a copy of NAME again, and boot it.
+    Restore {
+        name: String,
+        /// Leave it off.
+        #[arg(long)]
+        no_boot: bool,
+    },
+    /// List the saved phones.
+    List,
+    /// Delete a saved phone.
+    Delete { name: String },
+}
+
+#[derive(Subcommand)]
+enum ArtifactsAction {
+    /// The screen (screenshot.png, snapshot.txt), the phone's state (device.txt), an app's logs and crash report
+    /// (logs.txt, with --bundle-id) and an index.html and summary.md, into DIR.
+    Collect {
+        dir: PathBuf,
+        #[arg(long)]
+        bundle_id: Option<String>,
+        /// Also record the next SECS seconds of the screen (video.mp4).
+        #[arg(long, default_value_t = 0.0)]
+        video: f64,
+    },
+}
+
+#[derive(Subcommand)]
 enum LocationAction {
     /// Fix the simulated location to LAT,LON (e.g. `51.5074,-0.1278`).
     Set {
@@ -370,8 +508,17 @@ fn main() -> Result<()> {
             only_testing,
             skip_testing,
             junit,
+            shards,
+            shard_by,
+            devices,
+            retry_failed,
+            artifacts,
+            artifacts_all,
+            bundle_id,
+            snapshot,
+            shard_timeout,
         } => {
-            let args = cmd::test_args(&cmd::TestRun {
+            let run = cmd::TestRun {
                 xctestrun,
                 app,
                 test_bundle,
@@ -380,8 +527,27 @@ fn main() -> Result<()> {
                 only_testing,
                 skip_testing,
                 junit,
-            })?;
-            let code = cmd::test_streamed(&dev()?, &args)?;
+            };
+            let ci = testrun::Ci {
+                shards,
+                shard_by,
+                devices,
+                retry_failed,
+                artifacts,
+                artifacts_all,
+                bundle_id,
+                snapshot,
+                shard_timeout: Duration::from_secs(shard_timeout.max(1)),
+            };
+            let code = if ci.wanted() {
+                // no phone, or the tests could not be listed: nothing ran
+                testrun::run(&name, &run, &ci).unwrap_or_else(|e| {
+                    eprintln!("agent-sim test: {e:#}");
+                    2
+                })
+            } else {
+                cmd::test_streamed(&dev()?, &cmd::test_args(&run)?)?
+            };
             if code != 0 {
                 std::process::exit(code);
             }
@@ -401,7 +567,59 @@ fn main() -> Result<()> {
             phone::script("pool.sh", &a, &[])
         }
         Command::Mcp => mcp::run(&name),
-        Command::Up => cmd::up(&name),
+        Command::Up { snapshot } => match snapshot {
+            Some(s) => say(testenv::restore(&name, &s, true)),
+            None => cmd::up(&name),
+        },
+        Command::Env {
+            appearance,
+            language,
+            locale,
+            timezone,
+            content_size,
+            status_bar_time,
+            battery,
+            location,
+            grant,
+            keychain_reset,
+            restart,
+        } => say(testenv::apply(
+            &name,
+            &testenv::Settings {
+                appearance,
+                language,
+                locale,
+                timezone,
+                content_size,
+                status_bar_time,
+                battery,
+                location,
+                grant,
+                keychain_reset,
+            },
+            restart,
+        )),
+        Command::SnapshotPhone { action } => say(match action {
+            SnapAction::Save { name: snap } => testenv::save(&name, &snap),
+            SnapAction::Restore {
+                name: snap,
+                no_boot,
+            } => testenv::restore(&name, &snap, !no_boot),
+            SnapAction::List => testenv::list(),
+            SnapAction::Delete { name: snap } => testenv::delete(&snap),
+        }),
+        Command::Artifacts { action } => match action {
+            ArtifactsAction::Collect {
+                dir,
+                bundle_id,
+                video,
+            } => say(artifacts::collect(
+                &dev()?,
+                &dir,
+                bundle_id.as_deref(),
+                video.clamp(0.0, 600.0),
+            )),
+        },
         Command::Erase => cmd::erase(&name),
         Command::Appearance { mode } => say(cmd::appearance(&dev()?, &mode)),
         Command::StatusBar {
@@ -450,7 +668,47 @@ fn main() -> Result<()> {
         Command::Down => cmd::down(&name),
         Command::Status => cmd::status(),
         Command::Snapshot { json } => say(cmd::snapshot(&dev()?, json)),
-        Command::Screenshot { out } => say(cmd::screenshot(&dev()?, out)),
+        Command::Screenshot {
+            out, compare: None, ..
+        } => say(cmd::screenshot(&dev()?, out)),
+        Command::Screenshot {
+            out,
+            compare: Some(baseline),
+            tolerance,
+            threshold,
+            diff,
+            mask,
+            image,
+            update,
+        } => {
+            let actual = match image {
+                Some(p) => std::fs::read(&p).with_context(|| format!("reading {}", p.display()))?,
+                None => cmd::screenshot_png(&dev()?)?,
+            };
+            if let Some(o) = &out {
+                std::fs::write(o, &actual).with_context(|| format!("writing {}", o.display()))?;
+            }
+            let masks = mask
+                .iter()
+                .map(|m| visual::Rect::parse(m))
+                .collect::<Result<Vec<_>>>()?;
+            let (ok, msg) = visual::check(
+                &actual,
+                &visual::Check {
+                    baseline,
+                    tolerance,
+                    threshold,
+                    diff,
+                    masks,
+                    update,
+                },
+            )?;
+            println!("{msg}");
+            if !ok {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         Command::Tap { target, hold_ms } => say(cmd::tap(&dev()?, &target, hold_ms)),
         Command::Type { text, keys } => {
             say(cmd::type_text(&dev()?, &text.replace("\\n", "\n"), keys))
@@ -562,6 +820,75 @@ mod tests {
                 assert_eq!(args, vec!["-mode", "demo"]);
             }
             _ => panic!("expected Launch"),
+        }
+    }
+
+    #[test]
+    fn test_parses_ci_options() {
+        let cli = Cli::parse_from([
+            "agent-sim",
+            "test",
+            "--xctestrun",
+            "A.xctestrun",
+            "--shards",
+            "3",
+            "--shard-by",
+            "bundle",
+            "--devices",
+            "pool1,pool2",
+            "--retry-failed",
+            "2",
+            "--artifacts",
+            "out",
+            "--artifacts-all",
+        ]);
+        match cli.command {
+            Command::Test {
+                shards,
+                shard_by,
+                devices,
+                retry_failed,
+                artifacts,
+                artifacts_all,
+                shard_timeout,
+                ..
+            } => {
+                assert_eq!(shards, 3);
+                assert_eq!(shard_by, "bundle");
+                assert_eq!(devices, vec!["pool1", "pool2"]);
+                assert_eq!(retry_failed, 2);
+                assert_eq!(artifacts.unwrap().to_str(), Some("out"));
+                assert!(artifacts_all);
+                assert_eq!(shard_timeout, 3600);
+            }
+            _ => panic!("expected Test"),
+        }
+        assert!(Cli::try_parse_from(["agent-sim", "test", "--artifacts-all"]).is_err());
+        assert!(Cli::try_parse_from(["agent-sim", "screenshot", "--tolerance", "1"]).is_err());
+        match Cli::parse_from([
+            "agent-sim",
+            "screenshot",
+            "--compare",
+            "b.png",
+            "--mask",
+            "0,0,10,10",
+            "--mask",
+            "5,5,1,1",
+        ])
+        .command
+        {
+            Command::Screenshot {
+                compare,
+                mask,
+                tolerance,
+                threshold,
+                ..
+            } => {
+                assert_eq!(compare.unwrap().to_str(), Some("b.png"));
+                assert_eq!(mask.len(), 2);
+                assert_eq!((tolerance, threshold), (0.1, 8));
+            }
+            _ => panic!("expected Screenshot"),
         }
     }
 
