@@ -26,6 +26,8 @@
 #   X86SIM_IO_MAX=0           x86Sim's desktop throttle off: by default it runs the phone in a scope with disk reads
 #                             and writes capped at 40 MB/s and low CPU and IO weight, which on a server only slows
 #                             cold boots (and moves the phone out of this unit's accounting)
+#   AGENT_SIM_WATCH=1         a watchdog beside the phone (`watch` below) restarts backboardd, or the phone, when the
+#                             touch socket stops being served after the boot; =0 leaves a stopped phone as it is
 #   AGENT_SIM_HOST_MEMORY=1   let the phone swap to compressed RAM (zram, which scripts/setup-vm.sh sets up): some cloud
 #                             images forbid swap to every user service at boot (user.slice memory.swap.max=0, which
 #                             Boat writes again at every resume); without swap the kernel killed one phone in most
@@ -61,13 +63,22 @@ DIR=$DATA/var/device-a64-$DEVICE
 RINGS=$CACHE/rings
 RING=$RINGS/x86sim-a64-$DEVICE-simfb.ring
 UNIT=agent-sim-phone-$DEVICE
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 [ -x "$X" ] || { echo "phone.sh: x86Sim is not installed; run scripts/setup-vm.sh" >&2; exit 1; }
 [ -d "$DIR" ] || { echo "phone.sh: no device $DEVICE at $DIR" >&2; exit 1; }
 export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 export DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}
 
+# the watchdog (`watch` below) and the file it keeps while it brings the phone back; agent-sim's touch and key
+# commands wait while it is there instead of failing
+WATCH_UNIT=agent-sim-watch-$DEVICE
+HEALING=$DIR/.agent-sim-healing
+
 stop_phone() {
+	# a restart by the watchdog itself (AGENT_SIM_IN_WATCH) keeps the watchdog running
+	[ -n "${AGENT_SIM_IN_WATCH:-}" ] || systemctl --user stop "$WATCH_UNIT" 2>/dev/null || true
+	systemctl --user reset-failed "$WATCH_UNIT" 2>/dev/null || true
 	systemctl --user stop "$UNIT" 2>/dev/null || true
 	"$X" shell -c "A64_DEVICE=$DIR A64_STOP_ONLY=1 cli/libexec/arm64/boot-a64.sh" >/dev/null 2>&1 || true
 	# Darling's system mode leaves root-owned processes (fuse-overlayfs) in the unit, which the user's systemd cannot
@@ -255,6 +266,96 @@ simhid_up() {
 	return 1
 }
 
+# The phone's backboardd processes (they serve simhid), from the unit's cgroup
+backboardd_pids() {
+	local cg p
+	cg=$(systemctl --user show -p ControlGroup --value "$UNIT" 2>/dev/null) || return 0
+	[ -n "$cg" ] || return 0
+	for p in $(cat "/sys/fs/cgroup$cg/cgroup.procs" 2>/dev/null); do
+		[ "$(cat "/proc/$p/comm" 2>/dev/null)" = backboardd ] && echo "$p"
+	done
+	return 0
+}
+
+# Whether a live backboardd listens on the touch socket. Read from /proc (that process's own network namespace)
+# rather than by connecting: a probe connection would start and end a client thread in backboardd every few seconds.
+touch_served() {
+	local sock p st
+	sock=$(readlink -f "$DIR/data/simhid.sock" 2>/dev/null) || sock=$DIR/data/simhid.sock
+	for p in $(backboardd_pids); do
+		st=$(awk '{print $3}' "/proc/$p/stat" 2>/dev/null) || continue
+		case $st in Z | X | T | t) continue ;; esac
+		# Flags 00010000: a listening socket
+		awk -v s="$sock" '$4 == "00010000" && $8 == s { f = 1 } END { exit !f }' "/proc/$p/net/unix" 2>/dev/null && return 0
+	done
+	return 1
+}
+
+# Whether the phone's Darling server runs (`darlingserver <prefix> ...`): when it exits, every process of the phone
+# freezes or goes with it, launchd_sim included
+server_up() {
+	pgrep -u "$(id -u)" -f "^darlingserver $CACHE/a64prefix-$DEVICE( |\$)" >/dev/null ||
+		pgrep -f "^darlingserver $CACHE/a64prefix-$DEVICE( |\$)" >/dev/null
+}
+
+# Whether backboardd serves the touch socket again and the home screen (or an app) draws
+heal_back() {
+	local i
+	for ((i = 0; i < $1; i++)); do
+		touch_served && X86SIM_DEVICE=$DIR SIMFB_RING_LINUX=$RING "$X" x86sim wait home 30 >/dev/null 2>&1 && return 0
+		server_up || return 1
+		sleep 2
+	done
+	return 1
+}
+
+# The whole phone, booted again (the watchdog keeps running through it)
+heal_restart() {
+	echo "phone.sh watch: $DEVICE: $1; restarting the phone"
+	AGENT_SIM_IN_WATCH=1 "$SELF" start "$DEVICE" >/dev/null 2>&1 || true
+	if AGENT_SIM_IN_WATCH=1 TIMEOUT=900 "$SELF" wait "$DEVICE"; then
+		echo "phone.sh watch: $DEVICE: back after a restart"
+	else
+		echo "phone.sh watch: $DEVICE: the restart did not bring it back" >&2
+	fi
+}
+
+# The watchdog's way back for a phone that stopped serving touches: when Darling's server is gone, a restart of the
+# phone (nothing in it can come back). When only backboardd stopped (it died, or hangs in a crash), what is left of it
+# is ended so launchd_sim starts a new one (its job has KeepAlive), then launchd_sim is asked directly, then the
+# phone is restarted. Each step must bring back the touch socket and the home screen. The marker file ($HEALING) is
+# there throughout, so `agent-sim` commands wait instead of failing.
+heal_phone() {
+	local why=$1 pids rr
+	touch "$HEALING"
+	if ! server_up; then
+		heal_restart "Darling's server exited ($why)"
+		rm -f "$HEALING"
+		return 0
+	fi
+	echo "phone.sh watch: $DEVICE: $why; restarting backboardd"
+	pids=$(backboardd_pids)
+	if [ -n "$pids" ]; then
+		kill -9 $pids 2>/dev/null || sudo -n kill -9 $pids 2>/dev/null || true
+	fi
+	if heal_back 30; then
+		echo "phone.sh watch: $DEVICE: backboardd is back (launchd_sim started it again)"
+		rm -f "$HEALING"
+		return 0
+	fi
+	if server_up && rr=$(runtime_root) && [ -x "$rr/bin/launchctl" ]; then
+		(cd "$DATA" && X86SIM_DEVICE=$DIR timeout 30 "$X" x86sim spawn "$rr/bin/launchctl" kickstart -k system/com.apple.backboardd) \
+			>/dev/null 2>&1 || true
+		if heal_back 30; then
+			echo "phone.sh watch: $DEVICE: backboardd is back (launchctl kickstart)"
+			rm -f "$HEALING"
+			return 0
+		fi
+	fi
+	heal_restart "backboardd did not come back"
+	rm -f "$HEALING"
+}
+
 case $ACTION in
 start)
 	stop_phone
@@ -316,6 +417,49 @@ start)
 		bash -c 'ulimit -Sn "$(ulimit -Hn)" 2>/dev/null; exec "$@"' phone-nofile \
 		"$X" shell -c "A64_DEVICE=$DIR A64_KEEP=1 SECS=7200 cli/libexec/arm64/boot-a64.sh ${AGENT_SIM_EXTRA_JOBS-$DEFAULT_EXTRA_JOBS}"
 	echo "phone.sh: starting $DEVICE (journalctl --user -u $UNIT)"
+	# the watchdog (phone.sh watch, below), in a unit of its own; a restart by the watchdog keeps the one running
+	if [ "${AGENT_SIM_WATCH:-1}" = 1 ] && [ -z "${AGENT_SIM_IN_WATCH:-}" ]; then
+		rm -f "$HEALING"
+		wenv=()
+		while IFS='=' read -r name _; do
+			case $name in
+			AGENT_SIM_* | X86SIM_* | A64_* | LP_* | VK_* | MESA_* | SIMFB_* | DSERVER_* | XDG_* | TIMEOUT) wenv+=(--setenv="$name") ;;
+			esac
+		done < <(env)
+		systemd-run --user --quiet --unit="$WATCH_UNIT" --collect --property=UMask=0022 "${wenv[@]}" \
+			"$SELF" watch "$DEVICE" || echo "phone.sh: $DEVICE: the watchdog did not start" >&2
+	fi
+	;;
+watch)
+	# Runs beside a phone (unit agent-sim-watch-DEVICE, started by `start`, ended by `stop`; AGENT_SIM_WATCH=0: none)
+	# and brings it back when, after the boot, backboardd stops serving the touch socket: a phone whose Darling server
+	# died (patches/x86sim/0004 fixes the cause measured with eight phones), or whose backboardd died and was not
+	# started again, drew no new frame and took no touch until someone restarted it. Checks every
+	# AGENT_SIM_WATCH_SECS (5) s without touching the phone; three failed checks in a row bring it back (heal_phone
+	# above). Its log: journalctl --user -u agent-sim-watch-DEVICE.
+	every=${AGENT_SIM_WATCH_SECS:-5}
+	booted=0
+	bad=0
+	while systemctl --user is-active --quiet "$UNIT"; do
+		sleep "$every"
+		if touch_served; then
+			booted=1
+			bad=0
+			continue
+		fi
+		# not up yet after a boot: `wait` handles that
+		[ "$booted" = 1 ] || continue
+		bad=$((bad + 1))
+		[ "$bad" -ge 3 ] || continue
+		if ! server_up; then
+			heal_phone "the phone stopped"
+		elif [ -z "$(backboardd_pids)" ]; then
+			heal_phone "backboardd exited and was not started again"
+		else
+			heal_phone "backboardd no longer serves the touch socket"
+		fi
+		bad=0
+	done
 	;;
 wait)
 	# A boot can stall for good: the screen stays on the Apple logo, SpringBoard waits on a service that never answers
@@ -377,7 +521,7 @@ status)
 	systemctl --user is-active "$UNIT" || true
 	;;
 *)
-	echo "usage: phone.sh start|wait|stop|status [DEVICE]" >&2
+	echo "usage: phone.sh start|wait|stop|status|watch [DEVICE]" >&2
 	exit 2
 	;;
 esac

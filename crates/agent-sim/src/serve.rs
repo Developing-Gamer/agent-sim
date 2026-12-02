@@ -214,7 +214,7 @@ pub async fn run(opts: Options) -> Result<()> {
             .name("encode".into())
             .spawn(move || encode_loop(s, ring, scale, bitrate))?;
     }
-    let hid = Hid::new(opts.device.hid_socket());
+    let hid = crate::phone::hid(&opts.device);
     std::thread::Builder::new()
         .name("input".into())
         .spawn(move || input_loop(input_rx, hid))?;

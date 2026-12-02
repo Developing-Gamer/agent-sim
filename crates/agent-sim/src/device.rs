@@ -77,4 +77,9 @@ impl Device {
         let link = self.dir.join("data/simhid.sock");
         std::fs::canonicalize(&link).unwrap_or(link)
     }
+
+    /// The file scripts/phone.sh's watchdog keeps while it brings the phone's backboardd back.
+    pub fn healing_marker(&self) -> PathBuf {
+        self.dir.join(".agent-sim-healing")
+    }
 }

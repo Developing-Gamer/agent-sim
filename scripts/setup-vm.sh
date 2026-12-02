@@ -15,7 +15,7 @@
 #   FIDELITY=compact the same 402x874 points drawn at 1x ("iPhone 17 Pro (at 1x)"): a quarter of fast's pixels, so
 #                    about 1.5 times the frame rate when several phones animate at once (docs/BENCHMARKS.md). Text and
 #                    icons are coarser; the screen is what an agent sees when it asks for a screenshot.
-#   AGENT_SIM_PATCH_X86SIM=0   keep x86Sim's own translator (skips the fixes in patches/x86sim)
+#   AGENT_SIM_PATCH_X86SIM=0   keep x86Sim's own translator and Darling server (skips the fixes in patches/x86sim)
 #   AGENT_SIM_HOST_MEMORY=0    leave swap alone (by default setup adds zram, compressed swap in RAM, and lets phones
 #                              use it; several phones on one machine need it, docs/BENCHMARKS.md)
 #
@@ -160,7 +160,7 @@ fi
 "$X" version
 
 if [ "${AGENT_SIM_PATCH_X86SIM:-1}" = 1 ]; then
-	log "Building x86Sim's translator with agent-sim's fixes (patches/x86sim; web workers in Safari)"
+	log "Building x86Sim's translator and Darling server with agent-sim's fixes (patches/x86sim)"
 	# before pre-translating: the pre-translated image is tied to the translator build
 	"$HERE/patch-x86sim.sh"
 fi
@@ -171,7 +171,7 @@ fi
 # mode has no holder. x86Sim picks system mode whenever this install is present and matches its DARLING_ID; after
 # an x86Sim update changes that ID, it falls back to userns mode (or, where user namespaces are blocked, to an outdated
 # system install) until Darling is installed again. sudo asks on a terminal; without one (an agent, a service) it must
-# already be allowed. After patching, so it carries the patched translator.
+# already be allowed. After patching, so it carries the patched translator and server.
 S=$ROOT/x86sim-$X86SIM_VERSION/usr/share/x86sim
 if [ "$(cat /opt/x86sim/darling/.x86sim-complete 2>/dev/null)" != "$(cat "$S/DARLING_ID")" ]; then
 	log "Installing Darling for x86Sim's system mode (/opt/x86sim, root-owned)"

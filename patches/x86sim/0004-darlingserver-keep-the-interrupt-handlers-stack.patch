@@ -1,0 +1,80 @@
+diff --git a/internal-include/darlingserver/thread.hpp b/internal-include/darlingserver/thread.hpp
+index 8fdd019..2c8915a 100644
+--- a/internal-include/darlingserver/thread.hpp
++++ b/internal-include/darlingserver/thread.hpp
+@@ -162,6 +162,9 @@ namespace DarlingServer {
+ 			std::deque<Message> savedReplies;
+ 			std::shared_ptr<Call> interruptedCall = nullptr;
+ 			StackPool::Stack savedStack;
++			// agent-sim: the stack the interrupt is handled on, while the interrupted call's continuation runs from it
++			// (see _handleInterruptEnterForCurrentThread)
++			StackPool::Stack handlerStack;
+ 			std::function<void()> savedContinuation;
+ 			std::function<void()> continuation;
+ 			int signal = 0;
+diff --git a/src/thread.cpp b/src/thread.cpp
+index 5f902ab..cd7e40a 100644
+--- a/src/thread.cpp
++++ b/src/thread.cpp
+@@ -316,6 +316,12 @@ DarlingServer::Thread::~Thread() noexcept(false) {
+ 	if (_stack.isValid()) {
+ 		stackPool.free(_stack);
+ 	}
++	// agent-sim: a handler's stack kept for a continuation that never ran (the thread died first)
++	for (; !_interrupts.empty(); _interrupts.pop()) {
++		if (_interrupts.top().handlerStack.isValid()) {
++			stackPool.free(_interrupts.top().handlerStack);
++		}
++	}
+ 
+ 	if (!_process) {
+ 		return;
+@@ -647,7 +653,17 @@ void DarlingServer::Thread::doWork() {
+ 			// we discard the old stack when either:
+ 			//   * we exit normally (i.e. without suspending); this includes syscall returns.
+ 			//   * or when we suspend with a continuation callback.
+-			stackPool.free(_stack);
++			// agent-sim: except the stack an interrupt is being handled on. The interrupted call's continuation runs
++			// from the handler's frame there; when it suspends again with a new continuation, the handler's frame
++			// (and _syscallReturnHereDuringInterrupt) must outlive it: the new continuation's syscall return jumps
++			// back to it. Freed, another thread took the stack and the jump back ran on its frames (darlingserver
++			// SEGV, every process of the phone gone). The interrupt keeps it (handlerStack) until then.
++			if (_continuationCallback && _interruptedForSignal && !_interrupts.empty() &&
++				_interrupts.top().handlerStack.isValid() && _interrupts.top().handlerStack.base == _stack.base) {
++				_stack = StackPool::Stack();
++			} else {
++				stackPool.free(_stack);
++			}
+ 		}
+ 
+ 		//microthreadLog.debug() << _tid << "(" << _nstid << "): microthread returned to top" << microthreadLog.endLog;
+@@ -2097,6 +2113,12 @@ void DarlingServer::Thread::_handleInterruptEnterForCurrentThread(bool transpare
+ 
+ 	dtape_thread_sigexc_enter(self->_dtapeThread, transparent);
+ 
++	{
++		// agent-sim: the stack this frame lives on stays ours until we're back here (see doWork)
++		std::unique_lock lock(self->_rwlock);
++		interrupt.handlerStack = self->_stack;
++	}
++
+ 	self->_didSyscallReturnDuringInterrupt = false;
+ 	getcontext(&self->_syscallReturnHereDuringInterrupt);
+ 
+@@ -2124,6 +2146,16 @@ void DarlingServer::Thread::_handleInterruptEnterForCurrentThread(bool transpare
+ 	{
+ 		std::unique_lock lock(self->_rwlock);
+ 
++		// agent-sim: back on the handler's stack. A continuation that suspended again ran its successor on a stack
++		// of its own, which we've left for good: free it and make the handler's stack the thread's again.
++		if (interrupt.handlerStack.isValid() && self->_stack.base != interrupt.handlerStack.base) {
++			if (self->_stack.isValid()) {
++				stackPool.free(self->_stack);
++			}
++			self->_stack = interrupt.handlerStack;
++		}
++		interrupt.handlerStack = StackPool::Stack();
++
+ 		if (interrupt.savedStack.isValid()) {
+ 			stackPool.free(interrupt.savedStack);
+ 		}
