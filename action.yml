@@ -1,0 +1,131 @@
+name: agent-sim
+description: Boot iOS simulators on a Linux runner (x86Sim, no Mac, no KVM) for UI tests and agents.
+author: Developing-Gamer
+branding:
+  icon: smartphone
+  color: gray-dark
+
+inputs:
+  phones:
+    description: How many phones to boot (pool1..poolN). Each takes about 2.5 GB of memory and boots in 15-60 s.
+    default: "1"
+  fidelity:
+    description: fast (2x, reduced effects), compact (1x, for many phones) or high (3x, every effect).
+    default: fast
+  agent-sim-version:
+    description: >
+      source builds agent-sim from this action's checkout, so the binary always matches the scripts (needs Rust;
+      a few minutes). latest or a tag (v0.2.0) downloads a release instead.
+    default: source
+  x86sim-version:
+    description: The x86Sim release.
+    default: "0.8.1"
+  runtime-build:
+    description: The iOS runtime build, downloaded from Apple (24B8117 is iOS 27.2).
+    default: 24B8117
+  cache:
+    description: >
+      Keep the iOS runtime (about 27 GB unpacked), x86Sim, its pre-translated code and the prepared phone in the
+      Actions cache. Needs a repository cache limit above GitHub's default 10 GB; on a self-hosted runner the files
+      stay on the machine and this can be false.
+    default: "true"
+  data-dir:
+    description: >
+      Where x86Sim keeps the runtime and phones (X86SIM_DATA). The runtime needs 45 GB free: on GitHub's hosted
+      runners /mnt has the room, the home directory does not.
+    default: ""
+
+outputs:
+  devices:
+    description: The booted phones, comma-separated (pool1,pool2,...), for `agent-sim test --devices` or --device.
+    value: ${{ steps.boot.outputs.devices }}
+  device:
+    description: The first phone (AGENT_SIM_DEVICE is set to it for later steps).
+    value: ${{ steps.boot.outputs.device }}
+  cache-hit:
+    description: Whether the runtime came from the cache.
+    value: ${{ steps.runtime-cache.outputs.cache-hit }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check the runner
+      shell: bash
+      env:
+        DATA_DIR: ${{ inputs.data-dir }}
+        X86SIM: ${{ inputs.x86sim-version }}
+        RUNTIME: ${{ inputs.runtime-build }}
+        FIDELITY_IN: ${{ inputs.fidelity }}
+      run: |
+        [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ] || { echo "::error::agent-sim runs on x86-64 Linux runners (ubuntu-24.04)"; exit 1; }
+        if [ -n "$DATA_DIR" ]; then
+          sudo mkdir -p "$DATA_DIR"
+          sudo chown "$(id -u):$(id -g)" "$DATA_DIR"
+          echo "X86SIM_DATA=$DATA_DIR" >> "$GITHUB_ENV"
+        fi
+        {
+          echo "X86SIM_VERSION=$X86SIM"
+          echo "RUNTIME_BUILD=$RUNTIME"
+          echo "FIDELITY=$FIDELITY_IN"
+        } >> "$GITHUB_ENV"
+
+    - name: Install agent-sim
+      shell: bash
+      env:
+        VERSION: ${{ inputs.agent-sim-version }}
+      run: '"$GITHUB_ACTION_PATH/scripts/ci-action.sh" install "$VERSION"'
+
+    - name: Cache paths
+      id: paths
+      shell: bash
+      run: |
+        "$GITHUB_ACTION_PATH/scripts/ci-action.sh" cache-paths | while IFS='=' read -r k v; do
+          if [ "${k%-path}" != "$k" ]; then
+            # one path per line, as actions/cache takes them
+            { echo "$k<<EOF"; tr ' ' '\n' <<<"$v"; echo EOF; } >> "$GITHUB_OUTPUT"
+          else
+            echo "$k=$v" >> "$GITHUB_OUTPUT"
+          fi
+        done
+
+    - name: Restore the iOS runtime
+      id: runtime-cache
+      if: inputs.cache == 'true'
+      uses: actions/cache/restore@v4
+      with:
+        key: ${{ steps.paths.outputs.runtime-key }}
+        path: ${{ steps.paths.outputs.runtime-path }}
+
+    - name: Restore x86Sim and the prepared phone
+      id: phone-cache
+      if: inputs.cache == 'true'
+      uses: actions/cache/restore@v4
+      with:
+        key: ${{ steps.paths.outputs.phone-key }}
+        path: ${{ steps.paths.outputs.phone-path }}
+
+    - name: Set up x86Sim, the runtime and the base phone
+      shell: bash
+      run: '"$GITHUB_ACTION_PATH/scripts/ci-action.sh" prepare'
+
+    # saved now, before any phone boots from it: later runs start from the same prepared phone
+    - name: Save the iOS runtime
+      if: inputs.cache == 'true' && steps.runtime-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        key: ${{ steps.paths.outputs.runtime-key }}
+        path: ${{ steps.paths.outputs.runtime-path }}
+
+    - name: Save x86Sim and the prepared phone
+      if: inputs.cache == 'true' && steps.phone-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        key: ${{ steps.paths.outputs.phone-key }}
+        path: ${{ steps.paths.outputs.phone-path }}
+
+    - name: Boot the phones
+      id: boot
+      shell: bash
+      env:
+        PHONES: ${{ inputs.phones }}
+      run: '"$GITHUB_ACTION_PATH/scripts/ci-action.sh" boot "$PHONES"'

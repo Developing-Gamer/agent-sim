@@ -1,0 +1,37 @@
+name: Action
+
+# Checks the GitHub Action (action.yml, cleanup/action.yml) and the script behind it without booting a phone: that
+# needs the iOS runtime and a large runner (docs/CI.md).
+on:
+  push:
+    branches: [main]
+    paths: [action.yml, cleanup/**, scripts/ci-action.sh, .github/**]
+  pull_request:
+    paths: [action.yml, cleanup/**, scripts/ci-action.sh, .github/**]
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: actionlint (the workflows)
+        run: |
+          bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.7/scripts/download-actionlint.bash) 1.7.7
+          ./actionlint -color
+      - name: The actions' metadata
+        run: |
+          python3 -c 'import yaml' 2>/dev/null || sudo apt-get install -yqq python3-yaml
+          .github/scripts/check-action.py action.yml cleanup/action.yml
+      - name: shellcheck
+        run: shellcheck scripts/ci-action.sh
+      - name: ci-action.sh without a phone
+        run: |
+          GITHUB_OUTPUT=$(mktemp) scripts/ci-action.sh cache-paths | tee paths
+          grep -qx 'runtime-key=agent-sim-runtime-24B8117' paths
+          grep -q '^phone-path=.*/x86sim-0.8.1 ' paths
+          # a bad phone count is refused before anything starts
+          if scripts/ci-action.sh boot 0 2>err; then exit 1; fi
+          grep -q 'number of phones' err
