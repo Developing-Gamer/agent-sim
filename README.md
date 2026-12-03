@@ -212,7 +212,7 @@ metal2vulkan. agent-sim builds the agent-facing product on top of it:
 agent-sim builds on [x86Sim](https://github.com/x86sim/x86sim), which runs Apple's simulator runtimes on Linux
 through [Darling](https://github.com/darlinghq/darling), [dynarmic](https://github.com/azahar-emu/dynarmic) and
 [metal2vulkan](https://github.com/steelbrain/metal2vulkan). Fixes agent-sim needs in x86Sim itself live in
-[patches/x86sim](patches/x86sim) until they are upstream.
+[patches/x86sim](patches/x86sim), each dropped once an x86Sim release no longer needs it.
 
 Apple's runtimes are downloaded from Apple onto your own machine by x86Sim's runtime downloader and are never part of
 this repository.

@@ -255,6 +255,21 @@ pub fn run(name: &str) -> Vec<Check> {
             };
             v.push(check(level, "phone", format!("{name}: {detail}")));
             if h == phone::Health::Running {
+                if phone::touch_answers(&dev) {
+                    v.push(check(Level::Ok, "touch input", "simhid answers"));
+                } else if dev.healing_marker().exists() {
+                    v.push(check(
+                        Level::Warn,
+                        "touch input",
+                        "stopped; the watchdog is bringing the phone back",
+                    ));
+                } else {
+                    v.push(check(
+                        Level::Fail,
+                        "touch input",
+                        "simhid does not answer: backboardd stopped (`agent-sim up` restarts the phone)",
+                    ));
+                }
                 match phone::springboard_answers(&dev) {
                     Some(true) => v.push(check(Level::Ok, "SpringBoard", "answers")),
                     Some(false) => v.push(check(

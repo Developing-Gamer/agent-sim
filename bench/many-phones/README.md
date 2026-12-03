@@ -16,4 +16,5 @@ printing the frames it saw each second.
 
 `jsbench.html` is a JS-heavy page that reports its timings to the server's log (`/jsresult?...`). Results go to
 `~/many-phones/results.jsonl` (`OUT=`). Throw away the first run after a boot: Safari and SpringBoard translate their
-code live then. The scripts need passwordless sudo for KSM, swap and `taskset`.
+code live then. The scripts need passwordless sudo for KSM, swap and `taskset`, and `bot.py` needs numpy
+(`python3-numpy`; without it every bot exits at once and the runs read 0 fps).

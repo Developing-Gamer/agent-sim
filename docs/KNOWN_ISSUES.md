@@ -63,11 +63,16 @@ itself is stuck; `agent-sim terminate com.apple.mobilesafari`, then `agent-sim o
 
 ### The phone can stop all at once (Darling's server exits)
 
-Seen twice in about six hours of heavy use: every app and service freezes and no new frame is drawn (the stream and
-`record` show a still picture, `snapshot` and `launch` time out). Darling's server process has exited, with no crash in
-the kernel log, no core and nothing in its own log (with `DSERVER_LOG_CATEGORIES=dtape`, which `phone.sh` now passes
-through, its last entries were RunningBoard resuming a process). `agent-sim status` reports the phone as crashed, and the
-commands that read the screen say so; `agent-sim up` brings it back in about 20 s. Cause not found yet.
+Every app and service freezes and no new frame is drawn (the stream and `record` show a still picture, `snapshot` and
+`launch` time out, the touch socket refuses connections); every process's x86Sim log ends in `native abort()` with no
+frames after it. Darling's server process has exited. One cause is found and fixed: with eight or more phones on 8
+cores it happened in most sessions, and two cores showed darlingserver freeing the microthread stack a signal's
+interrupt was still being handled on, then running on another thread's frames
+(`patches/x86sim/0004-darlingserver-keep-the-interrupt-handlers-stack.patch`; docs/BENCHMARKS.md). Before that it had
+been seen twice in about six hours of heavy use of one phone, with nothing in the server's log; whether that was the
+same cause is not known. When it happens anyway, the phone's watchdog (`phone.sh watch`) restarts the phone in about
+45 s, `agent-sim status` says it is recovering, and touches wait for it; with `AGENT_SIM_WATCH=0`, `agent-sim status`
+reports the phone as crashed and `agent-sim up` brings it back.
 
 ### Video does not play in Safari
 
@@ -89,7 +94,7 @@ problem. `snapshot` waits up to 10 s for the app (8 s for web content) rather th
 
 `x86sim aot update` sometimes stops with "constant pool conflict" on one library (seen on SpringBoard after training
 runs from several phones). The image already built stays in use, so the phone runs; that library's newly hot code is
-translated as it runs instead. setup-vm.sh carries on with a warning. An x86Sim issue, to report upstream.
+translated as it runs instead. setup-vm.sh carries on with a warning.
 
 ### Siri does not open
 

@@ -50,7 +50,7 @@ cache-paths)
 	# its pre-translated code for that runtime and the prepared base phone on a key that has the x86Sim release too.
 	echo "runtime-key=agent-sim-runtime-$RUNTIME_BUILD"
 	echo "runtime-path=$DATA/runtimes/*-$RUNTIME_BUILD-arm64"
-	echo "phone-key=agent-sim-phone-x86sim$X86SIM_VERSION-$RUNTIME_BUILD-$FIDELITY-v1"
+	echo "phone-key=agent-sim-phone-x86sim$X86SIM_VERSION-$RUNTIME_BUILD-$FIDELITY-v2"
 	echo "phone-path=$ROOT/x86sim-$X86SIM_VERSION $CACHE/jc-$RUNTIME_BUILD $DATA/var/device-a64-base-pool"
 	;;
 prepare)

@@ -156,15 +156,16 @@ SpringBoard 140, MobileSafari 99, WebContent 79, backboardd 67; 73 processes and
 | | Before | After |
 |---|---|---|
 | Six phones playing | 27.3, 26.8, 27.4 fps (lowest p10 24.0); 5.1 to 5.5 cores | (unchanged) |
-| Eight phones playing, fps of the phones that ran | 24.9, 25.3, 26.7 (7 of 8 ran: one phone's backboardd died) | 25.2, 23.0, 27.1 (7, 7 and 6 of 8 ran, same cause) |
+| Eight phones playing, fps of the phones that ran | 24.9, 25.3, 26.7 (7 of 8 ran: one phone stopped, its Darling server crashed; fixed since, below) | 25.2, 23.0, 27.1 (7, 7 and 6 of 8 ran, same cause) |
 | CPU, eight phones | 5.6 to 6.4 cores, ksmd 0.18 to 0.23 | 5.2 to 6.6 cores, ksmd 0.03 |
 | Phones killed for memory | one OOM kill in three clean sessions of eight phones (three more while a 1.7 GB tmpfs, below, also held memory), with 10 GB of swap free that phones could not use | none in 3 sessions of 8, 10 and 12 phones |
-| Ten phones playing | (not run: no memory) | 17.0, 13.8, 22.5 fps (10, 9 and 9 of 10 ran); 6.7 to 7.7 cores, 4.9 GB in zram |
+| Ten phones playing | (not run: no memory) | 17.0, 13.8, 22.5 fps (10, 9 and 9 of 10 ran, the same crash); 6.7 to 7.7 cores, 4.9 GB in zram |
 | Twelve phones booted, six playing, six at the home screen | (not run: no memory) | 17.1, 18.1, 15.4 fps (5 of 6 ran); 6.7 to 6.9 cores; 10.2 GB used, 2.8 GB in zram |
 | Twelve phones at the home screen | | 0.8 cores in all; 7.1 GB used, 6.3 GB in zram |
 
 Eight phones all smooth is within reach of the CPU (the seven that ran averaged 23 to 27 fps on 5.2 to 6.6 cores,
-both before and after); what stops it is the backboardd crash below. Ten phones fit in memory now and play at 14 to
+both before and after); what stopped it was the phone lost in most sessions, a crash of Darling's server that is fixed
+now (below). Ten phones fit in memory now and play at 14 to
 22 fps; twelve fit at rest. The six phones at the home screen in the mixed run cost more CPU than at rest (6.7 to 6.9
 cores against 5.3 for six playing alone), most likely swapping in and out of zram under pressure.
 
@@ -203,12 +204,41 @@ Things that matter more than any setting:
   link") marked 1233 chunks failed, and x86Sim's boot-time upkeep then assembled an image of 337 chunks (0.9 million
   blocks) instead of 1720 (10.7 million): with it, eight phones played at 14 to 17 fps on 7.6 cores. `x86sim aot
   update --force` with no phone running rebuilt it. Check `x86sim aot status` when phones are slower than expected.
+  On a fresh VM the parallel builders of the first setup raced (all but the first failed to reach the container's
+  shellspawn): 928 of 1725 chunks stayed "failed", which `--force` does not retry; `update --only / --force --workers 1`
+  built them (1530 chunks, 10.6 million blocks), and `setup-vm.sh` now does that when more than 300 failed.
 - **The host.** The VM moved between three physical hosts during this work (a resume can land anywhere), and on one
   of them the same eight phones ran at 0.59 instructions per cycle instead of 0.87.
-- **backboardd dying under load.** In most eight- and ten-phone sessions one phone's backboardd hit a native `abort()`
-  in the translator (no frames printed, right after a JIT cache save and a touch client disconnecting) and launchd did
-  not start it again: that phone shows no new frames and its touch socket refuses connections. This is x86Sim's, and
-  it is what keeps "eight phones, all smooth" from being reliable; it was not seen with six.
+- **A phone lost in most sessions** (fixed; next section).
+
+### Eight and ten phones without losing one (Boat `large`, 8 vCPU / 16 GB, AMD EPYC without AVX-512)
+
+In most sessions of eight or ten phones one phone stopped all at once: no new frame, its touch socket refusing
+connections, and every one of its processes, backboardd included, ending its x86Sim log with `native abort() (tid
+...): native frames:` and nothing after it. It looked like backboardd crashing in the translator and launchd not
+starting it again, but backboardd was only one of the processes that went: Darling's server (darlingserver) had died
+of a `SIGSEGV` first (its log: `fatal signal 11`), and with it the whole phone. launchd_sim does start a backboardd
+that dies on its own again (in 3 s when killed). Two cores of the server showed the cause, a microthread stack freed
+while an interrupt was still being handled on it (`patches/x86sim/0004-darlingserver-keep-the-interrupt-handlers-stack.patch`
+has the details); it takes a thread suspended in a Mach wait whose continuation blocks again, which load makes
+likely.
+
+Same rig as above (`final.sh after N N TAG`: a warm-up run and three runs of 60 s, all phones playing), on a slower
+host than the section above (no AVX-512; the CPU is saturated at eight phones, so the frame rates are lower than
+there and vary from session to session with the host):
+
+| | darlingserver as x86Sim 0.8.1 ships it | with the fix |
+|---|---|---|
+| Phones lost to a darlingserver crash | 4 of 8 in the first session (within 40 s of each other, during the warm-up), 2 of 8 in the second | none in 4 sessions of 8 phones (32 phones, 16 runs) and 2 sessions of 10 phones (20 phones, 8 runs) |
+| Frames per second per phone, eight phones (mean of the session's phones in each run) | 8 to 13 for the phones that ran (second session, while a 6 GB download ran) | 16.3, 14.9, 11.6, 11.8 / 11.0, 10.8, 13.3, 12.3 / 7.7, 10.6, 11.4, 8.7 / 13.3, 14.0, 12.2, 11.6 (the first of each session is the warm-up); the slowest phone of a run 6.3 (a warm-up), every phone played every run |
+| Ten phones | | 3.8, 7.1, 9.3, 10.9 / 7.1, 6.5, 7.3, 6.5; every phone played the last two runs of each session (slowest 9.6, 7.7 / 5.9, 4.3). In the warm-up and the first run of both, a few bots found the game late or not at all within their minute: with the CPU saturated (8.0 of 8) and 6.6 to 7.4 GB in zram, the page took longer than the rig's 40 s to load, though every phone ran throughout |
+| CPU | 7.4 to 8.0 of 8 | 7.7 to 8.0 of 8 |
+
+To bring a phone back whatever stops it, each phone now has a watchdog (`phone.sh watch`, a unit of its own beside the
+phone's): when the touch socket stops being served after the boot, it ends a backboardd that hangs so launchd_sim
+starts a new one (24 s from a frozen backboardd to a new one serving touches), and restarts a phone whose Darling server
+is gone (home screen 43 s after the server was killed). It acted in none of the sessions with the fix; touches issued
+meanwhile wait for it.
 
 ## Fidelity: fast and high (Zen 5 EPYC 4585PX, 8 vCPU)
 
