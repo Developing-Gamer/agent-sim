@@ -4,6 +4,7 @@
 //! keeps one installed golden disk and gives each Mac a copy-on-write overlay of it. docs/MAC.md has the whole story.
 
 pub mod doctor;
+pub mod golden;
 pub mod guest;
 pub mod install;
 pub mod keys;
@@ -75,6 +76,13 @@ pub enum MacCmd {
     },
     /// Delete a Mac (its overlay; the golden image stays).
     Delete { name: String },
+    /// The golden images: `golden list` (each generation, the current one, the Macs made from it), `golden delete
+    /// NAME` (refused for the current one and for one a Mac stands on).
+    Golden {
+        #[arg(value_parser = ["list", "delete"], default_value = "list")]
+        action: String,
+        name: Option<String>,
+    },
     /// Start a Mac and wait for SSH.
     Up {
         /// Start with this display instead of the Mac's own (reims or svga).
@@ -221,6 +229,16 @@ pub fn run(name: &str, cmd: MacCmd) -> Result<()> {
             }
             std::fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()))?;
             println!("deleted {n}");
+            Ok(())
+        }
+        MacCmd::Golden { action, name: n } => {
+            println!(
+                "{}",
+                match action.as_str() {
+                    "delete" => golden::delete(n.as_deref().context("golden delete NAME")?)?,
+                    _ => golden::list()?,
+                }
+            );
             Ok(())
         }
         MacCmd::Up {
@@ -485,7 +503,9 @@ pub fn create(
     if dir.join("mac.json").exists() {
         bail!("{name} exists (`agent-sim mac delete {name}` first)");
     }
-    let golden = vm::golden_dir()?;
+    // the generation current points at now, by its own path: the overlays keep standing on it when a newer one is
+    // installed
+    let golden = std::fs::canonicalize(golden::current()?)?;
     let g = install::Golden::load(&golden)
         .context("no golden image yet: `agent-sim mac install` makes it")?;
     std::fs::create_dir_all(&dir)?;
@@ -522,6 +542,7 @@ pub fn create(
         graphics_rom: g.graphics_rom.clone(),
         seed: None,
         checkpoints,
+        golden: Some(golden.to_string_lossy().into_owned()),
     };
     cfg.save(&dir)?;
     Ok(format!(
@@ -581,8 +602,9 @@ fn status() -> Result<()> {
             used as f64 / 1e9
         );
     }
-    let g = vm::golden_dir()?;
-    if let Ok(golden) = install::Golden::load(&g) {
+    if let Ok(g) = golden::current()
+        && let Ok(golden) = install::Golden::load(&g)
+    {
         println!(
             "golden: macOS {} ({}), user {}",
             golden.macos,

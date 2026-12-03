@@ -1,8 +1,9 @@
 //! A Mac: its directory, its settings (`mac.json`), the QEMU command line it runs, and starting and stopping it.
 //!
 //! Layout under the Mac home (`$AGENT_SIM_MAC_HOME`, else `~/.local/share/agent-sim/mac`):
-//! - `golden/`: the installed, provisioned macOS every Mac starts from: `disk.qcow2`, the OpenCore image, OVMF's
-//!   code and a template of its variables, and `golden.json` (the macOS build, the user).
+//! - `golden/`: the installed, provisioned macOS Macs start from, in generations that never move
+//!   (`golden/<version>-<build>-<time>/`: `disk.qcow2`, the OpenCore image, OVMF's code and variables, `golden.json`),
+//!   with `golden/current` pointing at the newest (golden.rs).
 //! - `macs/NAME/`: one Mac: `mac.json`, `disk.qcow2` (a copy-on-write overlay over the golden disk, or a disk of its
 //!   own while it is being installed), its own OpenCore overlay and OVMF variables, `qmp.sock`, `qemu.pid`,
 //!   `qemu.log`.
@@ -22,10 +23,6 @@ pub fn home() -> Result<PathBuf> {
         return Ok(PathBuf::from(d));
     }
     Ok(crate::phone::home()?.join("mac"))
-}
-
-pub fn golden_dir() -> Result<PathBuf> {
-    Ok(home()?.join("golden"))
 }
 
 pub fn mac_dir(name: &str) -> Result<PathBuf> {
@@ -133,6 +130,9 @@ pub struct Config {
     /// (and Reims's device blocks them too: such a Mac runs on VMware SVGA).
     #[serde(default)]
     pub checkpoints: bool,
+    /// The golden generation this Mac's overlays stand on (its directory; golden.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub golden: Option<String>,
     /// A small FAT volume with agent-sim's scripts, while macOS is being installed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<String>,
@@ -516,6 +516,7 @@ mod tests {
             graphics_rom: Some("/r/ReimsGraphics.rom".into()),
             seed: None,
             checkpoints: false,
+            golden: None,
         }
     }
 

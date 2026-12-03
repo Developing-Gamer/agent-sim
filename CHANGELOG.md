@@ -10,7 +10,8 @@
   (OCR of QMP screendumps, Recovery's Terminal, `startosinstall`, a second Recovery pass for a first-boot LaunchDaemon
   that makes the user and turns SSH on, Setup Assistant answered by its keys and clicked through): 54 min 45 s on a
   Boat large VM. `mac create` makes Macs as copy-on-write overlays of it (36 ms, under 1 MB; 37 s to SSH, Metal 3 on
-  lavapipe); `--checkpoints` makes ones that savevm/loadvm work on. `up`, `down`, `status`, `ssh`,
+  lavapipe); `--checkpoints` makes ones that savevm/loadvm work on. Each install is a new golden generation that
+  never moves (`mac golden list|delete`), so Macs made from an older one keep working. `up`, `down`, `status`, `ssh`,
   `screenshot`, `snapshot` (OCR with `@e` references), `click`, `type`, `key`, `scroll`, `wait`, `checkpoint`
   (savevm/loadvm), `provision`, `xcode PATH.xip` and `sims pool`. Phone commands with `-d mac:MAC/SIMULATOR` go to
   Apple's Simulator in a Mac (simctl, xcodebuild and agent-device over SSH; built, not yet run: it needs Xcode).

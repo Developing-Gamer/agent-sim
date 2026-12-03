@@ -13,7 +13,8 @@
 //!    Setup Assistant done, turns on automatic login and restarts; agent-sim waits for SSH.
 //! 6. **Desktop.** The user's first-login screens: their keys written over SSH and one restart, then what is left
 //!    clicked through by text or by place, until the user's Dock runs with no Setup Assistant.
-//! 7. **Provision** (guest.rs), shut down, and keep the disk, OpenCore image and OVMF variables as the golden image.
+//! 7. **Provision** (guest.rs), shut down, and keep the disk, OpenCore image and OVMF variables as a new golden
+//!    generation (golden.rs).
 //!
 //! Each step is recorded in `install.json`; `--resume` picks up from the last one reached.
 
@@ -344,6 +345,7 @@ fn make(o: &Options, dir: &Path) -> Result<()> {
         graphics_rom: graphics_rom().map(|p| p.to_string_lossy().into_owned()),
         seed: Some("seed.img".into()),
         checkpoints: false,
+        golden: None,
     };
     cfg.save(dir)?;
     make_seed(dir, &o.user, &password)?;
@@ -962,7 +964,7 @@ fn desktop(dir: &Path, cfg: &Config, shots: &Path) -> Result<()> {
             cfg,
             "[ \"$(stat -f %Su /dev/console)\" = \"$USER\" ] && echo console; pgrep -qx Dock && echo dock; \
              pgrep -qx 'Setup Assistant' && echo setup; \
-             ioreg -n Root -d1 | grep -q 'CGSSessionScreenIsLocked\"=Yes' && echo locked; \
+             ioreg -n Root -d1 | grep 'CGSSessionScreenIsLocked\"=Yes' >/dev/null && echo locked; \
              [ \"$(stat -f %Su /dev/console)\" = root ] && echo loginwindow",
             b"",
         )?;
@@ -1049,16 +1051,14 @@ fn desktop(dir: &Path, cfg: &Config, shots: &Path) -> Result<()> {
     }
 }
 
-/// Step 5: the Mac's disk, OpenCore image and OVMF variables become the golden image.
+/// Step 8: the Mac's disk, OpenCore image and OVMF variables become a new golden generation (golden.rs), and
+/// `current` points at it. Generations already there are not touched: Macs stand on them.
 fn make_golden(dir: &Path, cfg: &Config, macos: &str, secs: u64) -> Result<()> {
-    let g = vm::golden_dir()?;
-    if g.join("disk.qcow2").exists() {
-        let old = g.with_file_name(format!("golden-{}", now()));
-        say(&format!(
-            "keeping the previous golden image as {}",
-            old.display()
-        ));
-        std::fs::rename(&g, &old)?;
+    let root = super::golden::root()?;
+    let name = super::golden::generation_name(macos, now());
+    let g = root.join(&name);
+    if g.exists() {
+        bail!("{} exists already", g.display());
     }
     std::fs::create_dir_all(&g)?;
     let src = |f: &str| -> PathBuf {
@@ -1089,6 +1089,7 @@ fn make_golden(dir: &Path, cfg: &Config, macos: &str, secs: u64) -> Result<()> {
         install_secs: secs,
     };
     std::fs::write(g.join("golden.json"), serde_json::to_vec_pretty(&golden)?)?;
+    super::golden::publish_in(&root, &name)?;
     // the install's Mac now runs on the golden disk through an overlay, like any other
     let _ = std::fs::remove_file(dir.join("seed.img"));
     let st = Command::new(vm::qemu_img()?)
@@ -1117,6 +1118,7 @@ fn make_golden(dir: &Path, cfg: &Config, macos: &str, secs: u64) -> Result<()> {
     c.ovmf_code = g.join("OVMF_CODE.fd").to_string_lossy().into_owned();
     c.seed = None;
     c.installer = None;
+    c.golden = Some(g.to_string_lossy().into_owned());
     c.display = Display::Reims;
     c.save(dir)?;
     let _ = std::fs::remove_dir_all(dir.join("reims"));

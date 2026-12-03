@@ -7,7 +7,7 @@ rm -rf "$work"
 mkdir -p "$work"
 say "expanding $(basename "$XIP") (15-40 minutes: xip checks Apple's signature first)"
 (cd "$work" && xip --expand "$XIP")
-app=$(find "$work" -maxdepth 1 -name 'Xcode*.app' | head -1)
+app=$(find "$work" -maxdepth 1 -name 'Xcode*.app' -print -quit)
 [ -n "$app" ] || { say "the .xip held no Xcode app"; exit 1; }
 rm -rf "/Applications/$(basename "$app")"
 mv "$app" /Applications/
@@ -18,7 +18,8 @@ xcode-select -s "$app/Contents/Developer"
 xcodebuild -license accept
 xcodebuild -runFirstLaunch
 say "license accepted, first launch done"
-if ! xcrun simctl list runtimes 2>/dev/null | grep -q '^iOS '; then
+# grep without -q reads to the end: under pipefail, -q's early exit could fail simctl with SIGPIPE
+if ! xcrun simctl list runtimes 2>/dev/null | grep '^iOS ' >/dev/null; then
 	say "downloading the iOS Simulator runtime from Apple (about 8 GB)"
 	xcodebuild -downloadPlatform iOS
 fi

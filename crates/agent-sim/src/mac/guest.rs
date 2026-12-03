@@ -55,10 +55,19 @@ fn base(cfg: &Config) -> Result<Command> {
     Ok(c)
 }
 
-/// Runs `script` with bash on the Mac, `input` on its stdin.
+/// `script` as the command line bash runs on the Mac: under `pipefail`, so a pipeline fails when any of its commands
+/// does (`xcodebuild ... | tail` fails with xcodebuild), not only when its last one does.
+pub fn remote_command(script: &str) -> String {
+    format!(
+        "bash -c {}",
+        shell_quote(&format!("set -o pipefail; {script}"))
+    )
+}
+
+/// Runs `script` with bash on the Mac (`remote_command`), `input` on its stdin.
 pub fn run(cfg: &Config, script: &str, input: &[u8]) -> Result<Output> {
     let mut c = base(cfg)?;
-    c.arg(format!("bash -c {}", shell_quote(script)))
+    c.arg(remote_command(script))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -166,7 +175,11 @@ const PROVISION: &str = include_str!("provision.sh");
 /// Provisions macOS for agents. With the user's password once (sudo), then passwordless sudo for the rest.
 pub fn provision(cfg: &Config) -> Result<()> {
     let pw_file = vm::mac_dir(&cfg.name)?.join("password");
-    let golden_pw = vm::golden_dir()?.join("password");
+    let golden_pw = match &cfg.golden {
+        Some(g) => PathBuf::from(g),
+        None => super::golden::current()?,
+    }
+    .join("password");
     let pw = std::fs::read_to_string(&pw_file)
         .or_else(|_| std::fs::read_to_string(&golden_pw))
         .unwrap_or_default();
@@ -293,5 +306,23 @@ mod tests {
     #[test]
     fn quoting() {
         assert_eq!(shell_quote("it's"), r"'it'\''s'");
+    }
+
+    /// The command line keeps a failing first command's status through a pipe (bash runs it here as on the Mac).
+    #[test]
+    fn remote_pipelines_fail_with_their_first_command() {
+        let cmd = remote_command("false | tail -1");
+        assert!(cmd.starts_with("bash -c 'set -o pipefail; "));
+        let run = |c: &str| {
+            Command::new("sh")
+                .arg("-c")
+                .arg(c)
+                .status()
+                .map(|s| s.success())
+        };
+        if let Ok(ok) = run(&cmd) {
+            assert!(!ok, "false | tail must fail under pipefail");
+            assert_eq!(run(&remote_command("true | tail -1")).ok(), Some(true));
+        }
     }
 }

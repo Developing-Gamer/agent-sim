@@ -281,7 +281,7 @@ pub fn phone_command(device: &str, command: &Command) -> Result<String> {
             let remote = push_path(&t, path)?;
             let app = if remote.ends_with(".ipa") || remote.ends_with(".zip") {
                 format!(
-                    "d=$(mktemp -d) && ditto -x -k \"{remote}\" \"$d\" && a=$(find \"$d\" -maxdepth 3 -name '*.app' | head -1) && xcrun simctl install {u} \"$a\""
+                    "d=$(mktemp -d) && ditto -x -k \"{remote}\" \"$d\" && a=$(find \"$d\" -maxdepth 3 -name '*.app' -print -quit) && xcrun simctl install {u} \"$a\""
                 )
             } else {
                 format!("xcrun simctl install {u} \"{remote}\"")
@@ -432,13 +432,23 @@ pub fn phone_command(device: &str, command: &Command) -> Result<String> {
             for s in skip_testing {
                 a.push_str(&format!(" -skip-testing:{}", q(s)));
             }
-            guest::run_ok(
+            // the run's last lines, and xcodebuild's own exit status (pipefail): a failed test, or an xcodebuild
+            // that cannot run, fails `agent-sim test`
+            let out = guest::run(
                 &t.cfg,
                 &format!(
                     "xcodebuild test-without-building -xctestrun \"{remote_dir}/{name}\" -destination id={u}{a} 2>&1 | tail -40"
                 ),
                 b"",
-            )?
+            )?;
+            let text = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
+            if !out.status.success() {
+                bail!(
+                    "{text}\nxcodebuild test-without-building failed (exit {})",
+                    out.status.code().unwrap_or(-1)
+                );
+            }
+            text
         }
         _ => bail!(
             "this command does not run on a Mac simulator yet; ones that do: up, down, status, screenshot, snapshot, tap, \
@@ -476,7 +486,7 @@ dt=$(xcrun simctl list devicetypes | sed -n 's/^iPhone [0-9]* Pro (\(com\.apple\
 [ -n "$dt" ] || dt=$(xcrun simctl list devicetypes | sed -n 's/^iPhone.*(\(com\.apple\.CoreSimulator\.SimDeviceType\.[^)]*\))$/\1/p' | tail -1)
 for i in $(seq 1 {n}); do
   name="{POOL_PREFIX}$i"
-  udid=$(xcrun simctl list devices available | sed -n "s/^ *$name (\([0-9A-F-]*\)).*/\1/p" | head -1)
+  udid=$(xcrun simctl list devices available | sed -n "s/^ *$name (\([0-9A-F-]*\)).*/\1/p" | awk 'NR == 1')
   [ -n "$udid" ] || udid=$(xcrun simctl create "$name" "$dt" "$rt")
   xcrun simctl boot "$udid" 2>/dev/null || true
   echo "$name $udid (agent-sim -d 'mac:$name' ...)"

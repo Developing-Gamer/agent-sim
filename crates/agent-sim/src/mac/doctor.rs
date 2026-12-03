@@ -270,9 +270,7 @@ pub fn run() -> Vec<Check> {
         ),
     });
     // what exists
-    let golden = super::vm::golden_dir()
-        .map(|g| g.join("disk.qcow2").is_file())
-        .unwrap_or(false);
+    let golden = super::golden::current().is_ok();
     v.push(if golden {
         c(
             Level::Ok,

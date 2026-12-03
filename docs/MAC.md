@@ -46,6 +46,7 @@ Every command takes `-m NAME` (or `$AGENT_SIM_MAC`; the default Mac is `mac`).
 | `type TEXT` / `type -` | Keys for the text (a US layout; `-` reads stdin, so a password stays out of `ps`) |
 | `key cmd+space ret` | Chords and keys |
 | `scroll down 5`, `wait TEXT [--gone]` | The wheel, and waiting for text |
+| `golden [list\|delete NAME]` | The golden image's generations, which Macs stand on each, and deleting one no Mac uses |
 | `checkpoint save\|load\|list\|delete NAME` | QEMU's savevm/loadvm memory snapshots, on a Mac made with `--checkpoints` (Reims's device blocks them) |
 | `provision` | Sets macOS up for agents (below); the install runs it |
 | `xcode PATH.xip` | Installs Xcode from a `.xip` you downloaded, accepts its license, runs its first launch, downloads the iOS runtime |
@@ -141,9 +142,13 @@ image) presents an iMac20,1.
 
 ## Golden image and clones
 
-`golden/disk.qcow2` is the installed, provisioned disk; `agent-sim mac create` gives each Mac qcow2 overlays of it,
-of the OpenCore image and of OVMF's variables, so a new Mac costs well under a megabyte and writes only what it
-changes.
+Each install writes a new generation, `golden/<version>-<build>-<time>/` (the installed, provisioned disk, the OpenCore
+image, OVMF's code and variables, `golden.json`), and points `golden/current` at it. `agent-sim mac create` gives
+each Mac qcow2 overlays of the current generation's disk, OpenCore image and OVMF variables, so a new Mac costs well
+under a megabyte and writes only what it changes, and records the generation in its `mac.json`. The overlays name
+their base by its path, so a generation is never moved or rewritten: a newer install leaves older generations, and
+the Macs standing on them, as they are. `agent-sim mac golden list` shows the generations and the Macs on each;
+`golden delete NAME` refuses the current one and any a Mac still stands on.
 
 **Checkpoints (savevm/loadvm), measured.** Reims's device registers a migration blocker, so QEMU refuses `savevm` on
 a Mac with Metal ("Migration state blocked by reims-graphics-pci"). On VMware SVGA it refuses too, because of the
