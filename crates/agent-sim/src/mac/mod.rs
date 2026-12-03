@@ -56,6 +56,10 @@ pub enum MacCmd {
         /// Pick up an install that stopped at the step it reached.
         #[arg(long)]
         resume: bool,
+        /// Say you have read Apple's licenses for macOS and Xcode and that your use complies (asked once; see
+        /// `agent-sim mac install` without it).
+        #[arg(long, env = "AGENT_SIM_MAC_ACCEPT_APPLE_LICENSES")]
+        accept_apple_licenses: bool,
     },
     /// Make a Mac from the golden image: a copy-on-write overlay (instant, a few MB until it writes).
     Create {
@@ -162,13 +166,75 @@ pub enum MacCmd {
     Provision,
     /// Install Xcode from a .xip you downloaded from Apple (developer.apple.com, with your Apple Account), accept its
     /// license, run its first launch and add the iOS Simulator runtime.
-    Xcode { xip: PathBuf },
+    Xcode {
+        xip: PathBuf,
+        /// As for `install`.
+        #[arg(long, env = "AGENT_SIM_MAC_ACCEPT_APPLE_LICENSES")]
+        accept_apple_licenses: bool,
+    },
     /// Simulators on the Mac: `sims pool [N]` makes and boots N (default 2), `sims list`, `sims down`.
     Sims {
         #[arg(value_parser = ["pool", "list", "down"])]
         action: String,
         count: Option<u32>,
     },
+}
+
+/// What `mac install` and `mac xcode` show before they install Apple's software and accept its licenses for you.
+const APPLE_LICENSES: &str = "\
+agent-sim mac installs Apple's software on this machine for you: macOS, downloaded from Apple's servers, accepting
+its license (`startosinstall --agreetolicense`), and with `mac xcode` the Xcode you downloaded, accepting its license
+(`xcodebuild -license accept`). agent-sim ships no Apple software and is not affiliated with or endorsed by Apple.
+
+Those licenses are between you and Apple: https://www.apple.com/legal/sla/
+Apple's macOS license allows macOS in a virtual machine only on Apple-branded hardware. Read the licenses and make
+sure your use complies before you go on.";
+
+/// The file that records the acknowledgement, in the Mac home.
+fn apple_licenses_mark() -> Result<PathBuf> {
+    Ok(vm::home()?.join("apple-licenses-acknowledged"))
+}
+
+pub fn apple_licenses_accepted() -> bool {
+    apple_licenses_mark().is_ok_and(|p| p.exists())
+}
+
+/// Shows Apple's terms and asks for an acknowledgement once per Mac home: `--accept-apple-licenses`
+/// (`AGENT_SIM_MAC_ACCEPT_APPLE_LICENSES=1`), or `yes` typed at a terminal.
+fn acknowledge_apple_licenses(accept: bool) -> Result<()> {
+    use std::io::{BufRead, IsTerminal, Write};
+    if apple_licenses_accepted() {
+        return Ok(());
+    }
+    eprintln!("{APPLE_LICENSES}\n");
+    let how = if accept {
+        "--accept-apple-licenses"
+    } else if std::io::stdin().is_terminal() {
+        eprint!("Type yes to confirm you have read them and your use complies: ");
+        std::io::stderr().flush()?;
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        if line.trim() != "yes" {
+            bail!("not confirmed; nothing was installed");
+        }
+        "typed yes"
+    } else {
+        bail!(
+            "confirm you have read Apple's licenses and your use complies: --accept-apple-licenses \
+             (or AGENT_SIM_MAC_ACCEPT_APPLE_LICENSES=1)"
+        );
+    };
+    let mark = apple_licenses_mark()?;
+    std::fs::create_dir_all(mark.parent().context("the Mac home")?)?;
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    std::fs::write(
+        &mark,
+        format!("acknowledged at unix time {secs} ({how})\n\n{APPLE_LICENSES}\n"),
+    )?;
+    Ok(())
 }
 
 /// Runs `agent-sim mac ...` against the Mac named `name`.
@@ -198,17 +264,21 @@ pub fn run(name: &str, cmd: MacCmd) -> Result<()> {
             disk_gb,
             display,
             resume,
-        } => install::run(&install::Options {
-            name: name.to_string(),
-            user,
-            password,
-            macos,
-            cpus,
-            memory_mib: memory,
-            disk_gb,
-            display,
-            resume,
-        }),
+            accept_apple_licenses,
+        } => {
+            acknowledge_apple_licenses(accept_apple_licenses)?;
+            install::run(&install::Options {
+                name: name.to_string(),
+                user,
+                password,
+                macos,
+                cpus,
+                memory_mib: memory,
+                disk_gb,
+                display,
+                resume,
+            })
+        }
         MacCmd::Create {
             name: n,
             cpus,
@@ -375,7 +445,11 @@ pub fn run(name: &str, cmd: MacCmd) -> Result<()> {
             println!("{name} is provisioned");
             Ok(())
         }
-        MacCmd::Xcode { xip } => {
+        MacCmd::Xcode {
+            xip,
+            accept_apple_licenses,
+        } => {
+            acknowledge_apple_licenses(accept_apple_licenses)?;
             let dir = vm::mac_dir(name)?;
             let cfg = Config::load(&dir)?;
             guest::xcode(&cfg, &xip)

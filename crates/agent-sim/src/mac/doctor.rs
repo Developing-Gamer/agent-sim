@@ -269,6 +269,23 @@ pub fn run() -> Vec<Check> {
             "ssh is missing: sudo apt-get install openssh-client",
         ),
     });
+    v.push(match super::vm::smc_key() {
+        Ok(_) => c(
+            Level::Ok,
+            "smc key",
+            "found (from reims-ctl's source, or AGENT_SIM_MAC_SMC_KEY)",
+        ),
+        Err(e) => c(Level::Fail, "smc key", format!("{e:#}")),
+    });
+    v.push(if super::apple_licenses_accepted() {
+        c(Level::Ok, "apple licenses", "acknowledged")
+    } else {
+        c(
+            Level::Warn,
+            "apple licenses",
+            "not yet: `agent-sim mac install` shows Apple's terms and asks once (or --accept-apple-licenses)",
+        )
+    });
     // what exists
     let golden = super::golden::current().is_ok();
     v.push(if golden {

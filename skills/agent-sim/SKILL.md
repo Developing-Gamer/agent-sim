@@ -53,3 +53,5 @@ If `agent-sim mac status` lists a Mac (docs/MAC.md), it is a real macOS 26 VM on
   `type "text\n"`, `key cmd+space`, `screenshot -o mac.png`.
 - With Xcode installed, `agent-sim mac -m NAME sims pool 2` boots simulators, and every phone command takes
   `-d 'mac:NAME/agent-sim 1'` to act on Apple's Simulator there instead of an x86Sim phone.
+- `agent-sim mac install` and `agent-sim mac xcode` accept Apple's licenses for macOS and Xcode, so the first time they
+  ask for a confirmation. Ask your user to confirm it; don't pass `--accept-apple-licenses` for them.

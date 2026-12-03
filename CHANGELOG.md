@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `agent-sim mac` carries no Apple key: the key macOS asks QEMU's SMC for is copied from the reims-ctl source that
+  `mac build` fetches into `smc-key` in the Mac home the first time a Mac starts (`AGENT_SIM_MAC_SMC_KEY` overrides
+  it), and `mac doctor` checks it. Macs and golden images made before keep working with no step. `mac install` and
+  `mac xcode` show Apple's licensing terms and ask once for a confirmation (`--accept-apple-licenses` or
+  `AGENT_SIM_MAC_ACCEPT_APPLE_LICENSES=1` where nobody can type). CI runs `scripts/check-no-apple.sh`, which fails if
+  the key, an Apple image or installer, or a VM disk is committed. docs/MAC.md has a new "Apple's licenses" section.
+
 - `agent-sim mac`: a real macOS 26 VM next to the phones, for Xcode and Apple's iOS Simulator (docs/MAC.md; inspired
   by macbox). `mac build` builds QEMU with Reims vGPU's paravirtual Apple GPU, reims-ctl and reims-util from their own
   repositories (scripts/mac-host.sh); `mac doctor` checks the host. No GPU is needed: Reims runs on Mesa's lavapipe,
