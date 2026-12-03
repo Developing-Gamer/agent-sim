@@ -174,7 +174,28 @@ kernel 6.8, no `/dev/dri`, Mesa 25.2.8's lavapipe (LLVM 20), on 2026-12-02.
 | `savevm` / `loadvm` on a `--checkpoints` Mac (6 GB) | 12.7 s / 13.9 s, 5.5 GiB of state; a file written after the save was gone after the load |
 | `savevm` on Reims, or with `invtsc` | refused by QEMU (above) |
 
-FULLRUN
+**The unattended install, step by step** (`install.json`'s times). The first install was the development run, with
+the install's code changed and resumed many times; the second, from nothing, found three more bugs (below) and was
+resumed after each fix; the third ran from nothing to the golden image with no intervention at all:
+
+| Step | Third run (no intervention) | Second run |
+|---|---|---|
+| Recovery's window | 42 s | 42 s |
+| `recovery.sh` running | 59 s | 1 min 0 s |
+| the installer running | 1 min 9 s | 1 min 10 s |
+| macOS installed, Setup Assistant up | 36 min 42 s | 37 min 34 s |
+| the second Recovery pass done | 37 min 41 s | 38 min 34 s |
+| SSH (the first-boot job) | 38 min 25 s | 39 min 11 s |
+| the desktop | 45 min 15 s | 1 h 51 min 38 s (about 70 minutes of it stopped for fixes) |
+| provisioned, with the Command Line Tools from Apple | 51 min 43 s | 1 h 57 min 18 s |
+| **golden image** | **54 min 45 s** | 2 h 0 min 19 s |
+
+In the third run the desktop step answered the system's Terms (by text, then by place), typed the password at the
+login window twice, restarted once after 3 minutes of blank screen, and found the desktop 6 min 10 s after SSH. No
+user Setup Assistant screen appeared: the preference keys found on the first install were enough. The bugs the second
+run found: "Agree" was read inside the licence's text and clicked there; the system's own Setup Assistant (as
+`_mbsetupuser`) was not counted as Setup Assistant; and the login window, when automatic login did not take, had no
+step.
 
 ### Known problems
 
