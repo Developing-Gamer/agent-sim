@@ -494,9 +494,13 @@ fn key(dir: &Path, chord: &str) -> Result<()> {
 }
 
 fn click_text(dir: &Path, lines: &[screen::TextLine], text: &str) -> Result<bool> {
-    let Some(l) = screen::find(lines, text) else {
-        return Ok(false);
-    };
+    match screen::find(lines, text) {
+        Some(l) => click_line(dir, l),
+        None => Ok(false),
+    }
+}
+
+fn click_line(dir: &Path, l: &screen::TextLine) -> Result<bool> {
     let img = grab(dir)?;
     let (x, y) = l.center();
     qmp(dir)?.click(x, y, img.width, img.height, "left", 1)?;
@@ -935,6 +939,10 @@ fn desktop(dir: &Path, cfg: &Config, shots: &Path) -> Result<()> {
         wait_first_boot(dir, cfg, shots)?;
     }
     let t = Instant::now();
+    // a blank screen that does not change: Setup Assistant finished its part and left nothing up (seen after the
+    // system's Terms); a restart moves on to the user's login
+    let mut blank_since: Option<Instant> = None;
+    let mut restarts = 0;
     loop {
         if t.elapsed() > Duration::from_secs(1800) {
             bail!(
@@ -953,8 +961,9 @@ fn desktop(dir: &Path, cfg: &Config, shots: &Path) -> Result<()> {
         let probe = guest::run(
             cfg,
             "[ \"$(stat -f %Su /dev/console)\" = \"$USER\" ] && echo console; pgrep -qx Dock && echo dock; \
-             pgrep -qxu \"$USER\" 'Setup Assistant' && echo setup; \
-             ioreg -n Root -d1 | grep -q 'CGSSessionScreenIsLocked\"=Yes' && echo locked",
+             pgrep -qx 'Setup Assistant' && echo setup; \
+             ioreg -n Root -d1 | grep -q 'CGSSessionScreenIsLocked\"=Yes' && echo locked; \
+             [ \"$(stat -f %Su /dev/console)\" = root ] && echo loginwindow",
             b"",
         )?;
         let out = String::from_utf8_lossy(&probe.stdout).to_string();
@@ -976,13 +985,27 @@ fn desktop(dir: &Path, cfg: &Config, shots: &Path) -> Result<()> {
             std::thread::sleep(Duration::from_secs(5));
             continue;
         };
-        // the screen locked while the display slept: the user's password unlocks it (the lock screen's field has
-        // the keyboard's focus)
-        if out.contains("locked") {
+        if lines.is_empty() && !out.contains("locked") {
+            let since = *blank_since.get_or_insert_with(Instant::now);
+            if since.elapsed() > Duration::from_secs(180) && restarts < 3 {
+                restarts += 1;
+                say("the screen stayed blank for 3 minutes; restarting macOS");
+                let _ = guest::run(cfg, "sudo -n shutdown -r now", b"");
+                std::thread::sleep(Duration::from_secs(20));
+                wait_first_boot(dir, cfg, shots)?;
+                blank_since = None;
+                continue;
+            }
+        } else {
+            blank_since = None;
+        }
+        // the screen locked while the display slept, or the login window waits (automatic login does not always
+        // take after a restart): the user's password, into the field that has the keyboard's focus
+        if out.contains("locked") || (out.contains("loginwindow") && !out.contains("setup")) {
             let pw = std::fs::read_to_string(dir.join("password")).unwrap_or_default();
             let _ = click_text(dir, &lines, "Enter Password");
             super::type_text(dir, &format!("{}\n", pw.trim_end()))?;
-            say("unlocked the screen");
+            say("typed the password at the lock screen or login window");
             std::thread::sleep(Duration::from_secs(8));
             continue;
         }
@@ -993,7 +1016,14 @@ fn desktop(dir: &Path, cfg: &Config, shots: &Path) -> Result<()> {
         }
         let mut clicked = false;
         for w in ONWARD {
-            if click_text(dir, &lines, w)? {
+            // a button's label is a line of its own: "Agree" inside the licence's text is not the button
+            let Some(l) = lines
+                .iter()
+                .find(|l| screen::norm(&l.text) == screen::norm(w))
+            else {
+                continue;
+            };
+            if click_line(dir, l)? {
                 say(&format!("clicked \"{w}\""));
                 clicked = true;
                 break;
