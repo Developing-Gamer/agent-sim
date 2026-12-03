@@ -58,7 +58,7 @@ pub enum MacCmd {
         resume: bool,
         /// Say you have read Apple's licenses for macOS and Xcode and that your use complies (asked once; see
         /// `agent-sim mac install` without it).
-        #[arg(long, env = "AGENT_SIM_MAC_ACCEPT_APPLE_LICENSES")]
+        #[arg(long, env = "AGENT_SIM_MAC_ACCEPT_APPLE_LICENSES", value_parser = clap::builder::BoolishValueParser::new())]
         accept_apple_licenses: bool,
     },
     /// Make a Mac from the golden image: a copy-on-write overlay (instant, a few MB until it writes).
@@ -169,7 +169,7 @@ pub enum MacCmd {
     Xcode {
         xip: PathBuf,
         /// As for `install`.
-        #[arg(long, env = "AGENT_SIM_MAC_ACCEPT_APPLE_LICENSES")]
+        #[arg(long, env = "AGENT_SIM_MAC_ACCEPT_APPLE_LICENSES", value_parser = clap::builder::BoolishValueParser::new())]
         accept_apple_licenses: bool,
     },
     /// Simulators on the Mac: `sims pool [N]` makes and boots N (default 2), `sims list`, `sims down`.
