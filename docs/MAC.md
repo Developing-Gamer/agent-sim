@@ -22,7 +22,8 @@ On Ubuntu 24.04 with KVM (nested KVM on a cloud VM), 8 CPUs, 16 GB of memory and
 ```sh
 agent-sim mac doctor        # what the host has and lacks
 agent-sim mac build         # QEMU with Reims vGPU, reims-ctl, reims-util, tesseract (7.5 minutes here)
-agent-sim mac install       # macOS 26 from Apple's recovery image to a golden disk, no clicks
+agent-sim mac install       # macOS 26 from Apple's recovery image to a golden disk, no clicks (asks you once to
+                            # confirm Apple's licenses; --accept-apple-licenses where nobody can type)
 agent-sim mac create m1     # a Mac: a copy-on-write overlay of the golden disk
 agent-sim mac -m m1 up      # boots it and waits for SSH
 agent-sim mac -m m1 ssh sw_vers
@@ -217,13 +218,31 @@ step.
 - **The power button.** With a user logged in, macOS answers the power button with a dialog; `agent-sim mac down`
   shuts down over SSH first.
 
-## Disclaimer
+## Apple's licenses
 
-agent-sim ships no Apple software: macOS's recovery image and installer come from Apple's servers onto your machine,
-and Xcode is something you download from Apple yourself. Apple's macOS license allows macOS to run in a virtual
-machine only on Apple hardware; running it on other hardware is outside those terms. It is your responsibility to
-check that your use complies with Apple's licenses. agent-sim is not affiliated with Apple; macOS, Xcode and Metal
-are Apple's trademarks.
+agent-sim is a tool; what it installs, and where, is up to you.
+
+- **No Apple software or keys in agent-sim.** macOS's recovery image and installer come from Apple's servers onto your
+  machine, and Xcode is a `.xip` you download from Apple yourself. The key macOS asks the SMC for is not in agent-sim
+  either: `agent-sim mac build` fetches and builds reims-ctl, and agent-sim copies the key from its source into
+  `smc-key` in the Mac home (readable by you only) the first time a Mac starts; `AGENT_SIM_MAC_SMC_KEY` overrides it.
+  CI runs [scripts/check-no-apple.sh](../scripts/check-no-apple.sh) on every change, which fails if the key, an Apple
+  image or installer, or a VM disk is ever committed.
+- **You accept Apple's licenses, once.** Installing macOS accepts its license (`startosinstall --agreetolicense`) and
+  `mac xcode` accepts Xcode's (`xcodebuild -license accept`), so before either runs for the first time agent-sim shows
+  Apple's terms and asks you to type `yes`, or to pass `--accept-apple-licenses`
+  (`AGENT_SIM_MAC_ACCEPT_APPLE_LICENSES=1`) where nobody can type. The answer is kept in
+  `apple-licenses-acknowledged` in the Mac home. An agent driving agent-sim should ask its user, not pass the flag
+  for them.
+- **Apple's terms.** Apple's macOS license allows macOS in a virtual machine only on Apple-branded hardware, and
+  Xcode's allows it on Apple-branded computers; running them on other hardware is outside those terms. agent-sim also
+  runs on Apple hardware: Linux on an Intel Mac, with KVM. Read the licenses at https://www.apple.com/legal/sla/ and
+  make sure your use complies; that is your responsibility.
+- **Don't share installed Macs.** A golden image or a Mac's disk is an installed copy of macOS (and Xcode, once added):
+  keep it on your machines, and don't publish or sell it.
+
+agent-sim is not affiliated with or endorsed by Apple; macOS, Xcode and Metal are Apple's trademarks. If you hold rights
+in something in this repository and think it should not be here, open an issue and it will be looked at promptly.
 
 ## Credits and licenses
 

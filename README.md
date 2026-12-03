@@ -174,7 +174,8 @@ Simulator next to the x86Sim phones. No GPU is needed (Reims vGPU's paravirtual 
 lavapipe, or on a GPU when there is one), the install from Apple's recovery image has no human steps, and each Mac
 is a copy-on-write clone of one installed disk. Inspired by [macbox](https://github.com/0xdaniell/macbox); see
 [docs/MAC.md](docs/MAC.md) for how it works, what was measured, every dependency's license, and Apple's licensing
-terms (macOS's license limits it to Apple hardware; agent-sim ships no Apple software).
+terms (macOS's license limits it to Apple hardware; agent-sim ships no Apple software or keys, and asks you to
+confirm Apple's licenses once).
 
 ```sh
 agent-sim mac build && agent-sim mac install    # once: the host's tools, then macOS to a golden disk

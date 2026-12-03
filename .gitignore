@@ -7,3 +7,9 @@ dist/
 .env.*
 /runs/
 /target
+# Apple's software and VM disks never go in the tree (scripts/check-no-apple.sh)
+*.xip
+*.dmg
+*.ipsw
+*.qcow2
+smc-key

@@ -154,6 +154,8 @@ pub struct HostCtx {
     /// The host keeps AVX-512 state (an AMD Zen 4 or an Intel server part): list its XSAVE components to the guest
     /// whatever the CPU model says, as XNU expects them.
     pub avx512_xstate: bool,
+    /// The key macOS reads from the SMC (`smc_key`); empty when there is none yet, and `start` then says why.
+    pub smc_key: String,
 }
 
 impl HostCtx {
@@ -165,6 +167,7 @@ impl HostCtx {
                 .lines()
                 .find(|l| l.starts_with("flags"))
                 .is_some_and(|l| l.split_whitespace().any(|f| f == "avx512f")),
+            smc_key: smc_key().unwrap_or_default(),
         }
     }
 }
@@ -242,7 +245,10 @@ impl Config {
             "ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off",
         ]);
         push(&["-device", "pcie-root-port,bus=pcie.0,addr=0x1,slot=1"]);
-        push(&["-device", &format!("isa-applesmc,osk={OSK}")]);
+        push(&[
+            "-device",
+            &format!("isa-applesmc,osk={}", ctx.smc_key.replace(',', ",,")),
+        ]);
         push(&[
             "-drive",
             &format!(
@@ -356,8 +362,73 @@ impl Config {
     }
 }
 
-/// Apple's SMC key, which every Mac's SMC answers and macOS asks for (public since 2006).
-const OSK: &str = "ourhardworkbythesewordsguardedpleasedontsteal(c)AppleComputerInc";
+/// Where scripts/mac-host.sh keeps reims-ctl's source, relative to the Mac home.
+const REIMS_CTL_QEMU_RS: &str = "src/reims-vgpu/crates/reims-ctl/src/qemu.rs";
+
+/// The key macOS reads from the SMC. agent-sim doesn't carry it: `$AGENT_SIM_MAC_SMC_KEY` when set, else `smc-key` in
+/// the Mac home, which is copied the first time from the reims-ctl source `agent-sim mac build` fetched and built.
+pub fn smc_key() -> Result<String> {
+    let key = match std::env::var("AGENT_SIM_MAC_SMC_KEY") {
+        Ok(k) => k,
+        Err(_) => {
+            let file = home()?.join("smc-key");
+            match std::fs::read_to_string(&file) {
+                Ok(k) => k,
+                Err(_) => {
+                    let src = home()?.join(REIMS_CTL_QEMU_RS);
+                    let k = std::fs::read_to_string(&src)
+                        .ok()
+                        .and_then(|t| smc_key_in_source(&t))
+                        .with_context(|| {
+                            format!(
+                                "no SMC key for QEMU's isa-applesmc: `agent-sim mac build` copies it from \
+                                 reims-ctl's source ({} is missing or has none), or set AGENT_SIM_MAC_SMC_KEY",
+                                src.display()
+                            )
+                        })?;
+                    check_smc_key(&k)?;
+                    write_private(&file, &k)?;
+                    k
+                }
+            }
+        }
+    };
+    let key = key.trim().to_string();
+    check_smc_key(&key)?;
+    Ok(key)
+}
+
+/// The key in reims-ctl's `qemu.rs`: the string its `OSK` constant holds.
+fn smc_key_in_source(text: &str) -> Option<String> {
+    let line = text.lines().find(|l| l.contains("const OSK"))?;
+    let rest = &line[line.find('"')? + 1..];
+    Some(rest[..rest.find('"')?].to_string())
+}
+
+fn check_smc_key(k: &str) -> Result<()> {
+    if k.len() != 64 || !k.bytes().all(|b| b.is_ascii_graphic()) {
+        bail!(
+            "the SMC key is 64 printable ASCII characters (got {} characters)",
+            k.len()
+        );
+    }
+    Ok(())
+}
+
+/// Writes `text` to `path`, readable by this user only.
+fn write_private(path: &Path, text: &str) -> Result<()> {
+    use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = path.with_extension("tmp");
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    o.mode(0o600);
+    o.open(&tmp)?.write_all(text.as_bytes())?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
 
 fn image_format(path: &str) -> &'static str {
     if path.ends_with(".qcow2") {
@@ -389,6 +460,9 @@ pub fn is_running(dir: &Path) -> bool {
 pub fn start(dir: &Path, cfg: &Config, ctx: &HostCtx) -> Result<()> {
     if is_running(dir) {
         return Ok(());
+    }
+    if ctx.smc_key.is_empty() {
+        smc_key()?;
     }
     let _ = std::fs::remove_file(dir.join("qmp.sock"));
     let log = dir.join("qemu.log");
@@ -527,6 +601,7 @@ mod tests {
             &HostCtx {
                 allow_old_kernel: true,
                 avx512_xstate: true,
+                smc_key: "k".repeat(64),
             },
         );
         let s = a.join(" ");
@@ -542,6 +617,20 @@ mod tests {
         assert!(s.contains("nvme,drive=disk"));
         assert!(s.contains("-qmp unix:/m/qmp.sock,server=on,wait=off"));
         assert!(!s.contains("installer"));
+        assert!(s.contains(&format!("isa-applesmc,osk={}", "k".repeat(64))));
+    }
+
+    #[test]
+    fn smc_key_is_read_from_reims_ctl_source() {
+        let src = format!(
+            "//! doc\n/// The SMC key.\npub const OSK: &str = \"{}\";\nfn f() {{}}\n",
+            "x".repeat(64)
+        );
+        assert_eq!(smc_key_in_source(&src), Some("x".repeat(64)));
+        assert_eq!(smc_key_in_source("fn f() {}"), None);
+        assert!(check_smc_key(&"x".repeat(64)).is_ok());
+        assert!(check_smc_key("short").is_err());
+        assert!(check_smc_key(&" ".repeat(64)).is_err());
     }
 
     #[test]
@@ -556,6 +645,7 @@ mod tests {
                 &HostCtx {
                     allow_old_kernel: false,
                     avx512_xstate: false,
+                    smc_key: "k".repeat(64),
                 },
             )
             .join(" ");
