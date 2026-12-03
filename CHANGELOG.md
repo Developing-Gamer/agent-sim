@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- `agent-sim mac`: a real macOS 26 VM next to the phones, for Xcode and Apple's iOS Simulator (docs/MAC.md; inspired
+  by macbox). `mac build` builds QEMU with Reims vGPU's paravirtual Apple GPU, reims-ctl and reims-util from their own
+  repositories (scripts/mac-host.sh); `mac doctor` checks the host. No GPU is needed: Reims runs on Mesa's lavapipe,
+  and on Linux before 7.2 agent-sim lets Reims's device start when the Vulkan device is a CPU one
+  (patches/reims-qemu). `mac install` goes from Apple's recovery image to a provisioned golden disk with no clicks
+  (OCR of QMP screendumps, Recovery's Terminal, `startosinstall`, a second Recovery pass for a first-boot LaunchDaemon
+  that makes the user and turns SSH on, Setup Assistant answered by its keys and clicked through): 54 min 45 s on a
+  Boat large VM. `mac create` makes Macs as copy-on-write overlays of it (36 ms, under 1 MB; 37 s to SSH, Metal 3 on
+  lavapipe); `--checkpoints` makes ones that savevm/loadvm work on. Each install is a new golden generation that
+  never moves (`mac golden list|delete`), so Macs made from an older one keep working. `up`, `down`, `status`, `ssh`,
+  `screenshot`, `snapshot` (OCR with `@e` references), `click`, `type`, `key`, `scroll`, `wait`, `checkpoint`
+  (savevm/loadvm), `provision`, `xcode PATH.xip` and `sims pool`. Phone commands with `-d mac:MAC/SIMULATOR` go to
+  Apple's Simulator in a Mac (simctl, xcodebuild and agent-device over SSH; built, not yet run: it needs Xcode).
+
 - Eight and ten phones on one VM no longer lose a phone: in most such sessions one phone stopped all at once (no new
   frame, its touch socket refusing connections, every process including backboardd ending in `native abort()` with
   no frames printed). The cause was Darling's server (darlingserver) crashing: when a thread waiting in a Mach call with

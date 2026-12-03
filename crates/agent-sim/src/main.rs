@@ -7,6 +7,7 @@ mod encode_bench;
 mod files;
 mod input;
 mod ipa;
+mod mac;
 mod mcp;
 mod phone;
 mod ring;
@@ -378,6 +379,15 @@ enum Command {
     },
     /// Serve agent-sim's tools over MCP (stdio), for Claude Code, Cursor and other MCP clients.
     Mcp,
+    /// A real macOS 26 VM on this host, for Xcode and Apple's iOS Simulator (docs/MAC.md): doctor, build, install,
+    /// create, up, down, status, ssh, screenshot, snapshot, click, type, key, checkpoint, provision, xcode, sims.
+    Mac {
+        /// The Mac: its name, else $AGENT_SIM_MAC, else `mac`.
+        #[arg(long, short = 'm', global = true)]
+        mac: Option<String>,
+        #[command(subcommand)]
+        command: mac::MacCmd,
+    },
     /// Stream a running phone to a browser and take input back.
     Serve {
         /// Address to listen on.
@@ -490,6 +500,19 @@ fn main() -> Result<()> {
     }
     let cli = Cli::parse();
     let name = phone::pick_device(cli.device.as_deref());
+    // a simulator inside a Mac (`-d mac:m1/agent-sim 1`): the phone commands go to Apple's Simulator there
+    if mac::sim::parse(&name).is_some()
+        && !matches!(
+            cli.command,
+            Command::Mac { .. }
+                | Command::Mcp
+                | Command::Setup { .. }
+                | Command::Doctor
+                | Command::Serve { .. }
+        )
+    {
+        return say(mac::sim::phone_command(&name, &cli.command));
+    }
     let dev = || device::Device::find(&name);
     match cli.command {
         Command::Setup { fidelity, model } => {
@@ -567,6 +590,7 @@ fn main() -> Result<()> {
             phone::script("pool.sh", &a, &[])
         }
         Command::Mcp => mcp::run(&name),
+        Command::Mac { mac: m, command } => mac::run(&mac::vm::pick(m.as_deref()), command),
         Command::Up { snapshot } => match snapshot {
             Some(s) => say(testenv::restore(&name, &s, true)),
             None => cmd::up(&name),
