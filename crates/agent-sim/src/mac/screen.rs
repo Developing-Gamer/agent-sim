@@ -87,9 +87,30 @@ impl TextLine {
 /// How much the image is enlarged before OCR: macOS draws 13-point text at 1x, smaller than Tesseract reads well.
 const OCR_SCALE: u32 = 2;
 
-/// Reads the text on `img` with `tesseract` (sparse text, page segmentation mode 11), grouped into lines.
+/// Reads the text on `img` with `tesseract` (sparse text, page segmentation mode 11), grouped into lines. A second
+/// pass reads a black-and-white copy (light pixels white, the rest black), which finds labels the first misses: dark
+/// text on light buttons over a grey bar. Its lines that overlap none of the first pass's are added.
 pub fn ocr(img: &Image, work: &Path) -> Result<Vec<TextLine>> {
-    // grayscale, enlarged, as a PGM tesseract reads directly
+    let mut lines = tesseract(img, work, None)?;
+    let more = tesseract(img, work, Some(200))?;
+    for l in more {
+        if !lines.iter().any(|k| overlaps(&k.frame, &l.frame)) {
+            lines.push(l);
+        }
+    }
+    lines.sort_by_key(|l| (l.frame[1] / 8, l.frame[0]));
+    for (i, l) in lines.iter_mut().enumerate() {
+        l.reference = format!("e{}", i + 1);
+    }
+    Ok(lines)
+}
+
+fn overlaps(a: &[u32; 4], b: &[u32; 4]) -> bool {
+    a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
+}
+
+/// One tesseract pass over `img` enlarged and in grey, or thresholded at `threshold`.
+fn tesseract(img: &Image, work: &Path, threshold: Option<u8>) -> Result<Vec<TextLine>> {
     let (w, h) = (img.width * OCR_SCALE, img.height * OCR_SCALE);
     let mut pgm = format!("P5\n{w} {h}\n255\n").into_bytes();
     pgm.reserve((w * h) as usize);
@@ -102,7 +123,17 @@ pub fn ocr(img: &Image, work: &Path) -> Result<Vec<TextLine>> {
                 img.rgb[p + 1] as u32,
                 img.rgb[p + 2] as u32,
             );
-            pgm.push(((r * 299 + g * 587 + b * 114) / 1000) as u8);
+            let v = ((r * 299 + g * 587 + b * 114) / 1000) as u8;
+            pgm.push(match threshold {
+                Some(t) => {
+                    if v >= t {
+                        255
+                    } else {
+                        0
+                    }
+                }
+                None => v,
+            });
         }
     }
     let input = work.join("ocr-input.pgm");

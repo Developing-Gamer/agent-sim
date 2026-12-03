@@ -2,16 +2,18 @@
 //!
 //! 1. **Make.** reims-ctl downloads Apple's recovery image (reims-util) and makes the VM's OpenCore image (with Reims
 //!    vGPU's kexts) and OVMF; agent-sim takes those files into a Mac of its own, its disk on SATA (the installer finds
-//!    no disk on NVMe), and a small FAT volume, the seed, with agent-sim's scripts.
-//! 2. **Recovery.** Boot, read the screen until Recovery's window shows, open Terminal (the menu, by keyboard) and type
-//!    one line: `bash /Volumes/AGENTSIM/recovery.sh`. It erases the disk, leaves a first-boot LaunchDaemon on it, and
-//!    runs Apple's `startosinstall`, logging to the seed, which agent-sim reads from the host.
-//! 3. **Install.** The installer restarts the VM a few times. agent-sim watches the screen (an OpenCore menu that
-//!    waits gets a Return) and waits for SSH: the first-boot job makes the user, turns on Remote Login with
-//!    agent-sim's key and passwordless sudo, sets Metal's error mode for Reims, marks Setup Assistant done, turns on
-//!    automatic login, and restarts once.
-//! 4. **Desktop.** Over SSH, wait for the user's Dock; any first-login screen left is clicked through by its text.
-//! 5. **Provision** (guest.rs), shut down, and keep the disk, OpenCore image and OVMF variables as the golden image.
+//!    no disk on NVMe), OpenCore's menu on, and a small FAT volume, the seed, with agent-sim's scripts.
+//! 2. **Recovery.** Boot, read the screen until Recovery's window shows, open Terminal from the menu and type one line:
+//!    `bash /Volumes/AGENTSIM/recovery.sh`. It erases the disk and runs Apple's `startosinstall`, logging to the seed,
+//!    which agent-sim reads from the host.
+//! 3. **Install.** The installer restarts the VM a few times; agent-sim waits for Setup Assistant's first screen.
+//! 4. **Recovery again.** The installer moved whatever was on the volume into "Previous Content", so the first-boot
+//!    job goes in now: Recovery from OpenCore's menu, `recovery2.sh` puts a LaunchDaemon on the Data volume.
+//! 5. **First boot.** The job makes the user, turns on Remote Login with agent-sim's key and passwordless sudo, marks
+//!    Setup Assistant done, turns on automatic login and restarts; agent-sim waits for SSH.
+//! 6. **Desktop.** The user's first-login screens: their keys written over SSH and one restart, then what is left
+//!    clicked through by text or by place, until the user's Dock runs with no Setup Assistant.
+//! 7. **Provision** (guest.rs), shut down, and keep the disk, OpenCore image and OVMF variables as the golden image.
 //!
 //! Each step is recorded in `install.json`; `--resume` picks up from the last one reached.
 
@@ -64,6 +66,10 @@ enum Step {
     Made,
     Recovery,
     Installing,
+    /// The installer finished: Setup Assistant is on screen.
+    Installed,
+    /// The second Recovery pass put the first-boot job on the Data volume.
+    Seeded,
     Ssh,
     Desktop,
     Provisioned,
@@ -190,12 +196,31 @@ pub fn run(o: &Options) -> Result<()> {
         wait_install_started(&dir, &shots)?;
         st.reach(&dir, Step::Installing)?;
     }
+    if st.step < Step::Installed {
+        let ssh = wait_installed(&dir, &cfg, &shots)?;
+        st.reach(&dir, Step::Installed)?;
+        if ssh {
+            // the first-boot job ran from where recovery.sh left it
+            st.reach(&dir, Step::Seeded)?;
+        }
+    }
+    if st.step < Step::Seeded {
+        second_recovery(&dir, &cfg, &shots)?;
+        st.reach(&dir, Step::Seeded)?;
+    }
     if st.step < Step::Ssh {
-        wait_ssh_through_install(&dir, &cfg, &shots)?;
+        wait_first_boot(&dir, &cfg, &shots)?;
         st.reach(&dir, Step::Ssh)?;
     }
     vm::start(&dir, &cfg, &ctx)?;
-    guest::wait_ssh(&cfg, Duration::from_secs(1800))?;
+    // through OpenCore's menu, if it waits
+    wait_first_boot(&dir, &cfg, &shots)?;
+    // a display that sleeps shows black screendumps to the desktop step's reading
+    let _ = guest::run(
+        &cfg,
+        "sudo -n pmset -a displaysleep 0 sleep 0 disksleep 0",
+        b"",
+    );
     if st.step < Step::Desktop {
         desktop(&dir, &cfg, &shots)?;
         st.reach(&dir, Step::Desktop)?;
@@ -274,6 +299,8 @@ fn make(o: &Options, dir: &Path) -> Result<()> {
             n.starts_with("installer")
         })
         .context("reims-ctl made no installer image")?;
+    // OpenCore's menu on, for five seconds a boot: the second Recovery pass picks its entry there
+    opencore_picker(&rdir.join("opencore.qcow2"), true, 5)?;
     // OVMF's variables as qcow2, so the Mac's checkpoints (savevm) can include them
     let img = vm::qemu_img()?;
     let st = Command::new(&img)
@@ -316,6 +343,7 @@ fn make(o: &Options, dir: &Path) -> Result<()> {
         user: o.user.clone(),
         graphics_rom: graphics_rom().map(|p| p.to_string_lossy().into_owned()),
         seed: Some("seed.img".into()),
+        checkpoints: false,
     };
     cfg.save(dir)?;
     make_seed(dir, &o.user, &password)?;
@@ -363,6 +391,7 @@ pub fn graphics_rom() -> Option<PathBuf> {
 }
 
 const RECOVERY: &str = include_str!("recovery.sh");
+const RECOVERY2: &str = include_str!("recovery2.sh");
 const FIRSTBOOT: &str = include_str!("firstboot.sh");
 const PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -413,6 +442,7 @@ fn make_seed(dir: &Path, user: &str, password: &str) -> Result<()> {
         Ok(())
     };
     put("recovery.sh", RECOVERY)?;
+    put("recovery2.sh", RECOVERY2)?;
     put("firstboot.sh", FIRSTBOOT)?;
     put("com.agent-sim.firstboot.plist", PLIST)?;
     put("authorized_keys", &(guest::public_key()? + "\n"))?;
@@ -426,12 +456,17 @@ fn make_seed(dir: &Path, user: &str, password: &str) -> Result<()> {
 
 /// recovery.sh's log on the seed, read from the host.
 fn seed_log(dir: &Path) -> String {
+    seed_file(dir, "recovery.log")
+}
+
+/// A file on the seed, read from the host (empty when it is not there).
+fn seed_file(dir: &Path, name: &str) -> String {
     Command::new("mtype")
         // macOS leaves the volume's geometry fields as mtools' checks don't expect
         .env("MTOOLS_SKIP_CHECK", "1")
         .args(["-i"])
         .arg(dir.join("seed.img"))
-        .arg("::recovery.log")
+        .arg(format!("::{name}"))
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default()
@@ -470,13 +505,25 @@ fn click_text(dir: &Path, lines: &[screen::TextLine], text: &str) -> Result<bool
 
 /// What OpenCore's boot menu shows: its entries, and no app's menu bar (Terminal's own text can name the installer).
 fn is_picker(lines: &[screen::TextLine]) -> bool {
-    let menu_bar = lines
-        .iter()
-        .any(|l| l.frame[1] < 30 && ["File", "Edit", "Window", "Shell", "Help"].iter().any(|w| screen::norm(&l.text).split(' ').any(|x| x == screen::norm(w))));
+    let menu_bar = lines.iter().any(|l| {
+        l.frame[1] < 30
+            && ["File", "Edit", "Window", "Shell", "Help"].iter().any(|w| {
+                screen::norm(&l.text)
+                    .split(' ')
+                    .any(|x| x == screen::norm(w))
+            })
+    });
     !menu_bar
         && screen::contains_any(
             lines,
-            &["OpenCore", "macOS Base System", "Reset NVRAM", "Toggle SIP", "macOS Installer", "Macintosh HD"],
+            &[
+                "OpenCore",
+                "macOS Base System",
+                "Reset NVRAM",
+                "Toggle SIP",
+                "macOS Installer",
+                "Macintosh HD",
+            ],
         )
 }
 
@@ -579,20 +626,19 @@ fn wait_install_started(dir: &Path, shots: &Path) -> Result<()> {
     }
 }
 
-/// Step 3: the installer's restarts, up to SSH (the first-boot job turns it on).
-fn wait_ssh_through_install(dir: &Path, cfg: &Config, shots: &Path) -> Result<()> {
+/// Step 3: the installer's restarts, up to Setup Assistant (or SSH, if the first-boot job survived the installer).
+/// Returns whether SSH answers.
+fn wait_installed(dir: &Path, cfg: &Config, shots: &Path) -> Result<bool> {
     let t = Instant::now();
     let mut last_log = String::new();
     let mut last_shot = Instant::now() - Duration::from_secs(3600);
-    let mut picker_since: Option<Instant> = None;
     loop {
         if t.elapsed() > Duration::from_secs(4 * 3600) {
             bail!(
-                "no SSH 4 hours into the install; screens are in {}",
+                "the installer did not finish in 4 hours; screens are in {}",
                 shots.display()
             );
         }
-        // recovery.sh's progress, while it runs
         let log = seed_log(dir);
         for l in log.lines().skip(last_log.lines().count()) {
             if l.contains("installer:") || l.contains("FAIL") {
@@ -601,36 +647,21 @@ fn wait_ssh_through_install(dir: &Path, cfg: &Config, shots: &Path) -> Result<()
         }
         last_log = log;
         if guest::probe(cfg) {
-            say(&format!(
-                "SSH answers {} into the install",
-                hms(t.elapsed().as_secs())
-            ));
-            return Ok(());
+            return Ok(true);
         }
         if last_shot.elapsed() > Duration::from_secs(60) && vm::is_running(dir) {
             last_shot = Instant::now();
-            if let Ok(lines) = look(dir, shots, "installing") {
-                if is_picker(&lines) {
-                    // OpenCore's menu waiting: after a minute, boot its default
-                    let since = *picker_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() > Duration::from_secs(50) {
-                        say("OpenCore's menu waits: Return");
-                        key(dir, "ret")?;
-                        picker_since = None;
-                    }
-                } else {
-                    picker_since = None;
-                }
-                if screen::contains_any(
-                    &lines,
-                    &["Select Your Country or Region", "Country or Region"],
-                ) {
-                    say("Setup Assistant is up; waiting for the first-boot job to turn SSH on");
-                }
+            if let Ok(lines) = look(dir, shots, "installing")
+                && screen::contains_any(&lines, SETUP_ASSISTANT)
+            {
+                say(&format!(
+                    "macOS is installed ({} in); Setup Assistant is up",
+                    hms(t.elapsed().as_secs())
+                ));
+                return Ok(false);
             }
         }
         if !vm::is_running(dir) {
-            // a shutdown instead of a restart: start it again
             say("the VM stopped; starting it again");
             vm::start(dir, cfg, &vm::HostCtx::detect())?;
         }
@@ -638,12 +669,245 @@ fn wait_ssh_through_install(dir: &Path, cfg: &Config, shots: &Path) -> Result<()
     }
 }
 
+/// Text of the system Setup Assistant's first screens.
+const SETUP_ASSISTANT: &[&str] = &[
+    "Select Your Country or Region",
+    "Country or Region",
+    "Select Your Language",
+];
+
+/// Step 3b: the installer moves whatever was on the volume into "Previous Content", so the first-boot job goes in
+/// now: restart into Recovery (the installer's, from OpenCore's menu), run recovery2.sh, and restart into macOS.
+fn second_recovery(dir: &Path, cfg: &Config, shots: &Path) -> Result<()> {
+    let ctx = vm::HostCtx::detect();
+    for attempt in 1..=3 {
+        // a log from an earlier pass would read as this one's
+        let _ = Command::new("mdel")
+            .env("MTOOLS_SKIP_CHECK", "1")
+            .arg("-i")
+            .arg(dir.join("seed.img"))
+            .arg("::recovery2.log")
+            .stderr(std::process::Stdio::null())
+            .status();
+        say("restarting into Recovery to put the first-boot job on the installed system");
+        vm::stop(dir, Duration::from_secs(5), true)?;
+        vm::start(dir, cfg, &ctx)?;
+        boot_entry(dir, shots, "macOS Base System")?;
+        let t = Instant::now();
+        let mut lines = Vec::new();
+        while t.elapsed() < Duration::from_secs(600) {
+            std::thread::sleep(Duration::from_secs(5));
+            lines = look(dir, shots, "recovery2")?;
+            if screen::contains_any(&lines, &["Reinstall macOS", "Disk Utility"]) {
+                break;
+            }
+        }
+        if !(click_text(dir, &lines, "Utilities")? && {
+            std::thread::sleep(Duration::from_secs(2));
+            let m = look(dir, shots, "utilities-menu")?;
+            click_text(dir, &m, "Terminal")?
+        }) {
+            say(&format!(
+                "Recovery's menu did not answer (attempt {attempt})"
+            ));
+            continue;
+        }
+        std::thread::sleep(Duration::from_secs(6));
+        super::type_text(dir, "bash /Volumes/AGENTSIM/recovery2.sh\n")?;
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(120) {
+            std::thread::sleep(Duration::from_millis(500));
+            let log = seed_file(dir, "recovery2.log");
+            if let Some(l) = log.lines().find(|l| l.contains("FAIL")) {
+                bail!("recovery2.sh: {l}");
+            }
+            if log.contains("restarting") {
+                say("first-boot job in place; restarting into macOS");
+                // the menu now defaults to Recovery (the last boot): pick the installed system
+                boot_entry(dir, shots, "Macintosh HD")?;
+                return Ok(());
+            }
+        }
+        say(&format!("recovery2.sh did not finish (attempt {attempt})"));
+    }
+    bail!(
+        "the second Recovery pass failed three times; screens are in {}",
+        shots.display()
+    )
+}
+
+/// Step 3c: macOS's first boot with the job: it makes the user, turns SSH on and restarts once.
+fn wait_first_boot(dir: &Path, cfg: &Config, shots: &Path) -> Result<()> {
+    let t = Instant::now();
+    let mut last_shot = Instant::now();
+    loop {
+        if guest::probe(cfg) {
+            say(&format!(
+                "SSH answers ({:.0}s after the restart)",
+                t.elapsed().as_secs_f64()
+            ));
+            return Ok(());
+        }
+        if t.elapsed() > Duration::from_secs(1800) {
+            bail!(
+                "no SSH 30 minutes after the first boot; screens are in {}",
+                shots.display()
+            );
+        }
+        if last_shot.elapsed() > Duration::from_secs(30) {
+            last_shot = Instant::now();
+            if let Ok(lines) = look(dir, shots, "first-boot")
+                && is_picker(&lines)
+            {
+                boot_entry(dir, shots, "Macintosh HD")?;
+            }
+        }
+        std::thread::sleep(Duration::from_secs(5));
+    }
+}
+
+/// Waits for OpenCore's menu and boots the entry whose label reads `want`, moving the highlight with the arrow keys
+/// (the first key also stops the menu's countdown).
+fn boot_entry(dir: &Path, shots: &Path, want: &str) -> Result<()> {
+    let t = Instant::now();
+    loop {
+        if t.elapsed() > Duration::from_secs(120) {
+            let _ = look(dir, shots, "no-menu");
+            bail!("OpenCore's menu did not show \"{want}\" in 2 minutes");
+        }
+        // the VM restarting closes QMP for a moment
+        let Ok(img) = grab(dir) else {
+            std::thread::sleep(Duration::from_millis(500));
+            continue;
+        };
+        let lines = screen::ocr(&img, dir)?;
+        let Some(target) = screen::find(&lines, want) else {
+            std::thread::sleep(Duration::from_millis(300));
+            continue;
+        };
+        let row = target.frame[1] as i64;
+        let mut entries: Vec<&screen::TextLine> = lines
+            .iter()
+            .filter(|l| (l.frame[1] as i64 - row).abs() <= 12)
+            .collect();
+        entries.sort_by_key(|l| l.frame[0]);
+        let want_at = entries
+            .iter()
+            .position(|l| l.reference == target.reference)
+            .unwrap_or(0);
+        let selected = entries.iter().position(|l| highlighted(&img, l));
+        match selected {
+            Some(i) if i == want_at => {
+                key(dir, "ret")?;
+                say(&format!("booting \"{want}\" from OpenCore's menu"));
+                return Ok(());
+            }
+            Some(i) if i > want_at => key(dir, "left")?,
+            Some(_) => key(dir, "right")?,
+            // nothing highlighted read: a key shows the highlight and stops the countdown
+            None => key(dir, "left")?,
+        }
+        std::thread::sleep(Duration::from_millis(400));
+    }
+}
+
+/// Whether OpenCore's menu highlights the entry labelled by `l`: its tile (about 144 pixels square, above the label)
+/// is drawn grey where the others are black.
+fn highlighted(img: &screen::Image, l: &screen::TextLine) -> bool {
+    let (cx, _) = l.center();
+    let y = l.frame[1] as f64;
+    let px = |x: f64, y: f64| -> u32 {
+        let (x, y) = (
+            x.clamp(0.0, img.width as f64 - 1.0) as usize,
+            y.clamp(0.0, img.height as f64 - 1.0) as usize,
+        );
+        let p = (y * img.width as usize + x) * 3;
+        (img.rgb[p] as u32 + img.rgb[p + 1] as u32 + img.rgb[p + 2] as u32) / 3
+    };
+    // the tile's corners, which hold no icon
+    let corners = [
+        (cx - 64.0, y - 146.0),
+        (cx + 64.0, y - 146.0),
+        (cx - 64.0, y - 14.0),
+        (cx + 64.0, y - 14.0),
+    ];
+    corners.iter().filter(|(x, y)| px(*x, *y) > 40).count() >= 3
+}
+
+/// Turns OpenCore's menu on or off in an OpenCore image (qcow2): `Misc > Boot > ShowPicker` and `Timeout` in
+/// `EFI/OC/config.plist`, edited with mtools in a raw copy of the image.
+pub fn opencore_picker(image: &Path, show: bool, timeout: u32) -> Result<()> {
+    let img = vm::qemu_img()?;
+    let raw = image.with_extension("raw");
+    let st = Command::new(&img)
+        .args(["convert", "-q", "-O", "raw"])
+        .arg(image)
+        .arg(&raw)
+        .status()?;
+    if !st.success() {
+        bail!("qemu-img could not read {}", image.display());
+    }
+    let result = (|| -> Result<()> {
+        // the first partition's start, from the GPT's first entry (LBA 2)
+        let mut f = std::fs::File::open(&raw)?;
+        let mut b = [0u8; 8];
+        use std::io::{Read, Seek, SeekFrom};
+        f.seek(SeekFrom::Start(1024 + 32))?;
+        f.read_exact(&mut b)?;
+        let start = u64::from_le_bytes(b) * 512;
+        let vol = format!("{}@@{start}", raw.display());
+        let out = Command::new("mtype")
+            .env("MTOOLS_SKIP_CHECK", "1")
+            .args(["-i", &vol, "::/EFI/OC/config.plist"])
+            .output()?;
+        if !out.status.success() {
+            bail!("no EFI/OC/config.plist in {}", image.display());
+        }
+        let mut v: plist::Value = plist::from_bytes(&out.stdout)?;
+        let boot = v
+            .as_dictionary_mut()
+            .and_then(|d| d.get_mut("Misc"))
+            .and_then(|m| m.as_dictionary_mut())
+            .and_then(|m| m.get_mut("Boot"))
+            .and_then(|b| b.as_dictionary_mut())
+            .context("config.plist has no Misc > Boot")?;
+        boot.insert("ShowPicker".into(), plist::Value::Boolean(show));
+        boot.insert("Timeout".into(), plist::Value::Integer(timeout.into()));
+        let edited = raw.with_extension("plist");
+        plist::to_file_xml(&edited, &v)?;
+        let st = Command::new("mcopy")
+            .env("MTOOLS_SKIP_CHECK", "1")
+            .args(["-o", "-i", &vol])
+            .arg(&edited)
+            .arg("::/EFI/OC/config.plist")
+            .status()?;
+        let _ = std::fs::remove_file(&edited);
+        if !st.success() {
+            bail!("mcopy could not write config.plist");
+        }
+        let st = Command::new(&img)
+            .args(["convert", "-q", "-O", "qcow2"])
+            .arg(&raw)
+            .arg(image)
+            .status()?;
+        if !st.success() {
+            bail!("qemu-img could not write {}", image.display());
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(&raw);
+    result
+}
+
 /// Words on the buttons that move first-login screens on, in the order to try them.
 const ONWARD: &[&str] = &[
+    "Sign in Later in Settings",
     "Not Now",
     "Set Up Later",
     "Skip",
     "Don't Use",
+    // the Apple Account screen: Set Up Later is in this menu, and its Continue stays greyed
+    "Other Sign-In Options",
     "Continue",
     "Agree",
     "Get Started",
@@ -651,8 +915,25 @@ const ONWARD: &[&str] = &[
     "OK",
 ];
 
-/// Step 4: the user's desktop, with nothing left in front of it.
+const SKIP_SETUP: &str = include_str!("skip-setup.sh");
+
+/// Step 4: the user's desktop, with nothing left in front of it. The user's first-login screens are marked seen over
+/// SSH and macOS restarts once (automatic login then lands on the desktop); anything still shown after that is
+/// clicked through by its button's text.
 fn desktop(dir: &Path, cfg: &Config, shots: &Path) -> Result<()> {
+    let marker = dir.join("setup-skipped");
+    if !marker.exists() {
+        guest::run_ok(
+            cfg,
+            &format!("sudo -n env AGENT_SIM_USER={} bash -s", cfg.user),
+            SKIP_SETUP.as_bytes(),
+        )?;
+        std::fs::write(&marker, b"")?;
+        say("first-login screens marked seen; restarting into the desktop");
+        let _ = guest::run(cfg, "sudo -n shutdown -r now", b"");
+        std::thread::sleep(Duration::from_secs(20));
+        wait_first_boot(dir, cfg, shots)?;
+    }
     let t = Instant::now();
     loop {
         if t.elapsed() > Duration::from_secs(1800) {
@@ -661,21 +942,55 @@ fn desktop(dir: &Path, cfg: &Config, shots: &Path) -> Result<()> {
                 shots.display()
             );
         }
+        if !guest::probe(cfg) {
+            std::thread::sleep(Duration::from_secs(5));
+            let lines = look(dir, shots, "desktop").unwrap_or_default();
+            if is_picker(&lines) {
+                boot_entry(dir, shots, "Macintosh HD")?;
+            }
+            continue;
+        }
         let probe = guest::run(
             cfg,
-            "pgrep -qx Dock && echo dock; pgrep -qf 'Setup Assistant' && echo setup; pgrep -qx loginwindow && echo login",
+            "[ \"$(stat -f %Su /dev/console)\" = \"$USER\" ] && echo console; pgrep -qx Dock && echo dock; \
+             pgrep -qxu \"$USER\" 'Setup Assistant' && echo setup; \
+             ioreg -n Root -d1 | grep -q 'CGSSessionScreenIsLocked\"=Yes' && echo locked",
             b"",
         )?;
         let out = String::from_utf8_lossy(&probe.stdout).to_string();
-        let lines = look(dir, shots, "desktop")?;
-        if out.contains("dock") && !out.contains("setup") {
+        if out.contains("console")
+            && out.contains("dock")
+            && !out.contains("setup")
+            && !out.contains("locked")
+        {
             say(&format!(
                 "the desktop is up ({:.0}s after SSH)",
                 t.elapsed().as_secs_f64()
             ));
+            let _ = look(dir, shots, "desktop");
             return Ok(());
         }
-        // click whatever moves a first-login screen on
+        // a display asleep shows black: user activity wakes it (a pointer move does not always)
+        let _ = guest::run(cfg, "caffeinate -u -t 2", b"");
+        let Ok(lines) = look(dir, shots, "desktop") else {
+            std::thread::sleep(Duration::from_secs(5));
+            continue;
+        };
+        // the screen locked while the display slept: the user's password unlocks it (the lock screen's field has
+        // the keyboard's focus)
+        if out.contains("locked") {
+            let pw = std::fs::read_to_string(dir.join("password")).unwrap_or_default();
+            let _ = click_text(dir, &lines, "Enter Password");
+            super::type_text(dir, &format!("{}\n", pw.trim_end()))?;
+            say("unlocked the screen");
+            std::thread::sleep(Duration::from_secs(8));
+            continue;
+        }
+        // screens that need a choice before their forward button: the age range (an adult's Mac)
+        if screen::contains_any(&lines, &["Age Range"]) && click_text(dir, &lines, "18 or older")? {
+            say("chose \"18 or older\"");
+            std::thread::sleep(Duration::from_secs(1));
+        }
         let mut clicked = false;
         for w in ONWARD {
             if click_text(dir, &lines, w)? {
@@ -684,8 +999,21 @@ fn desktop(dir: &Path, cfg: &Config, shots: &Path) -> Result<()> {
                 break;
             }
         }
-        if !clicked && screen::contains_any(&lines, &["Agree", "Terms and Conditions"]) {
-            key(dir, "ret")?;
+        if !clicked && out.contains("setup") {
+            // a button OCR could not read (dark on light grey over a grey bar): Setup Assistant's panel is 800 by 600
+            // points, centred, with its forward button (Continue, Agree) at the bottom right; on the Apple Account
+            // screen the way on is the bottom-left button (Other Sign-In Options, then Set Up Later)
+            let img = grab(dir)?;
+            // and on FileVault's offer the left one is Not Now (its forward button turns encryption on)
+            let left = screen::contains_any(&lines, &["Apple Account"])
+                || (screen::contains_any(&lines, &["FileVault"])
+                    && !screen::contains_any(&lines, &["Recovery Key"]));
+            let dx = if left { -290.0 } else { 316.0 };
+            let (x, y) = (img.width as f64 / 2.0 + dx, img.height as f64 / 2.0 + 262.0);
+            qmp(dir)?.click(x, y, img.width, img.height, "left", 1)?;
+            say(&format!(
+                "clicked Setup Assistant's forward button at ({x:.0},{y:.0})"
+            ));
         }
         std::thread::sleep(Duration::from_secs(8));
     }
@@ -722,6 +1050,8 @@ fn make_golden(dir: &Path, cfg: &Config, macos: &str, secs: u64) -> Result<()> {
             .with_context(|| format!("moving {from} into {}", g.display()))?;
     }
     std::fs::copy(dir.join("password"), g.join("password"))?;
+    // no menu on the golden image: Macs boot straight into macOS
+    opencore_picker(&g.join("opencore.qcow2"), false, 5)?;
     let golden = Golden {
         macos: macos.to_string(),
         user: cfg.user.clone(),
@@ -762,4 +1092,58 @@ fn make_golden(dir: &Path, cfg: &Config, macos: &str, secs: u64) -> Result<()> {
     let _ = std::fs::remove_dir_all(dir.join("reims"));
     say(&format!("golden image: {}", g.display()));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(text: &str, x: u32, y: u32) -> screen::TextLine {
+        screen::TextLine {
+            reference: String::new(),
+            text: text.into(),
+            frame: [x, y, 120, 14],
+            conf: 90.0,
+        }
+    }
+
+    #[test]
+    fn opencore_menu_is_told_from_terminal_text() {
+        let menu = [
+            line("macOS Base System", 680, 604),
+            line("Macintosh HD", 840, 604),
+            line("Reset NVRAM", 1150, 604),
+        ];
+        assert!(is_picker(&menu));
+        // Recovery's Terminal printing the installer's name, under its menu bar
+        let terminal = [
+            line("Terminal", 54, 8),
+            line("Shell", 130, 8),
+            line("installing with /Install macOS Tahoe.app", 50, 150),
+            line("Macintosh HD", 50, 170),
+        ];
+        assert!(!is_picker(&terminal));
+    }
+
+    #[test]
+    fn the_highlighted_tile_is_the_grey_one() {
+        // a black screen with a grey tile above the second label
+        let (w, h) = (400u32, 300u32);
+        let mut rgb = vec![0u8; (w * h * 3) as usize];
+        let label = line("Macintosh HD", 240, 200);
+        let (cx, _) = label.center();
+        for y in 50..195u32 {
+            for x in (cx as u32 - 70)..(cx as u32 + 70) {
+                let p = ((y * w + x) * 3) as usize;
+                rgb[p..p + 3].copy_from_slice(&[90, 90, 90]);
+            }
+        }
+        let img = screen::Image {
+            width: w,
+            height: h,
+            rgb,
+        };
+        assert!(highlighted(&img, &label));
+        assert!(!highlighted(&img, &line("macOS Base System", 60, 200)));
+    }
 }

@@ -1,6 +1,7 @@
 # agent-sim mac provision: macOS set up for agents. Runs as root over SSH (`sudo bash -s`); every step is idempotent.
 #   AGENT_SIM_USER         the user agents log in as
 #   AGENT_SIM_KCPASSWORD   hex of /etc/kcpassword, for automatic login (optional)
+#   AGENT_SIM_PASSWORD     the user's password, to turn FileVault off (optional)
 set -u
 U=${AGENT_SIM_USER:?}
 say() { echo "provision: $*"; }
@@ -47,6 +48,14 @@ say "reduced transparency and motion"
 DevToolsSecurity -enable >/dev/null 2>&1 || true
 dseditgroup -o edit -a "$U" -t user _developer >/dev/null 2>&1 || true
 say "developer mode on for $U"
+
+# FileVault off: it stops automatic login and costs disk speed. Its password comes from the install, on stdin's
+# behalf, as a plist fdesetup reads.
+if fdesetup isactive >/dev/null 2>&1 && [ -n "${AGENT_SIM_PASSWORD:-}" ]; then
+	printf '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Username</key><string>%s</string><key>Password</key><string>%s</string></dict></plist>' \
+		"$U" "$AGENT_SIM_PASSWORD" | fdesetup disable -inputplist >/dev/null 2>&1 && say "FileVault off (decrypting in the background)" ||
+		say "FileVault: could not turn it off"
+fi
 
 # Log the user in at boot, so a GUI session (what Simulator.app and simctl's screen need) is there without a click.
 if [ -n "${AGENT_SIM_KCPASSWORD:-}" ] && ! fdesetup isactive >/dev/null 2>&1; then

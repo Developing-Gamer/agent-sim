@@ -129,6 +129,10 @@ pub struct Config {
     /// Reims vGPU's option ROM (reims-ctl's prebuilt firmware).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graphics_rom: Option<String>,
+    /// Memory checkpoints (savevm) wanted: QEMU refuses them with the CPU's invariant TSC flag, so it is left out
+    /// (and Reims's device blocks them too: such a Mac runs on VMware SVGA).
+    #[serde(default)]
+    pub checkpoints: bool,
     /// A small FAT volume with agent-sim's scripts, while macOS is being installed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<String>,
@@ -217,8 +221,11 @@ impl Config {
         // An Intel CPU model with the vendor macOS expects, on Intel and AMD hosts alike: Skylake without TSX has no
         // AVX-512, whose register state XNU saves at Intel's offsets only.
         let mut cpu = String::from(
-            "Skylake-Client-noTSX-IBRS,kvm=on,vendor=GenuineIntel,+invtsc,vmware-cpuid-freq=on",
+            "Skylake-Client-noTSX-IBRS,kvm=on,vendor=GenuineIntel,vmware-cpuid-freq=on",
         );
+        if !self.checkpoints {
+            cpu.push_str(",+invtsc");
+        }
         if ctx.avx512_xstate {
             cpu.push_str(",x-avx512-xstate=on");
         }
@@ -508,6 +515,7 @@ mod tests {
             user: "agent".into(),
             graphics_rom: Some("/r/ReimsGraphics.rom".into()),
             seed: None,
+            checkpoints: false,
         }
     }
 
@@ -551,6 +559,7 @@ mod tests {
             )
             .join(" ");
         assert!(s.contains("vmware-svga"));
+        assert!(s.contains("+invtsc"));
         assert!(!s.contains("x-avx512-xstate"));
         assert!(!s.contains("max-ram-below-4g"));
         assert!(s.contains("ide-hd,bus=sata.3,drive=disk"));

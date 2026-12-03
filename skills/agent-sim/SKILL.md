@@ -42,3 +42,14 @@ Every command takes `--device NAME` (default `p`, or `$AGENT_SIM_DEVICE`).
 - `agent-sim artifacts collect DIR --bundle-id ID` saves the screen, its text, the app's logs and the phone's state
   when reporting a bug.
 - As an MCP server (`agent-sim mcp`) the same commands are tools, and actions return the next snapshot.
+
+## A real Mac (when Xcode or Apple's own Simulator is needed)
+
+If `agent-sim mac status` lists a Mac (docs/MAC.md), it is a real macOS 26 VM on this machine:
+
+- `agent-sim mac -m NAME up` boots it and waits for SSH; `agent-sim mac -m NAME ssh 'xcodebuild -version'` runs
+  commands there (passwordless sudo).
+- Its screen: `agent-sim mac -m NAME snapshot` (OCR text with `@e` references), `click @e3` or `click "Terminal"`,
+  `type "text\n"`, `key cmd+space`, `screenshot -o mac.png`.
+- With Xcode installed, `agent-sim mac -m NAME sims pool 2` boots simulators, and every phone command takes
+  `-d 'mac:NAME/agent-sim 1'` to act on Apple's Simulator there instead of an x86Sim phone.

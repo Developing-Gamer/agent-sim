@@ -10,8 +10,10 @@ and the Simulator runs well on Linux on Reims vGPU. agent-sim's implementation i
 text is here; macbox's license is PolyForm Noncommercial) and goes further in three places: no GPU is needed, the
 install has no human steps, and Macs are copy-on-write clones of one installed disk.
 
-> **Status: early.** See [What was measured](#what-was-measured) for which parts ran end to end on a Boat "large" VM
-> and which are built but not yet run (Xcode needs an Apple Account to download, which this project does not have).
+> **Status: early.** On a Boat "large" VM with no GPU: the host stack builds, macOS 26 installs from Apple's recovery
+> image to a desktop with SSH with no clicks, and clones boot with Metal on lavapipe ([What was
+> measured](#what-was-measured)). Xcode, the Simulator pool and the phone commands on it are built but not yet run:
+> Xcode needs an Apple Account to download, which this project does not have.
 
 ## Quick start
 
@@ -19,7 +21,7 @@ On Ubuntu 24.04 with KVM (nested KVM on a cloud VM), 8 CPUs, 16 GB of memory and
 
 ```sh
 agent-sim mac doctor        # what the host has and lacks
-agent-sim mac build         # QEMU with Reims vGPU, reims-ctl, reims-util, tesseract (about 10 minutes)
+agent-sim mac build         # QEMU with Reims vGPU, reims-ctl, reims-util, tesseract (7.5 minutes here)
 agent-sim mac install       # macOS 26 from Apple's recovery image to a golden disk, no clicks
 agent-sim mac create m1     # a Mac: a copy-on-write overlay of the golden disk
 agent-sim mac -m m1 up      # boots it and waits for SSH
@@ -34,9 +36,9 @@ Every command takes `-m NAME` (or `$AGENT_SIM_MAC`; the default Mac is `mac`).
 |---|---|
 | `doctor` | Checks the CPU (AVX2, SSE4.2), KVM, memory, disk, the Vulkan device (a GPU, or lavapipe), the kernel, `/dev/udmabuf`, the QEMU build, reims-ctl, tesseract, ssh, and whether a golden image exists |
 | `build [deps\|reims]` | Runs [scripts/mac-host.sh](../scripts/mac-host.sh): the Ubuntu packages, then Reims vGPU, its QEMU, reims-ctl and reims-util from their own repositories, at a pinned commit |
-| `install` | The unattended install below; `--resume` picks up an install that stopped; `--display svga` installs on QEMU's VMware SVGA instead of Reims |
-| `create NAME` / `delete NAME` | A Mac from the golden image (overlays of the disk, the OpenCore image and OVMF's variables; its own SSH port and MAC address) |
-| `up` / `down` / `status` | Start (and wait for SSH), shut down (macOS's own shutdown, then power off), list |
+| `install` | The unattended install below; `--resume` picks up an install that stopped. It runs on QEMU's VMware SVGA (`--display reims` to install on Reims); Macs made from it run on Reims |
+| `create NAME [--checkpoints]` / `delete NAME` | A Mac from the golden image (overlays of the disk, the OpenCore image and OVMF's variables; its own SSH port and MAC address). `--checkpoints` makes one that can be checkpointed (below) |
+| `up` / `down` / `status` | Start (and wait for SSH), shut down (`shutdown -h` over SSH, else the power button, then power off), list |
 | `ssh [COMMAND]` | A shell, or a command, as the Mac's user |
 | `screenshot -o F.png` | The screen, through QMP's screendump |
 | `snapshot [--json]` | The text on screen (Tesseract OCR), one line each with a reference: `@e3 "Disk Utility" (869,517)` |
@@ -44,7 +46,7 @@ Every command takes `-m NAME` (or `$AGENT_SIM_MAC`; the default Mac is `mac`).
 | `type TEXT` / `type -` | Keys for the text (a US layout; `-` reads stdin, so a password stays out of `ps`) |
 | `key cmd+space ret` | Chords and keys |
 | `scroll down 5`, `wait TEXT [--gone]` | The wheel, and waiting for text |
-| `checkpoint save\|load\|list\|delete NAME` | QEMU's savevm/loadvm memory snapshots (see below: they work on SVGA, and Reims blocks them) |
+| `checkpoint save\|load\|list\|delete NAME` | QEMU's savevm/loadvm memory snapshots, on a Mac made with `--checkpoints` (Reims's device blocks them) |
 | `provision` | Sets macOS up for agents (below); the install runs it |
 | `xcode PATH.xip` | Installs Xcode from a `.xip` you downloaded, accepts its license, runs its first launch, downloads the iOS runtime |
 | `sims pool [N] \| list \| down` | N simulators named `agent-sim 1..N` on the newest runtime, booted |
@@ -65,36 +67,48 @@ The seam is the device name: `main.rs` hands every command for a `mac:` device t
 x86Sim is looked for, and that maps it onto the Mac over SSH: `xcrun simctl` for apps, the screen, recording,
 appearance, location, privacy, push, the status bar and the clipboard; `xcodebuild test-without-building` for
 `test --xctestrun`; and [agent-device](https://github.com/callstack/agent-device) (MIT) for the accessibility tree
-and touches, whose snapshot becomes agent-sim's own (`@e` references, the same text format and JSON). The MCP tools
-take the same route next (`mcp.rs` calls the same functions per device). None of this has run yet: it needs Xcode.
+and touches, whose snapshot becomes agent-sim's own (`@e` references, the same text format and JSON). The MCP server
+is the next step: its tools call the same per-command functions, so `mcp.rs` can route a `mac:` device the same way.
+None of this has run yet: it needs Xcode, which needs an Apple Account to download.
 
 ## How the install works, with no clicks
 
 1. **Make.** `reims-ctl create` downloads macOS's recovery image from Apple (through reims-util) and makes the VM's
    OpenCore image, which carries Reims vGPU's guest kexts, and OVMF. agent-sim takes those files into a Mac of its
-   own: the disk on SATA (the installer finds no disk on NVMe), OVMF's variables as qcow2, and a 32 MB FAT volume
-   named `AGENTSIM`, the seed, with three scripts, the user's name and password, and agent-sim's SSH public key.
-2. **Recovery.** QEMU boots; agent-sim reads the screen with OCR every 10 s until Recovery's window shows (31 s on
-   the Boat VM), clicks **Utilities**, then **Terminal**, and types one line: `bash /Volumes/AGENTSIM/recovery.sh`.
-   That script erases the largest disk as APFS, leaves a LaunchDaemon and its script in the new volume's
-   `/Library` (the installer keeps the volume as the system's Data volume), and runs Apple's `startosinstall
-   --agreetolicense --nointeraction`. It logs to the seed, which agent-sim reads from the host with mtools.
-3. **Install.** The installer downloads macOS from Apple and restarts the VM a few times. agent-sim keeps a screenshot
-   a minute in the Mac's `install-screens/`, presses Return if OpenCore's menu waits, and waits for SSH.
-4. **First boot.** The LaunchDaemon makes the user (`sysadminctl`, an administrator), installs the SSH key, turns on
-   Remote Login, writes passwordless sudo, sets `METAL_ERROR_MODE=5` (without it macOS 26's icon service crashes on
-   Reims vGPU), marks the system Setup Assistant done and the user's first-login screens seen, turns on automatic
-   login, removes itself and the password, and restarts once.
-5. **Desktop.** Over SSH, agent-sim waits for the user's Dock with no Setup Assistant process; any first-login screen
-   left is clicked through by its button's text (Not Now, Set Up Later, Skip, Continue, Agree...).
-6. **Provision** ([crates/agent-sim/src/mac/provision.sh](../crates/agent-sim/src/mac/provision.sh)): no sleep of any
+   own: the disk on SATA (the installer finds no disk on NVMe), OVMF's variables as qcow2, OpenCore's boot menu
+   turned on (five seconds, edited in the image's `config.plist` with mtools), and a 32 MB FAT volume named
+   `AGENTSIM`, the seed, with agent-sim's scripts, the user's name and password, and its SSH public key.
+2. **Recovery.** QEMU boots; agent-sim reads the screen with OCR every 10 s until Recovery's window shows, clicks
+   **Utilities**, then **Terminal**, and types one line: `bash /Volumes/AGENTSIM/recovery.sh`. It erases the largest
+   disk as APFS and runs Apple's `startosinstall --agreetolicense --nointeraction`, logging to the seed, which
+   agent-sim reads from the host with mtools.
+3. **Install.** The installer downloads macOS from Apple and restarts the VM a few times; agent-sim keeps a screenshot
+   a minute in the Mac's `install-screens/` until Setup Assistant's first screen shows.
+4. **Recovery again.** The installer moves whatever was on the volume before into `/Previous Content`, so the
+   first-boot job cannot ride along from step 2 (tried: it ends up there). agent-sim restarts into the installer's
+   Recovery from OpenCore's menu (it finds the entry by its label and moves the highlight, which it reads from the
+   tile's colour, with the arrow keys), and `recovery2.sh` puts a LaunchDaemon on the Data volume (found by its APFS
+   role), sets `METAL_ERROR_MODE=5`, and restarts; agent-sim picks "Macintosh HD" in the menu.
+5. **First boot.** The LaunchDaemon makes the user (`sysadminctl`, an administrator), installs the SSH key, turns on
+   Remote Login, writes passwordless sudo, marks the system Setup Assistant done, turns on automatic login, removes
+   itself and the password, and restarts. SSH answered 46 s after the restart.
+6. **Desktop.** macOS 26 still runs the user's own Setup Assistant at the first login, whatever the preference keys
+   say, and quitting it logs the user out. So agent-sim writes the keys macOS 26.7 writes as each screen is passed
+   (`skip-setup.sh`, read from a Mac that went through them), restarts once, and clicks through what is left:
+   by the buttons' text where OCR reads it, and where it does not (dark text on light-grey buttons over Setup
+   Assistant's grey bar), at the button's place in the 800 by 600 point panel, which is always centred: the forward
+   button at the bottom right, and the bottom-left one on the Apple Account screen (Other Sign-In Options, then Sign
+   in Later in Settings) and on FileVault's offer (Not Now). It answers the age range ("18 or older"), unlocks the
+   screen with the password when it locked, and wakes a sleeping display with `caffeinate -u` over SSH. The desktop
+   counts as up when the user owns the console, the Dock runs, no Setup Assistant does and the screen is unlocked.
+7. **Provision** ([crates/agent-sim/src/mac/provision.sh](../crates/agent-sim/src/mac/provision.sh)): no sleep of any
    kind, no screen saver, Spotlight indexing off, automatic updates off, reduced transparency and motion,
-   `DevToolsSecurity` on and the user in `_developer`, automatic login, and the Command Line Tools through
-   `softwareupdate`.
-7. **Golden.** macOS shuts down; its disk, OpenCore image and OVMF variables move to `golden/`, and the install's Mac
-   becomes an overlay like any other.
+   `DevToolsSecurity` on and the user in `_developer`, FileVault off, automatic login, and the Command Line Tools
+   through `softwareupdate` (git, clang, make).
+8. **Golden.** macOS shuts down; its disk, OpenCore image (menu off again) and OVMF variables move to `golden/`, and
+   the install's Mac becomes an overlay like any other.
 
-Each step is recorded in `macs/NAME/install.json`, so `--resume` goes on from the last one.
+Each step is recorded in `macs/NAME/install.json`, so `--resume` goes on from the last one reached.
 
 ## Reims vGPU without a GPU
 
@@ -109,8 +123,8 @@ command line uses a GPU where there is one.
   memory on the CPU. agent-sim patches Reims's QEMU at build time
   ([patches/reims-qemu](../patches/reims-qemu/0001-kernel-floor-off-for-cpu-vulkan.patch), GPL-2.0-or-later like
   QEMU) so the floor is skipped when `AGENT_SIM_MAC_KERNEL_FLOOR=off`, and sets that only when the host's Vulkan
-  device is a CPU one and the kernel is older than 7.2. Measured: Recovery and the installer run on Ubuntu 24.04's
-  6.8 kernel with lavapipe. With a GPU on an older kernel, `doctor` warns and the floor stays.
+  device is a CPU one and the kernel is older than 7.2. Measured: Recovery, and macOS 26.7.3's desktop with Metal 3,
+  run on Ubuntu 24.04's 6.8 kernel with lavapipe. With a GPU on an older kernel, `doctor` warns and the floor stays.
 - **`/dev/udmabuf`.** Reims maps the guest's IOSurfaces in place through udmabuf; without it, it takes a mapping per
   4 KiB page (or copies). The Boat VM has it (`root:kvm`); `mac-host.sh` adds the user to its group, and an ACL
   for the running session.
@@ -128,15 +142,54 @@ image) presents an iMac20,1.
 ## Golden image and clones
 
 `golden/disk.qcow2` is the installed, provisioned disk; `agent-sim mac create` gives each Mac qcow2 overlays of it,
-of the OpenCore image and of OVMF's variables, so a new Mac costs a few megabytes and writes only what it changes.
-Checkpoints (`savevm`) live inside each Mac's overlay.
+of the OpenCore image and of OVMF's variables, so a new Mac costs well under a megabyte and writes only what it
+changes.
+
+**Checkpoints (savevm/loadvm), measured.** Reims's device registers a migration blocker, so QEMU refuses `savevm` on
+a Mac with Metal ("Migration state blocked by reims-graphics-pci"). On VMware SVGA it refuses too, because of the
+CPU's invariant-TSC flag ("State blocked by non-migratable CPU device (invtsc flag)"). `agent-sim mac create NAME
+--checkpoints` makes a Mac without both (SVGA, no `invtsc`): macOS boots and runs there, and checkpoints work. Such a
+Mac has no Metal, so it is for build and test work over SSH, not for the Simulator.
 
 ## What was measured
 
-On a Boat "large" VM: 8 vCPUs of an AMD EPYC (nested KVM, AVX2 and AVX-512), 16 GB, Ubuntu 24.04, kernel 6.8, no
-`/dev/dri`, Mesa 25.2.8's lavapipe (LLVM 20).
+On a Boat "large" VM: 8 vCPUs of an AMD EPYC (nested KVM, AVX2 and AVX-512, no `rdseed`), 16 GB, Ubuntu 24.04,
+kernel 6.8, no `/dev/dri`, Mesa 25.2.8's lavapipe (LLVM 20), on 2026-12-02.
 
-MEASUREMENTS
+| What | Result |
+|---|---|
+| `agent-sim mac build` (packages, Rust nightly, Reims's library, QEMU, reims-ctl, reims-util) | 7 min 21 s; about 10 GB (sources 5.8 GB, build cache 2.2 GB, toolchain 1.1 GB, installs 0.9 GB) |
+| `agent-sim mac doctor` | passes (one warning: no golden image yet) |
+| macOS's recovery image and installer from Apple | 961 MB download, 2.7 GB raw installer image |
+| QEMU start to Recovery's window (Reims on lavapipe) | 31 s |
+| QEMU start to `recovery.sh` running (SVGA, OCR, Utilities, Terminal, typed command) | 70 s |
+| `startosinstall` to Setup Assistant (download and install of macOS 26.7.3, 25G342) | 37 min |
+| Second Recovery pass, the first-boot job, SSH | SSH 46 s after the restart into macOS |
+| Golden image | 37 GB qcow2 (macOS, the Command Line Tools for Xcode 26.6) |
+| `agent-sim mac create m1` | 36 ms; 596 KB on disk, 0.3 GB after its first boot to the desktop |
+| Clone boot to SSH | 37 s on Reims, 38 s on SVGA, 25 s on SVGA without `invtsc` |
+| Metal | macOS reports "AMD - llvmpipe (LLVM 20.1.2, 256 bits)", **Metal 3**, 1920x1080 |
+| Frames on lavapipe | idle desktop: 21.9 screendumps/s; the aerial screen saver (video, decoded in software, composited with Metal): at least 9.3 distinct frames/s, measured as distinct screendumps (the dump rate, 14.4/s, bounds it); QEMU then uses 4.5 to 5.4 of the 8 cores |
+| Memory | QEMU 9.9 GB resident for an 8 GB Mac on Reims |
+| `savevm` / `loadvm` on a `--checkpoints` Mac (6 GB) | 12.7 s / 13.9 s, 5.5 GiB of state; a file written after the save was gone after the load |
+| `savevm` on Reims, or with `invtsc` | refused by QEMU (above) |
+
+FULLRUN
+
+### Known problems
+
+- **Lavapipe under load.** During the first login (Setup Assistant, Spotlight, the aerial wallpaper's video, Metal's
+  shader cache) QEMU took over 4.5 cores and Reims's screendumps came back black: the library answers a readback that
+  waits more than 3 s with what the console last showed. That is why the install runs on SVGA. A desktop at rest reads
+  back fine (21.9 dumps/s).
+- **Setup Assistant's buttons.** Tesseract does not read Setup Assistant's light-grey buttons on its grey bar, even
+  enlarged, thresholded or cropped; agent-sim clicks them by their place in the panel. A future macOS that moves them
+  needs that table changed.
+- **`sysadminctl` and FileVault.** The first-boot job's user has no secure token (sysadminctl logs error -14120), and
+  Setup Assistant's FileVault screen then never finishes; agent-sim declines FileVault there, and provisioning turns it
+  off if it is on.
+- **The power button.** With a user logged in, macOS answers the power button with a dialog; `agent-sim mac down`
+  shuts down over SSH first.
 
 ## Disclaimer
 

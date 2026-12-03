@@ -193,7 +193,10 @@ pub fn provision(cfg: &Config) -> Result<()> {
             let _ = write!(s, "{b:02x}");
             s
         });
-        env.push_str(&format!("AGENT_SIM_KCPASSWORD={kc} "));
+        env.push_str(&format!(
+            "AGENT_SIM_KCPASSWORD={kc} AGENT_SIM_PASSWORD={} ",
+            shell_quote(pw)
+        ));
     }
     let out = run_ok(
         cfg,

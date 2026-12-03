@@ -48,8 +48,9 @@ pub enum MacCmd {
         /// The disk's size in GB (sparse: it takes what macOS writes).
         #[arg(long, default_value_t = 100)]
         disk_gb: u64,
-        /// The screen during the install: reims (Reims vGPU, what the Mac runs on after) or svga.
-        #[arg(long, default_value = "reims")]
+        /// The screen during the install: svga (cheap to read back, what the first-login screens need on a host
+        /// without a GPU) or reims. Macs made from the golden image run on Reims either way.
+        #[arg(long, default_value = "svga")]
         display: Display,
         /// Pick up an install that stopped at the step it reached.
         #[arg(long)]
@@ -67,6 +68,10 @@ pub enum MacCmd {
         display: Display,
         #[arg(long, default_value = "1920x1080")]
         resolution: String,
+        /// Allow memory checkpoints (`mac checkpoint save`): VMware SVGA and no invariant TSC, which QEMU's savevm
+        /// refuses (Reims's device blocks it as well).
+        #[arg(long)]
+        checkpoints: bool,
     },
     /// Delete a Mac (its overlay; the golden image stays).
     Delete { name: String },
@@ -202,9 +207,11 @@ pub fn run(name: &str, cmd: MacCmd) -> Result<()> {
             memory,
             display,
             resolution,
+            checkpoints,
         } => {
             let (w, h) = parse_resolution(&resolution)?;
-            println!("{}", create(&n, cpus, memory, display, w, h)?);
+            let display = if checkpoints { Display::Svga } else { display };
+            println!("{}", create(&n, cpus, memory, display, w, h, checkpoints)?);
             Ok(())
         }
         MacCmd::Delete { name: n } => {
@@ -223,6 +230,14 @@ pub fn run(name: &str, cmd: MacCmd) -> Result<()> {
         } => up(name, display, !no_wait, Duration::from_secs(timeout)),
         MacCmd::Down { timeout, force } => {
             let dir = vm::mac_dir(name)?;
+            // macOS's own shutdown over SSH: the power button only asks, with a dialog, while a user is logged in
+            if !force
+                && vm::is_running(&dir)
+                && let Ok(cfg) = Config::load(&dir)
+                && guest::probe(&cfg)
+            {
+                let _ = guest::run(&cfg, "sudo -n shutdown -h now", b"");
+            }
             vm::stop(&dir, Duration::from_secs(timeout), force)?;
             println!("{name} is off");
             Ok(())
@@ -376,14 +391,28 @@ fn running(name: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// The screen now.
+/// The screen now. QEMU can answer the screendump before the file is whole (a display device that reads its picture
+/// back asynchronously), so the file is read until it holds the whole picture its header promises.
 pub fn grab(dir: &Path) -> Result<screen::Image> {
     let ppm = dir.join("screen.ppm");
     let _ = std::fs::remove_file(&ppm);
     Qmp::connect(&dir.join("qmp.sock"))?.screendump(&ppm)?;
-    let data = std::fs::read(&ppm).context("QEMU wrote no screendump")?;
-    let _ = std::fs::remove_file(&ppm);
-    screen::decode_ppm(&data)
+    let t = Instant::now();
+    loop {
+        match std::fs::read(&ppm)
+            .map_err(anyhow::Error::from)
+            .and_then(|d| screen::decode_ppm(&d))
+        {
+            Ok(img) => {
+                let _ = std::fs::remove_file(&ppm);
+                return Ok(img);
+            }
+            Err(e) if t.elapsed() > Duration::from_secs(10) => {
+                return Err(e.context("QEMU wrote no whole screendump in 10 s"));
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
 }
 
 /// The text on screen now, remembered for @e references.
@@ -450,6 +479,7 @@ pub fn create(
     display: Display,
     w: u32,
     h: u32,
+    checkpoints: bool,
 ) -> Result<String> {
     let dir = vm::mac_dir(name)?;
     if dir.join("mac.json").exists() {
@@ -491,6 +521,7 @@ pub fn create(
         user: g.user.clone(),
         graphics_rom: g.graphics_rom.clone(),
         seed: None,
+        checkpoints,
     };
     cfg.save(&dir)?;
     Ok(format!(

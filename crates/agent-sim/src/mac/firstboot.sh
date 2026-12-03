@@ -40,6 +40,9 @@ setup_was_done=1
 touch /var/db/.AppleSetupDone
 ver=$(sw_vers -productVersion)
 build=$(sw_vers -buildVersion)
+# a home made by sysadminctl has no Library yet; defaults cannot write there without it
+mkdir -p "$h/Library/Preferences"
+chown -R "$U:staff" "$h/Library"
 sa="$h/Library/Preferences/com.apple.SetupAssistant"
 for k in DidSeeCloudSetup DidSeeSiriSetup DidSeePrivacy DidSeeScreenTime DidSeeAppearanceSetup DidSeeAccessibility \
 	DidSeeTouchIDSetup DidSeeActivationLock DidSeeApplePaySetup DidSeeiCloudLoginForStorageServices DidSeeTrueTonePrivacy \
