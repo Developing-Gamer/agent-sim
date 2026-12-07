@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
 - Three fixes x86Sim made after 0.8.1, built into the translator and server by `patch-x86sim.sh` (patches/x86sim
   0005-0007): an app asking `task_info(TASK_DYLD_INFO)` no longer crashes, freeing received Mach data no longer reads
