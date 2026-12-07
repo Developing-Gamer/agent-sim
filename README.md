@@ -192,8 +192,8 @@ metal2vulkan. agent-sim builds the agent-facing product on top of it:
 - **A phone set up for speed:** a pre-translated runtime, the services apps need and none they do not, the screen
   drawn at 2x, and reduced transparency and motion. Scrolling runs at about 55 fps on a Zen 5 VM, and a touch
   reaches the screen in about 14 ms ([docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
-- **Fixes in x86Sim** ([patches/x86sim](patches/x86sim)): web workers in Safari, and apps with crash reporters
-  no longer crawl.
+- **Fixes in x86Sim** ([patches/x86sim](patches/x86sim)): a server crash that stopped phones when many ran at
+  once, a crash in apps that inspect the dynamic linker, and less work for every large Mach message.
 - **Hooks in the phone** ([hooks](hooks)): an accessibility reader for `snapshot`, and stale permission prompts
   dismissed as on a device.
 - **The agent interface:** the CLI, the MCP server, `.ipa` conversion, the phone pool and the browser stream.
