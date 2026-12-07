@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Three fixes x86Sim made after 0.8.1, built into the translator and server by `patch-x86sim.sh` (patches/x86sim
+  0005-0007): an app asking `task_info(TASK_DYLD_INFO)` no longer crashes, freeing received Mach data no longer reads
+  `/proc/self/maps`, and a bad kqueue message no longer ends the phone's server. Setup now also builds the translator
+  (5-10 minutes and about 2 GB more) and pre-translates the runtime with it. agent-sim stays on x86Sim 0.8.1: from
+  0.9.0 a phone has no touch input without Apple's files from the user's own Xcode.xip.
+
 - `agent-sim mac` carries no Apple key: the key macOS asks QEMU's SMC for is copied from the reims-ctl source that
   `mac build` fetches into `smc-key` in the Mac home the first time a Mac starts (`AGENT_SIM_MAC_SMC_KEY` overrides
   it), and `mac doctor` checks it. Macs and golden images made before keep working with no step. `mac install` and
