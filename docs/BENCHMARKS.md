@@ -240,6 +240,30 @@ starts a new one (24 s from a frozen backboardd to a new one serving touches), a
 is gone (home screen 43 s after the server was killed). It acted in none of the sessions with the fix; touches issued
 meanwhile wait for it.
 
+### Does the fix cost frame rate? (Boat `large`, 8 vCPU / 16 GB)
+
+No. The sessions above ran slower than the earlier six- and eight-phone figures, on a different host, so one VM ran
+six playing phones with the server swapped between sessions: x86Sim 0.8.1's own and the patched one, alternating, four
+sessions each (a warm-up run and three runs of 60 s, as `final.sh after 6 6 TAG` does). Frames per second per phone,
+mean of the six phones in each of the three runs:
+
+| Session | darlingserver | fps | CPU time the host took (steal) |
+|---|---|---|---|
+| 1 | x86Sim's | 22.9, 24.9, 21.6 | not recorded |
+| 2 | patched | 14.1, 16.2, 13.0 | not recorded |
+| 3 | x86Sim's | 12.5\*, 16.4, 11.8 | not recorded, 16%, 15% |
+| 4 | patched | 22.5, 25.0, 24.8 | 7%, 1%, 2% |
+| 5 | x86Sim's | 12.7\*, 18.7, 18.0 | 16%, 13%, 14% |
+| 6 | patched | 16.8, 16.4, 24.9 | 14%, 15%, 2% |
+| 7 | x86Sim's | 21.5\*, 25.1, 25.8 | 0%, 0%, 1% |
+| 8 | patched | 26.2, 25.2, 26.4 | 0%, 0%, 0% |
+
+\* a phone did not play for the whole run, and counts as 0 in that mean.
+
+Counting only phones that played, the means of the twelve runs are 20.4 fps with x86Sim's server and 21.0 with the
+patched one. The spread between sessions is the host: with little or no steal both reach 25 to 26 fps. A phone failed
+to play in 3 of the 12 runs with x86Sim's server (and in 2 of its 4 warm-ups), and in none of the patched server's.
+
 ## Fidelity: fast and high (Zen 5 EPYC 4585PX, 8 vCPU)
 
 `agent-sim setup --fidelity high` makes a phone that looks like Apple's simulator: the iPhone 17 Pro's own 3x and every
