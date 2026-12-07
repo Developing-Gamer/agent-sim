@@ -1,6 +1,7 @@
 Freeing received out-of-line data no longer reads /proc/self/maps
 
-Taken from x86Sim (GPL-3.0-or-later), commit 436b427d.
+Taken from x86Sim (GPL-3.0-or-later), commit 436b427d. agent-sim's change: a range with more than 64 mappings falls
+back to reading /proc/self/maps, where x86Sim's code reports the range checked.
 
 diff --git a/linux/arm64jit/handlers.cpp b/linux/arm64jit/handlers.cpp
 index 6c92e973..cd1560ed 100644
@@ -14,7 +15,7 @@ index 6c92e973..cd1560ed 100644
  #include <unistd.h>
  #include <unordered_map>
  #include <mutex>
-@@ -320,6 +323,55 @@ static void record_ool(const uint8_t *msg) {
+@@ -320,6 +323,56 @@ static void record_ool(const uint8_t *msg) {
          d += 16;
      }
  }
@@ -47,7 +48,8 @@ index 6c92e973..cd1560ed 100644
 +        f = nf;
 +    }
 +    u64 end = *endp, at = a;
-+    for (int guard = 0; guard < 64 && at < end; guard++) {
++    for (int guard = 0; at < end; guard++) {
++        if (guard == 64) return -1;  // agent-sim: too many mappings to ask one at a time: the text scan checks them all
 +        a64_procmap_query q = {};
 +        q.size = sizeof q;
 +        q.query_flags = 0x10;  // PROCMAP_QUERY_COVERING_OR_NEXT_VMA
@@ -70,7 +72,7 @@ index 6c92e973..cd1560ed 100644
  // End of the unmap [a, a+len) clipped at the first file-backed mapping that starts inside (a, a+len).
  static u64 clip_unmap(u64 a, u64 len) {
      u64 end = a + len;
-@@ -327,10 +379,14 @@ static u64 clip_unmap(u64 a, u64 len) {
+@@ -327,10 +380,14 @@ static u64 clip_unmap(u64 a, u64 len) {
      {
          std::lock_guard<std::mutex> l(g_ool_mu);
          if (auto it = g_ool.find(a); it != g_ool.end()) {
