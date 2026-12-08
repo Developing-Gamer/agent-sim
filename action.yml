@@ -15,7 +15,7 @@ inputs:
   agent-sim-version:
     description: >
       source builds agent-sim from this action's checkout, so the binary always matches the scripts (needs Rust;
-      a few minutes). latest or a tag (v0.2.0) downloads a release instead.
+      a few minutes). latest or a tag (v0.2.1) downloads a release instead.
     default: source
   x86sim-version:
     description: The x86Sim release.
