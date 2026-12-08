@@ -64,6 +64,7 @@ RINGS=$CACHE/rings
 RING=$RINGS/x86sim-a64-$DEVICE-simfb.ring
 UNIT=agent-sim-phone-$DEVICE
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
+. "$(dirname "$SELF")/prefix-fs.sh"
 
 [ -x "$X" ] || { echo "phone.sh: x86Sim is not installed; run scripts/setup-vm.sh" >&2; exit 1; }
 [ -d "$DIR" ] || { echo "phone.sh: no device $DEVICE at $DIR" >&2; exit 1; }
@@ -165,6 +166,8 @@ ensure_penv() {
 # the right one.
 fix_prefix() {
 	local pre=$CACHE/a64prefix-$DEVICE
+	wait_restored "$CACHE"
+	drop_fallback_prefix "$pre"
 	# a restart after the phone drew no frame: the prefix (a cache) can be left broken by a machine that went down with
 	# the phone running, and Darling's server then dies at every start; it is made anew
 	if [ "${AGENT_SIM_FRESH_PREFIX:-0}" = 1 ] && [ -e "$pre" ]; then
@@ -360,6 +363,10 @@ case $ACTION in
 start)
 	stop_phone
 	fix_prefix
+	# setup pre-translated the runtime, and the image is gone: a resumed Boat VM comes back without ~/.cache/x86sim
+	if [ -e "$DIR/.agent-sim-trained" ] && ! compgen -G "$CACHE/jc-*/*.aot" >/dev/null; then
+		echo "phone.sh: the pre-translated iOS code is missing, so apps run slower; \`agent-sim setup\` builds it again" >&2
+	fi
 	ensure_penv
 	mkdir -p "$RINGS"
 	# a ring left from the last boot would look like a home screen already drawn

@@ -35,7 +35,9 @@ esac
 ROOT=${AGENT_SIM_HOME:-$HOME/.local/share/agent-sim}
 X=$ROOT/x86sim-$X86SIM_VERSION/AppRun
 DATA=${X86SIM_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/x86sim}
+CACHE=${X86SIM_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/x86sim}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$HERE/prefix-fs.sh"
 
 log() { printf '\n==> %s\n' "$*"; }
 die() { printf 'setup-vm.sh: %s\n' "$*" >&2; exit 1; }
@@ -179,7 +181,7 @@ if [ "$(cat /opt/x86sim/darling/.x86sim-complete 2>/dev/null)" != "$(cat "$S/DAR
 	[ -t 0 ] || sudo=(sudo -n)
 	if "${sudo[@]}" sh "$S/install-helper.sh" install "$S/darling" "$(cat "$S/DARLING_ID")"; then
 		# a holder left from userns mode would keep being used by phones started before
-		for f in "${X86SIM_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/x86sim}"/userns-*.pid; do [ -f "$f" ] && kill "$(cat "$f")" 2>/dev/null; rm -f "$f"; done
+		for f in "$CACHE"/userns-*.pid; do [ -f "$f" ] && kill "$(cat "$f")" 2>/dev/null; rm -f "$f"; done
 	else
 		echo "setup-vm.sh: Darling was not installed for system mode (needs root: run setup from a terminal); x86Sim" \
 			"uses its user-namespace mode if it can, whose first boot after a restart stalls" >&2
@@ -323,6 +325,9 @@ if [[ $(aot_status) != *"(current)"* ]] || [ ! -e "$calm" ] || [ ! -e "$granted"
 		touch "$trained"
 	fi
 	log "Pre-translating the runtime's code, so apps do not translate it as they run"
+	# the builders run in a Darling prefix of their own
+	wait_restored "$CACHE"
+	drop_fallback_prefix "$CACHE/a64testprefix"
 	# the first pass can make more code worth translating: repeat until the image is current
 	# a failed pass leaves the image as it was (still used): a warning, not the end of the setup
 	for _ in 1 2 3; do
