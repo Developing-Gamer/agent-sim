@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.1
 
 - Phones start on a resumed Boat VM. While Boat fetches a resumed VM's files (8 to 12 minutes) the home is on FUSE, where
   Darling's overlay cannot be mounted: no phone booted, setup's pre-translation failed ("Failed to bind socket"), and
