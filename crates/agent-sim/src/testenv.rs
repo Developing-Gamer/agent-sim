@@ -328,6 +328,12 @@ fn wait_springboard_restart(dev: &Device, before: &[u32]) -> String {
             return "SpringBoard did not restart (the language may be the same as before)".into();
         }
     }
+    if springboard_pids(dev).is_none() {
+        // launchd_sim missed its exit once (SpringBoard left a zombie): the watchdog restarts such a phone
+        return "SpringBoard has not come back after the language change; if it is not back within a minute, the \
+                phone's watchdog restarts the phone (or `agent-sim up` does now)"
+            .into();
+    }
     "SpringBoard is restarting for the language and does not answer yet".into()
 }
 

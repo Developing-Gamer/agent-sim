@@ -300,6 +300,22 @@ backboardd_pids() {
 	return 0
 }
 
+# Whether a live SpringBoard runs in the phone. One that exited stays a zombie until launchd_sim takes note of its exit
+# and starts a new one; once, launchd_sim did not (SpringBoard restarting for a new language), and the phone had no
+# home screen until it was restarted.
+springboard_up() {
+	local cg p st
+	cg=$(systemctl --user show -p ControlGroup --value "$UNIT" 2>/dev/null) || return 1
+	[ -n "$cg" ] || return 1
+	for p in $(cat "/sys/fs/cgroup$cg/cgroup.procs" 2>/dev/null); do
+		[ "$(cat "/proc/$p/comm" 2>/dev/null)" = SpringBoard ] || continue
+		st=$(awk '{print $3}' "/proc/$p/stat" 2>/dev/null) || continue
+		case $st in Z | X) continue ;; esac
+		return 0
+	done
+	return 1
+}
+
 # Whether a live backboardd listens on the touch socket. Read from /proc (that process's own network namespace)
 # rather than by connecting: a probe connection would start and end a client thread in backboardd every few seconds.
 touch_served() {
@@ -463,16 +479,36 @@ watch)
 	# died (patches/x86sim/0004 fixes the cause measured with eight phones), or whose backboardd died and was not
 	# started again, drew no new frame and took no touch until someone restarted it. Checks every
 	# AGENT_SIM_WATCH_SECS (5) s without touching the phone; three failed checks in a row bring it back (heal_phone
-	# above). Its log: journalctl --user -u agent-sim-watch-DEVICE.
+	# above). It also restarts a phone whose SpringBoard, seen since the boot, has been gone (or left a zombie) for
+	# AGENT_SIM_WATCH_SPRINGBOARD_SECS (60) s: launchd_sim starts a new one within a second when it exits, unless it
+	# missed the exit. Its log: journalctl --user -u agent-sim-watch-DEVICE.
 	every=${AGENT_SIM_WATCH_SECS:-5}
 	booted=0
 	bad=0
+	sb_seen=0
+	sb_gone=0
 	while systemctl --user is-active --quiet "$UNIT"; do
 		sleep "$every"
 		# a paused phone (`freeze`) is not a hung one
 		if frozen; then
 			bad=0
+			sb_gone=0
 			continue
+		fi
+		if springboard_up; then
+			sb_seen=1
+			sb_gone=0
+		elif [ "$sb_seen" = 1 ] && server_up; then
+			sb_gone=$((sb_gone + every))
+			if [ "$sb_gone" -ge "${AGENT_SIM_WATCH_SPRINGBOARD_SECS:-60}" ]; then
+				touch "$HEALING"
+				heal_restart "SpringBoard exited ${sb_gone} s ago and was not started again"
+				rm -f "$HEALING"
+				sb_seen=0
+				sb_gone=0
+				bad=0
+				continue
+			fi
 		fi
 		if touch_served; then
 			booted=1

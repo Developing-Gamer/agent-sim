@@ -492,8 +492,13 @@ pub fn is_running(dev: &Device) -> bool {
 
 /// Why the phone cannot answer: stopped, or crashed (and how to get it back).
 pub fn not_running(dev: &Device) -> anyhow::Error {
+    let healing = dev.healing_marker().exists();
     match health(dev) {
-        Health::Crashed if dev.healing_marker().exists() => anyhow::anyhow!(
+        // (a phone whose SpringBoard was not started again: its server runs, and the watchdog restarts it)
+        Health::Stopped if healing => anyhow::anyhow!(
+            "the phone's watchdog is restarting it (its home screen stopped); try again in a minute"
+        ),
+        Health::Crashed if healing => anyhow::anyhow!(
             "the phone stopped (its Darling server exited) and its watchdog is restarting it; try again in a minute"
         ),
         Health::Crashed => anyhow::anyhow!(
