@@ -1,0 +1,17 @@
+A boot no longer fails when a process ends while it is being looked at
+
+x86Sim's boot-inner.sh (GPL-3.0-or-later) lists darlingserver processes, then reads each one's command line. A process
+that ended in between made the read's redirection fail before its `2>/dev/null` applied, and under `set -e` the whole
+boot stopped (x86sim/x86sim#124). The read now redirects its errors first and skips such a process.
+
+--- a/cli/libexec/arm64/boot-inner.sh
++++ b/cli/libexec/arm64/boot-inner.sh
+@@ -17,7 +17,7 @@ join_prefix_cgroup() {
+ 	# one grep per pass (a tr + grep per host process forked ~1,300 times every 3 s)
+ 	for p in $(grep -lsa -- "darlingserver" /proc/[0-9]*/cmdline 2>/dev/null); do
+ 		pid=${p#/proc/}; pid=${pid%/cmdline}
+-		cmd=$(tr '\0' ' ' < "$p" 2>/dev/null)
++		cmd=$(tr '\0' ' ' 2>/dev/null < "$p") || continue
+ 		case "$cmd" in
+ 			# "a64prefix " must not match another phone's "a64prefix-<name> "
+ 			*"darlingserver ${DPREFIX} "*) echo "$pid" > "$cgfile" 2>/dev/null || true ;;

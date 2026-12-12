@@ -1,0 +1,1172 @@
+x86Sim's translator as of v0.13.1, on v0.8.1
+
+Taken from x86Sim (GPL-3.0-or-later): `git diff v0.8.1 v0.13.1 -- linux/arm64jit`, 30 commits, built against x86Sim's
+dynarmic at 2f16a399 (patches/x86sim/dynarmic.commit), codegen 0x4b. It holds what 0005 (TASK_DYLD_INFO, 455cbad7,
+4cc27e70) and 0006 (out-of-line frees without /proc/self/maps, 436b427d) took back before, and:
+- 81bb730c, ca763919: translator speed (dynarmic's inline fast dispatch probes, the typing batch)
+- 8367dd00, 2e8f2fad: thread_get_state of another thread keeps it alive while its state is read, and answers a
+  running thread at once (with darlingserver 71de01f in 0009: a thread that dies while suspended no longer hangs)
+- 52a98af5, 8fa23beb: a guest's own svc #0x80 is an XNU syscall; open_dprotected_np & co. answer EFAULT
+- 27580843, 23272e16, 3aae3c29, 26bee59d, 0593e65a: dyld_sim's loader scan never faults on an image header; a guest
+  fault handler's stack switch blocks signals; fault lines name the image and offset of pc and lr
+- 9c0089da: SQRSHL / UQRSHL and the scalar rounding narrowing shifts translated
+agent-sim's change, as in 0006: a range with more than 64 mappings falls back to reading /proc/self/maps, where x86Sim's
+code reports the range checked.
+
+diff --git a/linux/arm64jit/CMakeLists.txt b/linux/arm64jit/CMakeLists.txt
+index ff67e4fa..a989770a 100644
+--- a/linux/arm64jit/CMakeLists.txt
++++ b/linux/arm64jit/CMakeLists.txt
+@@ -28,7 +28,8 @@ target_link_libraries(arm64jit PRIVATE dynarmic fmt::fmt pthread)  # fmt: jit.cp
+ # Speed 31: ARM's astc-encoder (third_party/astcenc, Apache-2.0) for the native libate ASTC decode (astc.cpp)
+ file(GLOB ASTCENC_SRC ${CMAKE_CURRENT_SOURCE_DIR}/third_party/astcenc/astcenc_*.cpp)
+ add_library(astcenc_x86sim STATIC ${ASTCENC_SRC})
+-target_compile_definitions(astcenc_x86sim PRIVATE ASTCENC_SSE=41 ASTCENC_AVX=0 ASTCENC_POPCNT=1 ASTCENC_F16C=0 ASTCENC_NEON=0 ASTCENC_SVE=0)
++# decode only (astc.cpp makes its contexts with ASTCENC_FLG_DECOMPRESS_ONLY): the encoder is not compiled
++target_compile_definitions(astcenc_x86sim PUBLIC ASTCENC_DECOMPRESS_ONLY PRIVATE ASTCENC_SSE=41 ASTCENC_AVX=0 ASTCENC_POPCNT=1 ASTCENC_F16C=0 ASTCENC_NEON=0 ASTCENC_SVE=0)
+ target_compile_options(astcenc_x86sim PRIVATE -O2 -msse4.1 -mpopcnt -fvisibility=hidden -w)
+ target_link_libraries(arm64jit PRIVATE astcenc_x86sim)
+ # Speed 32: Apple's reference LZFSE decoder (third_party/lzfse, BSD-3; from Darling's src/external/lzfse) for lzfse.cpp
+diff --git a/linux/arm64jit/a64.h b/linux/arm64jit/a64.h
+index 59f43d58..8de4eae9 100644
+--- a/linux/arm64jit/a64.h
++++ b/linux/arm64jit/a64.h
+@@ -84,6 +84,7 @@ struct GuestThread final : Dynarmic::A64::UserCallbacks {
+     bool native = false;                  // inside a thunk handler (not in a nested call())
+     int tid = 0;
+     std::atomic<int> susp_pending{0}, susp_at_safe{0}, susp_parked{0};
++    std::atomic<int> susp_req{0};         // thread_suspend calls on it from this process, minus thread_resume
+     int susp_tries = 0;
+     void *susp_timer = nullptr;
+     void susp_safe_point();               // parks here if a suspension is pending
+@@ -247,6 +248,10 @@ void h_variadic(GuestThread &t, u32 i);      // fixed args in registers, the res
+ void h_noop(GuestThread &t, u32 i);           // leaves every register as it is (___chkstk_darwin)
+ void h_zero(GuestThread &t, u32 i);           // returns 0 (__libkernel_init and friends: native side is initialized)
+ void h_missing(GuestThread &t, u32 i);        // not provided by Darling: logs once, returns -1/ENOSYS
++// "svc #0x80": the guest's own XNU system call (x16 = number), never a thunk's stub: add_thunk keeps number 0x80 for
++// h_xnu_syscall (handlers.cpp). Before, a guest's raw syscall ran whatever thunk had that number (x86sim#264).
++constexpr u32 kXnuSvc = 0x80;
++void h_xnu_syscall(GuestThread &t, u32 i);
+ 
+ // Native -> guest: a native function pointer that runs guest function pc on the calling thread's Jit.
+ const void *guest_callable(u64 pc);
+@@ -285,6 +290,8 @@ void susp_thread_fini(GuestThread &t);
+ void h_thread_get_state(GuestThread &t, u32 i);
+ void h_thread_set_state(GuestThread &t, u32 i);
+ void h_thread_get_register_pointer_values(GuestThread &t, u32 i);
++void h_thread_suspend(GuestThread &t, u32 i);
++void h_thread_resume(GuestThread &t, u32 i);
+ // Special handlers for libsystem functions (handlers.cpp). Returns null if the export needs no special handling.
+ Handler special_handler(const std::string &name, int *nfixed, const char **native_name);
+ bool special_needs_native(const std::string &name);
+@@ -295,7 +302,7 @@ size_t emit_guest_code(const std::string &name, uint32_t *out, u32 slow_thunk);
+ // path: a real copy of the file as Darling sees it (/Volumes/SystemRoot<jitcache dir>/stubs/<name>),
+ // the answer to F_GETPATH on fd; empty if it could not be written
+ // Perf 8: fixed addresses of the libsystem stub dylibs (host.cpp stub_fixed_address): the top 1 MB of the cache window
+-// (cli/libexec/arm64/mkplacement.py places files below it), so their blocks are in the image and the cache's import
++// (tools/launcher/core/src/placement.rs places files below it), so their blocks are in the image and the cache's import
+ // stubs link to them there. Their code is the same in every process (stub_code_hash checks it, jitcache.cpp).
+ constexpr u64 kStubBase = 0x2FFF00000ull, kStubSlot = 0x40000ull;
+ u64 stub_code_hash();
+diff --git a/linux/arm64jit/a64hugecopy.c b/linux/arm64jit/a64hugecopy.c
+index b03b096c..19b176cd 100644
+--- a/linux/arm64jit/a64hugecopy.c
++++ b/linux/arm64jit/a64hugecopy.c
+@@ -4,7 +4,7 @@
+ // linked in, so no guest's open waits for the 2-5 s copy and no guest thread does the work (Speed 34's copy thread
+ // inside UserEventAgent died after ~350 MB). Marker HP.building (O_EXCL, our pid; one older than 300 s or of a dead pid
+ // is taken over); copies of other layouts in HP's directory are dropped; a copy that gets mostly 4 KB pages is not kept
+-// and HP.small tells later processes not to try again this boot (boot-a64.sh clears it). Log: <dir>/a64hugecopy.log.
++// and HP.small tells later processes not to try again this boot (the boot clears it). Log: <dir>/a64hugecopy.log.
+ #define _GNU_SOURCE
+ #include <dirent.h>
+ #include <errno.h>
+diff --git a/linux/arm64jit/boundary.cpp b/linux/arm64jit/boundary.cpp
+index 3314dd6b..514d2154 100644
+--- a/linux/arm64jit/boundary.cpp
++++ b/linux/arm64jit/boundary.cpp
+@@ -1,6 +1,7 @@
+ // libarm64jit: the svc boundary between guest arm64 code and native x86 Darwin code.
+ //
+-// Guest -> native: thunk i is reached by "svc #i" (the runtime itself never executes svc). dynarmic's CallSVC runs the
++// Guest -> native: thunk i is reached by "svc #i" (the runtime itself never executes svc; number 0x80 is never a thunk
++// of ours: "svc #0x80" is a guest's own XNU syscall, h_xnu_syscall). dynarmic's CallSVC runs the
+ // handler with the guest state flushed; the handler reads x0-x7/d0-d7 and the guest stack, calls the native function
+ // (System V: x0-x5 -> rdi..r9, x6/x7 and further stack slots -> the native stack, d0-d7 -> xmm0-7), and writes
+ // x0/x1/d0/d1. The guest continues at the "ret" after the svc.
+@@ -48,6 +49,11 @@ void boundary_init() {
+ u32 add_thunk(const std::string &name, Handler fn, const void *native, int nfixed) {
+     std::lock_guard<std::mutex> lock(g_thunks_mu);
+     u32 i = (u32)g_thunks.size();
++    if (i == kXnuSvc) {  // svc #0x80 is the guest's own XNU syscall (a64.h kXnuSvc), not a thunk of ours
++        g_thunks.push_back({"<xnu syscall>", h_xnu_syscall, nullptr, 0});
++        emit_stub(&g_stub_page[2 * i], i);
++        i++;
++    }
+     if (i >= kMaxThunks) die("too many thunks");
+     g_thunks.push_back({name, fn, native, nfixed});
+     emit_stub(&g_stub_page[2 * i], i);
+diff --git a/linux/arm64jit/dyldsim.cpp b/linux/arm64jit/dyldsim.cpp
+index 037c88bc..959ff35d 100644
+--- a/linux/arm64jit/dyldsim.cpp
++++ b/linux/arm64jit/dyldsim.cpp
+@@ -13,6 +13,9 @@
+ #include <cstring>
+ #include <mutex>
+ #include <optional>
++#include <string>
++#include <sys/uio.h>
++#include <unistd.h>
+ #include <unordered_map>
+ 
+ namespace a64 {
+@@ -81,21 +84,37 @@ u64 find_loop(u64 slide, const uint32_t *w, size_t n) {
+     return 0;
+ }
+ 
+-const char *install_name(u64 mh, size_t &len) {
+-    const uint32_t ncmds = *(const uint32_t *)(mh + 0x10);
+-    u64 lc = mh + 0x20;
+-    for (uint32_t i = 0; i < ncmds; i++) {
+-        const uint32_t cmd = *(const uint32_t *)lc, size = *(const uint32_t *)(lc + 4);
++// A dylib's install name (its LC_ID_DYLIB) as dyld's Header::installName finds it: load commands walked within
++// sizeofcmds, a command shorter than 8 bytes or past the end stops the walk with no name (dyld's "malformed load
++// command": that loader then matches by its path only). Read through a copy (process_vm_readv): a header that is
++// not mapped must not take the process down from native code (#231's "fatal native fault" here, guest pc in
++// getLoader's scan). false: not readable (or sizeofcmds over 1 MB); the guest's own instructions do that loader.
++bool install_name(u64 mh, std::string &out) {
++    out.clear();
++    uint32_t h[8];
++    iovec l{h, sizeof h}, r{(void *)mh, sizeof h};
++    if (process_vm_readv(getpid(), &l, 1, &r, 1, 0) != (ssize_t)sizeof h) return false;
++    const uint32_t ncmds = h[4], size = h[5];
++    if (size > (1u << 20)) return false;
++    std::string lcs(size, 0);
++    l = {lcs.data(), size}, r = {(void *)(mh + 0x20), size};
++    if (size && process_vm_readv(getpid(), &l, 1, &r, 1, 0) != (ssize_t)size) return false;
++    for (uint32_t i = 0, off = 0; i < ncmds; i++) {
++        if (off + 8 > size) return true;
++        uint32_t cmd, csize;
++        memcpy(&cmd, &lcs[off], 4), memcpy(&csize, &lcs[off + 4], 4);
++        if (csize < 8 || csize > size - off) return true;
+         if (cmd == 0xd) {
+-            const char *n = (const char *)(lc + *(const uint32_t *)(lc + 8));
+-            len = strlen(n);
+-            return n;
++            uint32_t name = 0;
++            if (csize >= 12) memcpy(&name, &lcs[off + 8], 4);
++            if (name >= csize) return true;
++            const char *n = &lcs[off + name];
++            out.assign(n, strnlen(n, csize - name));
++            return true;
+         }
+-        if (!size) break;
+-        lc += size;
++        off += csize;
+     }
+-    len = 0;
+-    return "";
++    return true;  // a dylib without LC_ID_DYLIB: "" as Header::installName
+ }
+ 
+ // Perf 3: a loader's path and install name (its LC_ID_DYLIB) as length + hash, computed once per loader: the scan
+@@ -103,6 +122,8 @@ const char *install_name(u64 mh, size_t &len) {
+ // commands for its install name, per loader, per lookup (~1300 loaders, thousands of lookups per process). The hashes
+ // only skip loaders that cannot match; a candidate is still compared in full, so the answer is the same. An entry is
+ // recomputed when the address holds a different loader (its mach header or flags word differ: reuse after dlclose).
++// The install name is read only once the path did not match (as matchesPath: a loader matched by its path is never
++// read) and kept as a copy, not a pointer into the image.
+ u64 str_hash(const char *s, size_t n) {
+     u64 h = 0xcbf29ce484222325ull;
+     for (size_t i = 0; i < n; i++) h = (h ^ (uint8_t)s[i]) * 0x100000001b3ull;
+@@ -110,25 +131,21 @@ u64 str_hash(const char *s, size_t n) {
+ }
+ struct LdInfo {
+     u64 mh, f, path_hash, in_hash;
+-    const char *in;
+-    uint32_t path_len, in_len;
++    std::string in;
++    uint32_t path_len;
++    int8_t in_state;  // 0 not read yet, 1 read, -1 not readable: the guest does this loader
+ };
+ std::mutex g_ld_mu;  // held for a whole dyld_scan_step
+ std::unordered_map<u64, LdInfo> g_ld;
+ const bool g_ld_cache = !(getenv("X86SIM_A64_DYLD_SCAN_CACHE") && atoi(getenv("X86SIM_A64_DYLD_SCAN_CACHE")) == 0);
+-const LdInfo &ld_info(u64 ld, u64 f) {
++LdInfo &ld_info(u64 ld, u64 f) {
+     const u64 mh = *(const u64 *)(ld + 0x20);
+     LdInfo &e = g_ld[ld];
+     if (e.mh != mh || e.f != f || !e.path_len) {
+         const char *p = (const char *)(ld + (f & 0xffff));
+         const size_t pl = strlen(p);
+-        e = LdInfo{mh, f, str_hash(p, pl), 0, "", (uint32_t)pl, 0};
+-        if (f & (1u << 20)) {
+-            size_t n;
+-            e.in = install_name(mh, n);
+-            e.in_len = (uint32_t)n;
+-            e.in_hash = str_hash(e.in, n);
+-        }
++        e.mh = mh, e.f = f, e.path_hash = str_hash(p, pl), e.path_len = (uint32_t)pl;
++        e.in.clear(), e.in_hash = 0, e.in_state = 0;
+     }
+     return e;
+ }
+@@ -138,16 +155,23 @@ int matches(u64 ld, const char *path, size_t plen, u64 ph) {
+     if (*(const uint32_t *)ld != kJitLoaderMagic) return -1;
+     const u64 f = *(const u64 *)(ld + 0x28);
+     if (g_ld_cache) {
+-        const LdInfo &e = ld_info(ld, f);
++        LdInfo &e = ld_info(ld, f);
+         if (e.path_len == plen && e.path_hash == ph && !memcmp(path, (const char *)(ld + (f & 0xffff)), plen)) return 1;
+-        if ((f & (1u << 20)) && e.in_len == plen && e.in_hash == ph && !memcmp(e.in, path, plen)) return 1;
++        if (f & (1u << 20)) {
++            if (!e.in_state) {
++                e.in_state = install_name(e.mh, e.in) ? 1 : -1;
++                e.in_hash = str_hash(e.in.data(), e.in.size());
++            }
++            if (e.in_state < 0) return -1;
++            if (e.in.size() == plen && e.in_hash == ph && !memcmp(e.in.data(), path, plen)) return 1;
++        }
+         return *(const u64 *)(ld + 0x68) ? -1 : 0;
+     }
+     if (!strcmp(path, (const char *)(ld + (f & 0xffff)))) return 1;
+     if (f & (1u << 20)) {
+-        size_t n;
+-        const char *in = install_name(*(const u64 *)(ld + 0x20), n);
+-        if (n == plen && !memcmp(in, path, n)) return 1;
++        std::string in;
++        if (!install_name(*(const u64 *)(ld + 0x20), in)) return -1;
++        if (in.size() == plen && !memcmp(in.data(), path, plen)) return 1;
+     }
+     return *(const u64 *)(ld + 0x68) ? -1 : 0;
+ }
+diff --git a/linux/arm64jit/handlers.cpp b/linux/arm64jit/handlers.cpp
+index bff97f90..504d1cde 100644
+--- a/linux/arm64jit/handlers.cpp
++++ b/linux/arm64jit/handlers.cpp
+@@ -1,4 +1,7 @@
+ #include <sys/uio.h>
++#include <cerrno>
++#include <fcntl.h>
++#include <sys/ioctl.h>
+ #include <unistd.h>
+ #include <unordered_map>
+ #include <mutex>
+@@ -320,6 +323,56 @@ static void record_ool(const uint8_t *msg) {
+         d += 16;
+     }
+ }
++// Services 1: the mappings in [a, end) one at a time from the kernel (PROCMAP_QUERY, Linux 6.11) instead of reading
++// /proc/self/maps up to `a`: host-range addresses (every received out-of-line buffer) sit near the top of the
++// address space, after thousands of lines in a translated process, and that read (with the mm lock held) was most of
++// a Mach round trip with out-of-line data: configd_sim's profile was 80% vm_deallocate, SCDynamicStoreCopyValue ~380
++// us idle and 1.6 ms under host load (Apple: 175-350). Same rules as the text scan below, which stays the fallback
++// (an older kernel: ENOTTY). The struct is Linux's struct procmap_query (fs.h), declared here for older headers.
++struct a64_procmap_query {
++    uint64_t size, query_flags, query_addr, vma_start, vma_end, vma_flags, vma_page_size, vma_offset, inode;
++    uint32_t dev_major, dev_minor, vma_name_size, build_id_size;
++    uint64_t vma_name_addr, build_id_addr;
++};
++static int clip_unmap_query(u64 a, u64 *endp) {
++    constexpr unsigned long kProcmapQuery = 0xc0686611ul;  // _IOWR('f', 17, struct procmap_query): 104 bytes
++    static_assert(sizeof(a64_procmap_query) == 104, "procmap_query layout");
++    static std::atomic<int> fd{-1};
++    static std::atomic<long> fd_pid{0};
++    static std::atomic<bool> unsupported{false};
++    if (unsupported.load(std::memory_order_relaxed)) return -1;
++    const long pid = syscall(SYS_getpid);  // a forked child must not query its parent's maps through an inherited fd
++    int f = fd.load(std::memory_order_acquire);
++    if (f < 0 || fd_pid.load(std::memory_order_acquire) != pid) {
++        int nf = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
++        if (nf < 0) return -1;
++        fd_pid.store(pid, std::memory_order_release);
++        int old = fd.exchange(nf, std::memory_order_acq_rel);
++        if (old >= 0 && old != nf) close(old);  // (another thread's, or the parent's descriptor in a child)
++        f = nf;
++    }
++    u64 end = *endp, at = a;
++    for (int guard = 0; at < end; guard++) {
++        if (guard == 64) return -1;  // agent-sim: too many mappings to ask one at a time: the text scan checks them all
++        a64_procmap_query q = {};
++        q.size = sizeof q;
++        q.query_flags = 0x10;  // PROCMAP_QUERY_COVERING_OR_NEXT_VMA
++        q.query_addr = at;
++        if (ioctl(f, kProcmapQuery, &q) != 0) {
++            if (errno == ENOENT) break;  // nothing at or above `at`
++            if (errno == ENOTTY || errno == EINVAL) unsupported.store(true, std::memory_order_relaxed);
++            return -1;
++        }
++        const u64 lo = q.vma_start, hi = q.vma_end;
++        if (lo >= end) break;
++        if (lo > a && q.inode != 0) { end = lo; break; }  // a file mapping (or memfd, shm) that starts inside
++        if ((a & 0x3fff) && lo <= a && a < hi && hi < end) { end = hi; break; }
++        at = hi;
++    }
++    *endp = end;
++    return 0;
++}
++
+ // End of the unmap [a, a+len) clipped at the first file-backed mapping that starts inside (a, a+len).
+ static u64 clip_unmap(u64 a, u64 len) {
+     u64 end = a + len;
+@@ -327,10 +380,14 @@ static u64 clip_unmap(u64 a, u64 len) {
+     {
+         std::lock_guard<std::mutex> l(g_ool_mu);
+         if (auto it = g_ool.find(a); it != g_ool.end()) {
++            // Services 1: out-of-line data Darling mapped for a received message: [a, a + its 4K-rounded size) is
++            // that one mapping, so nothing past it is freed and there is nothing to look up
+             if (it->second < len) end = a + it->second;
+             g_ool.erase(it);
++            return end;
+         }
+     }
++    if (clip_unmap_query(a, &end) == 0) return end;
+     FILE *f = fopen("/proc/self/maps", "r");
+     if (!f) return end;
+     char line[512];
+@@ -996,6 +1053,203 @@ static void h_geteuid(GuestThread &t, u32) {
+     t.set_x(0, real);
+ }
+ 
++// task_info(mach_task_self(), TASK_DYLD_INFO): where the process's image list is. Darling answers with its own x86_64
++// dyld's (Darling's libraries), so whatever reads the list in a guest process saw none of the simulator's images:
++// CoreSymbolication's in-process symbolicator found no owner for any address, and XCTest's console, issues and
++// performance lines said "<unknown>:0" where Apple's simulator says the test's file and line. On a Mac, a simulator
++// process's TASK_DYLD_INFO is the host dyld's struct, which dyld_sim fills: here the translator's Mac-shaped copy of
++// dyld_sim's list (host.cpp a64_all_image_infos: the main executable first, the struct's own address set), as the
++// debugger gets it. Another task's, and every other flavor, stay Darling's.
++u64 a64_all_image_infos();
++static void h_task_info(GuestThread &t, u32 i) {
++    static auto *task_self = (unsigned *)dsym("mach_task_self_");
++    const u64 flavor = t.x(1);
++    u64 *out = (u64 *)t.x(2);
++    uint32_t *cnt = (uint32_t *)t.x(3);
++    if (flavor == 17 /* TASK_DYLD_INFO */ && out && cnt && *cnt >= 5 && task_self && (uint32_t)t.x(0) == *task_self) {
++        if (const u64 a = a64_all_image_infos()) {
++            out[0] = a;    // all_image_info_addr
++            out[1] = 368;  // all_image_info_size (struct dyld_all_image_infos, version 17)
++            ((uint32_t *)out)[4] = 1;  // all_image_info_format: TASK_DYLD_ALL_IMAGE_INFO_64
++            *cnt = 5;      // TASK_DYLD_INFO_COUNT
++            t.set_x(0, 0);
++            return;
++        }
++    }
++    h_generic(t, i);
++}
++
++// open_dprotected_np and its openat / guarded forms with a path that is no readable pointer: XNU's copyin answers
++// EFAULT, but Darling reads the path in user space (sys_openat_common's strcmp), so the call faulted inside the thunk,
++// where the guest's SIGSEGV handler can change nothing: it returned, the access was retried and the process hung
++// (x86sim#264: a Unity player's open_dprotected_np with path 0xca after a tap). The path is checked with
++// process_vm_readv (one byte: a string crossing into an unmapped page still faults, as before).
++template <int PathArg, Handler H> static void h_path_efault(GuestThread &t, u32 i) {
++    const u64 p = t.x(PathArg);
++    char c;
++    iovec l{&c, 1}, r{(void *)p, 1};
++    if (p && process_vm_readv(getpid(), &l, 1, &r, 1, 0) != 1) {
++        static std::atomic<int> said{0};
++        if (said.fetch_add(1) < 8)
++            logf("%s: path %#lx is not readable (lr %#lx %s): EFAULT", g_thunks[i].name.c_str(), (unsigned long)p,
++                 (unsigned long)t.x(30), where(t.x(30)).c_str());
++        *g_darwin->error() = EFAULT;
++        t.set_x(0, ~0ull);
++        return;
++    }
++    H(t, i);
++}
++// openat_dprotected_np(fd, path, flags, class, dpflags, mode): Darling's libsystem_kernel has no such function (the
++// thunk answered ENOSYS, even for a real path), only open_dprotected_np, which opens as plain open and ignores the
++// data protection class (Linux has none). The same here: openat(fd, path, flags, mode) (native "openat",
++// special_handler). The variadic wrapper's mode is its first stack slot, the syscall stub's x5.
++template <bool Variadic> static void h_openat_dprotected(GuestThread &t, u32 i) {
++    t.set_x(3, Variadic ? t.stack_slot(0) : t.x(5));
++    h_generic(t, i);
++}
++
++// x86sim#264: a guest's own XNU system call, "svc #0x80". Darwin arm64 code may trap itself instead of calling
++// libsystem_kernel: a Unity player's UnityFramework has a helper "mov x16, #0; svc #0x80" (the indirect form) for
++// __sysctl, stat64 and getpid. XNU's convention (bsd/dev/arm/systemcalls.c): x16 is the number (> 0 BSD, 0 the indirect
++// form: number in x0, arguments from x1; < 0 a Mach trap), x0-x7 the arguments. A BSD call returns with the carry flag
++// clear and its result in x0 (the second in x1: pipe; else 0), or carry set, the errno in x0 and x1 = 0; errno is not
++// touched. A Mach trap's kern_return_t (or port) is in x0. Before, svc #0x80 ran whichever thunk had number 0x80 in that
++// process (___open_dprotected_np in the player, the syscall number taken for its path); add_thunk now keeps the
++// number for this handler. A call goes to the thunk of the libsystem_kernel export when that export has a handler of
++// its own (signals, memory, kill, exit, kevent's timebase; every Mach trap goes to its export's thunk), the rest to
++// Darling's syscall(), which takes XNU numbers. Each number is logged the first time it is seen.
++namespace {
++struct XnuRoute { int n; const char *names[2]; };
++constexpr XnuRoute kBsdRoutes[] = {
++    {1, {"___exit", "__exit"}}, {37, {"___kill", "_kill"}}, {46, {"___sigaction", nullptr}},
++    {48, {"_sigprocmask", nullptr}}, {53, {"___sigaltstack", "_sigaltstack"}}, {73, {"___munmap", "_munmap"}},
++    {74, {"___mprotect", "_mprotect"}}, {75, {"___madvise", "_madvise"}}, {78, {"_mincore", nullptr}},
++    {197, {"___mmap", "_mmap"}}, {328, {"___pthread_kill", nullptr}}, {329, {"___pthread_sigmask", "_pthread_sigmask"}},
++    {331, {"___disable_threadsignal", nullptr}}, {363, {"_kevent", nullptr}}, {369, {"_kevent64", nullptr}},
++    {374, {"_kevent_qos", nullptr}}, {375, {"_kevent_id", nullptr}}, {521, {"___abort_with_payload", "_abort_with_payload"}},
++};
++// osfmk/mach/syscall_sw.h (-3 / -4: arm64's fast time traps). The vm traps go to the exports with handlers of their
++// own (same arguments as the traps).
++constexpr XnuRoute kMachTraps[] = {
++    {-3, {"_mach_absolute_time_kernel", "_mach_absolute_time"}}, {-4, {"_mach_continuous_time_kernel", "_mach_continuous_time"}},
++    {-10, {"_mach_vm_allocate", "__kernelrpc_mach_vm_allocate_trap"}}, {-11, {"__kernelrpc_mach_vm_purgable_control_trap", nullptr}},
++    {-12, {"_mach_vm_deallocate", "__kernelrpc_mach_vm_deallocate_trap"}}, {-14, {"_mach_vm_protect", "__kernelrpc_mach_vm_protect_trap"}},
++    {-15, {"__kernelrpc_mach_vm_map_trap", nullptr}}, {-16, {"__kernelrpc_mach_port_allocate_trap", nullptr}},
++    {-18, {"__kernelrpc_mach_port_deallocate_trap", nullptr}}, {-19, {"__kernelrpc_mach_port_mod_refs_trap", nullptr}},
++    {-20, {"__kernelrpc_mach_port_move_member_trap", nullptr}}, {-21, {"__kernelrpc_mach_port_insert_right_trap", nullptr}},
++    {-22, {"__kernelrpc_mach_port_insert_member_trap", nullptr}}, {-23, {"__kernelrpc_mach_port_extract_member_trap", nullptr}},
++    {-24, {"__kernelrpc_mach_port_construct_trap", nullptr}}, {-25, {"__kernelrpc_mach_port_destruct_trap", nullptr}},
++    {-26, {"_mach_reply_port", nullptr}}, {-27, {"_thread_self_trap", nullptr}}, {-28, {"_task_self_trap", nullptr}},
++    {-29, {"_host_self_trap", nullptr}}, {-31, {"_mach_msg_trap", nullptr}}, {-33, {"_semaphore_signal_trap", nullptr}},
++    {-34, {"_semaphore_signal_all_trap", nullptr}}, {-35, {"_semaphore_signal_thread_trap", nullptr}},
++    {-36, {"_semaphore_wait_trap", nullptr}}, {-37, {"_semaphore_wait_signal_trap", nullptr}},
++    {-38, {"_semaphore_timedwait_trap", nullptr}}, {-39, {"_semaphore_timedwait_signal_trap", nullptr}},
++    {-40, {"__kernelrpc_mach_port_get_attributes_trap", nullptr}}, {-41, {"__kernelrpc_mach_port_guard_trap", nullptr}},
++    {-42, {"__kernelrpc_mach_port_unguard_trap", nullptr}}, {-43, {"_mach_generate_activity_id", nullptr}},
++    {-44, {"_task_name_for_pid", nullptr}}, {-45, {"_task_for_pid", nullptr}}, {-46, {"_pid_for_task", nullptr}},
++    {-50, {"_thread_get_special_reply_port", nullptr}}, {-59, {"_swtch_pri", nullptr}}, {-60, {"_swtch", nullptr}},
++    {-61, {"_syscall_thread_switch", nullptr}}, {-62, {"_clock_sleep_trap", nullptr}},
++    {-70, {"_host_create_mach_voucher_trap", nullptr}}, {-72, {"_mach_voucher_extract_attr_recipe_trap", nullptr}},
++    {-76, {"__kernelrpc_mach_port_type_trap", nullptr}}, {-77, {"__kernelrpc_mach_port_request_notification_trap", nullptr}},
++    {-89, {"_mach_timebase_info_trap", nullptr}}, {-90, {"_mach_wait_until", nullptr}}, {-91, {"_mk_timer_create", nullptr}},
++    {-92, {"_mk_timer_destroy", nullptr}}, {-93, {"_mk_timer_arm", nullptr}}, {-94, {"_mk_timer_cancel", nullptr}},
++    {-95, {"_mk_timer_arm_leeway", nullptr}},
++};
++constexpr int kXnuBsdMax = 640, kXnuMachMax = 128;
++// thunk number + 1 of a routed call, ~0u for none, 0 not looked up yet
++std::atomic<u32> g_xnu_route[kXnuBsdMax + kXnuMachMax];
++std::atomic<uint64_t> g_xnu_seen[(kXnuBsdMax + kXnuMachMax + 63) / 64];
++
++u32 xnu_route(long n) {  // -1: Darling's syscall()
++    const int slot = n >= 0 ? (int)n : kXnuBsdMax - 1 - (int)n;
++    u32 v = g_xnu_route[slot].load(std::memory_order_relaxed);
++    if (!v) {
++        const char *const *names = nullptr;
++        for (const auto &r : kBsdRoutes) if (n >= 0 && r.n == n) names = r.names;
++        for (const auto &r : kMachTraps) if (n < 0 && r.n == n) names = r.names;
++        v = ~0u;
++        for (int k = 0; names && k < 2 && v == ~0u && names[k]; k++)
++            for (u32 i = 0, m = thunk_count(); i < m; i++)
++                if (g_thunks[i].name == names[k]) { v = i + 1; break; }
++        g_xnu_route[slot].store(v, std::memory_order_relaxed);
++    }
++    return v == ~0u ? ~0u : v - 1;
++}
++}  // namespace
++
++void h_xnu_syscall(GuestThread &t, u32) {
++    const u64 pc = t.jit->GetPC();
++    long n = (long)t.x(16);
++    u64 a[8];
++    for (int k = 0; k < 8; k++) a[k] = t.x(k);
++    const bool indirect = n == 0;  // arm64 XNU: only x16 = 0 (SYS_syscall), not SYS___syscall
++    if (indirect) {
++        n = (long)a[0];
++        for (int k = 0; k < 7; k++) a[k] = a[k + 1];
++        a[7] = t.stack_slot(0);
++    }
++    const bool mach = n < 0 && !indirect;
++    const bool known = mach ? n > -kXnuMachMax : n > 0 && n < kXnuBsdMax;
++    if (known) {
++        const int slot = n >= 0 ? (int)n : kXnuBsdMax - 1 - (int)n;
++        const uint64_t bit = 1ull << (slot & 63);
++        if (!(g_xnu_seen[slot >> 6].fetch_or(bit, std::memory_order_relaxed) & bit))
++            logf("xnu syscall %ld%s (svc #0x80 at %#lx %s, lr %#lx %s)", n, indirect ? " (indirect)" : mach ? " (Mach trap)" : "",
++                 (unsigned long)(pc - 4), where(pc - 4).c_str(), (unsigned long)t.x(30), where(t.x(30)).c_str());
++    } else {
++        static std::atomic<int> said{0};
++        if (said.fetch_add(1) < 8)
++            logf("xnu syscall %#lx (svc #0x80 at %#lx %s): no such call, %s", (unsigned long)n, (unsigned long)(pc - 4),
++                 where(pc - 4).c_str(), mach ? "KERN_INVALID_ARGUMENT" : "ENOSYS");
++    }
++    // the registers a raw svc leaves alone (the thunk handlers and the native call may change them): x1-x15, x17, d0-d7
++    u64 keep[18];
++    for (int k = 1; k < 18; k++) keep[k] = t.x(k);
++    u64 vkeep[16];
++    for (int k = 0; k < 16; k++) vkeep[k] = t.st.vec[k];
++    const u32 nzcv = t.jit->GetPstate();
++    int *err = g_darwin->error();
++    const int errno0 = *err;
++    *err = 0;
++    u64 r0 = 0, r1 = keep[1];
++    int e = 0;
++    const u32 th = known ? xnu_route(n) : ~0u;
++    if (th != ~0u) {
++        for (int k = 0; k < 8; k++) t.set_x(k, a[k]);
++        g_thunks[th].fn(t, th);
++        if (t.jit->GetPC() != pc) { *err = errno0; return; }  // the handler went elsewhere (never for these calls)
++        r0 = t.x(0); r1 = mach ? keep[1] : 0;  // (no routed BSD call has a second result)
++        if (!mach && (int32_t)r0 == -1 && *err) e = *err;
++    } else if (mach) {
++        r0 = 4;  // KERN_INVALID_ARGUMENT, as XNU's kern_invalid
++    } else if (!known) {
++        e = ENOSYS;
++    } else {
++        static const void *sys = dsym("syscall");
++        if (!sys) e = ENOSYS;
++        else {
++            u64 ints[16] = {(u64)n};
++            for (int k = 0; k < 8; k++) ints[k + 1] = a[k];
++            // pipe (42) takes no arguments and answers both descriptors in x0 / x1; Darling's sys_pipe stores them
++            // through its first argument
++            int fds[2] = {-1, -1};
++            if (n == 42) ints[1] = (u64)fds;
++            u64 fps[8] = {};
++            NRet r;
++            a64_ncall(sys, ints, fps, &r);
++            r0 = r.rax; r1 = r.rdx;
++            if ((int32_t)r0 == -1 && *err) e = *err;
++            else if (n == 42) { r0 = (u32)fds[0]; r1 = (u32)fds[1]; }
++        }
++    }
++    *err = errno0;
++    for (int k = 2; k < 18; k++) if (k != 16) t.set_x(k, keep[k]);
++    for (int k = 0; k < 16; k++) t.st.vec[k] = vkeep[k];
++    t.set_x(0, e ? (u64)e : r0);
++    t.set_x(1, e ? 0 : r1);  // x1: a BSD call's second result (pipe; 0 otherwise and on error), a Mach trap's as it was
++    if (!mach) t.jit->SetPstate(e ? nzcv | 0x20000000u : nzcv & ~0x20000000u);  // C: error
++}
++
+ // Special handlers that don't use g_thunks[i].native (everything else does)
+ bool special_needs_native(const std::string &n) {
+     static const char *own[] = {"___libkernel_init", "_pthread_create_with_workgroup_np", "__simple_dprintf", "__simple_vdprintf",
+@@ -1038,7 +1292,15 @@ Handler special_handler(const std::string &n, int *nfixed, const char **native_n
+         {"_shmsys", 1}, {"_open_dprotected_np", 4}, {"_openat_dprotected_np", 5}, {"_guarded_open_np", 4},
+         {"_guarded_open_dprotected_np", 6}, {"_panic", 1},
+     };
+-    if (auto it = variadic.find(n); it != variadic.end()) { *nfixed = it->second; return h_variadic; }
++    if (auto it = variadic.find(n); it != variadic.end()) {
++        *nfixed = it->second;
++        if (n == "_open_dprotected_np" || n == "_guarded_open_np" || n == "_guarded_open_dprotected_np") return h_path_efault<0, h_variadic>;
++        if (n == "_openat_dprotected_np") { *native_name = "openat"; return h_path_efault<1, h_openat_dprotected<true>>; }
++        return h_variadic;
++    }
++    // the syscall stubs (fixed arguments): see h_path_efault
++    if (n == "___open_dprotected_np" || n == "___guarded_open_np" || n == "___guarded_open_dprotected_np") return h_path_efault<0, h_generic>;
++    if (n == "___openat_dprotected_np") { *native_name = "openat"; return h_path_efault<1, h_openat_dprotected<false>>; }
+     // Darling (x86_64) keeps the 32-bit-inode structs under the plain names; arm64 only has the 64-bit ones.
+     static const std::map<std::string, const char *> renamed = {
+         {"_stat", "stat$INODE64"}, {"_fstat", "fstat$INODE64"}, {"_lstat", "lstat$INODE64"}, {"_fstatat", "fstatat$INODE64"},
+@@ -1055,6 +1317,7 @@ Handler special_handler(const std::string &n, int *nfixed, const char **native_n
+     if (ren != renamed.end()) return h_generic;
+     static const std::map<std::string, Handler> special = {
+         {"____chkstk_darwin", h_noop}, {"_thread_chkstk_darwin", h_noop}, {"_geteuid", h_geteuid},
++        {"_task_info", h_task_info},
+         {"_sys_icache_invalidate", h_icache_invalidate}, {"_sys_cache_control", h_cache_control}, {"_sys_dcache_flush", h_noop},
+         {"___libkernel_init", h_libkernel_init}, {"___libkernel_platform_init", h_zero}, {"___libkernel_voucher_init", h_zero},
+         {"___libkernel_init_after_boot_tasks", h_zero}, {"___libplatform_init", h_zero}, {"___pthread_init", h_zero},
+@@ -1087,6 +1350,7 @@ Handler special_handler(const std::string &n, int *nfixed, const char **native_n
+         {"__exit", h_exit}, {"___exit", h_exit}, {"_abort_with_payload", h_abort_with}, {"_abort_with_reason", h_abort_with}, {"_pthread_exit", h_pthread_exit}, {"___pthread_kill", h_kill_like}, {"_pthread_kill", h_kill_like},
+         {"___kill", h_kill_like}, {"_kill", h_kill_like},
+         {"_thread_get_state", h_thread_get_state}, {"_thread_set_state", h_thread_set_state}, {"_thread_get_register_pointer_values", h_thread_get_register_pointer_values},
++        {"_thread_suspend", h_thread_suspend}, {"_thread_resume", h_thread_resume},
+         {"___abort_with_payload", h_abort_with},
+         {"_exception_raise_state", h_stack_args<8>}, {"_exception_raise_state_identity", h_stack_args<4, 8, 8>},
+         {"_host_swap_exception_ports", h_stack_args<8, 8>}, {"_task_swap_exception_ports", h_stack_args<8, 8>},
+diff --git a/linux/arm64jit/host.cpp b/linux/arm64jit/host.cpp
+index d20bac85..8b8ed567 100644
+--- a/linux/arm64jit/host.cpp
++++ b/linux/arm64jit/host.cpp
+@@ -1,4 +1,5 @@
+ #include <sys/prctl.h>
++#include <linux/capability.h>
+ #include <sys/resource.h>
+ #include <sys/personality.h>
+ #include <algorithm>
+@@ -192,9 +193,10 @@ static thread_local int tl_open_fd = -1;
+ // Perf 1: the sim cache records no inode/mtime for its images (all 0) and expects them on disk, so dyld_sim takes any
+ // file at a cached image's path for a root: it loads that copy instead of the cache's and counts an overridden cached
+ // dylib, which turns off libswiftCore's use of the cache's precomputed conformance tables in every process (see
+-// dyldsim.cpp patch_overridden). ensure-metal-framework.sh puts such a copy at Metal.framework/Metal (CFBundle and the
+-// MTLCompilerService XPC lookup need the file; dyld must not use it). dyld_sim's stat and open answer ENOENT for every
+-// path under the runtime root that names an image of the cache, so dyld takes the cache's copy (one copy of Metal's
++// dyldsim.cpp patch_overridden). Device setup (core cachefw.rs) puts such a copy in every framework with XPC services
++// (Metal.framework/Metal, MobileInstallation.framework/MobileInstallation, ...: CFBundle and the XPC lookups of their
++// services need the file; dyld must not use it). dyld_sim's stat and open answer ENOENT for every path under the
++// runtime root that names an image of the cache, so dyld takes the cache's copy (one copy of Metal's
+ // ObjC classes, already translated in the image); everything else in the process (CFBundle, xpc) uses the native calls
+ // and still finds the file. The libsystem stub dylibs are answered before this (stub_fd_for_path).
+ // X86SIM_A64_DYLD_HIDE_CACHED=0 shows those files to dyld_sim again.
+@@ -409,8 +411,33 @@ static std::string g_main_path;  // the main executable's Darwin path
+ // the host dyld owns the struct: its infoArray starts with the main executable, and notification, dyldImageLoadAddress
+ // and dyldAllImageInfosAddress (the struct's own address) are set. dyld_sim's has none of them (libarm64jit maps the
+ // main executable). Rebuilt on every request (lldb asks again at every image list change).
++// The same copy is a guest's task_info(TASK_DYLD_INFO) of itself (handlers.cpp), which code inspecting "its" dyld reads
++// (#166). dyldImageLoadAddress is dyld_sim, which names itself /usr/lib/dyld (LC_ID_DYLINKER). dyldPath and dyldVersion
++// were NULL; on Apple's simulator they are the host dyld's "/usr/lib/dyld" and its project number ("27062"). Here: the
++// same path, and dyld_sim's number (the digits after "PROJECT:dyld-" in its version string, "27104" in iOS 27.2).
+ static u64 g_dbg_infos[512];
+ static u64 g_dbg_array[3 * 8192];
++static const char *dyld_version() {  // first called from guest code: g_dyld_mh is set before dyld_sim runs
++    static const std::string v = [] {
++        const uint32_t *h = (const uint32_t *)g_dyld_mh;
++        if (!h) return std::string();
++        const char *lc = (const char *)(h + 8), *end = lc + h[5];
++        u64 text = 0;
++        for (uint32_t i = 0; i < h[4] && lc + 8 <= end && ((const uint32_t *)lc)[1]; i++, lc += ((const uint32_t *)lc)[1])
++            if (((const uint32_t *)lc)[0] == 0x19 /* LC_SEGMENT_64 */ && !strncmp(lc + 8, "__TEXT", 16)) {
++                text = *(const u64 *)(lc + 32);  // vmsize
++                break;
++            }
++        static const char kTag[] = "PROJECT:dyld-";
++        const char *s = text ? (const char *)memmem(h, text, kTag, sizeof kTag - 1) : nullptr;
++        if (!s) return std::string();
++        s += sizeof kTag - 1;
++        const char *e = s;
++        while (e < (const char *)h + text && ((*e >= '0' && *e <= '9') || *e == '.')) e++;
++        return std::string(s, e);
++    }();
++    return v.empty() ? nullptr : v.c_str();
++}
+ u64 a64_all_image_infos() {
+     u64 *src = g_all_image_infos;
+     memcpy(g_dbg_infos, src, sizeof g_dbg_infos);
+@@ -430,6 +457,8 @@ u64 a64_all_image_infos() {
+     p[1] = (u64)g_dbg_array;
+     p[2] = g_dbg_notifier;
+     if (!p[4]) p[4] = g_dyld_mh;
++    if (!p[6]) p[6] = (u64)dyld_version();  // dyldVersion
++    if (!p[24]) p[24] = (u64)"/usr/lib/dyld";  // dyldPath
+     p[13] = (u64)p;  // dyldAllImageInfosAddress: else lldb "relocates" dyld by the difference
+     return (u64)p;
+ }
+@@ -583,7 +612,11 @@ static unsigned long hex(const char *p, const char **end) {  // no locale/TLS (s
+     if (end) *end = p;
+     return v;
+ }
+-// Fatal-fault report: the mapping (from /proc/self/maps, read with raw syscalls into a static buffer) of an address.
++// Fatal-fault report: the mapping (from /proc/self/maps, read with raw syscalls into a static buffer) of an address,
++// as "<file>+<address from the image's load base>": the number llvm-symbolizer / addr2line / nm / atos take (the start
++// of the file's mapping at offset 0 is the base; an ELF's or a Mach-O image's first segment is there). The file offset
++// /proc/self/maps gives differs from it past the first segment (libarm64jit's code: +0x1000), so it is added when it
++// differs ("(file offset ...)"). An anonymous mapping: its name and the offset into it.
+ static void maps_line(u64 a, char *out, size_t n) {
+     static char buf[1 << 20];
+     out[0] = 0;
+@@ -593,19 +626,56 @@ static void maps_line(u64 a, char *out, size_t n) {
+     while (len < (long)sizeof buf - 1 && (r = syscall(SYS_read, fd, buf + len, sizeof buf - 1 - len)) > 0) len += r;
+     syscall(SYS_close, fd);
+     buf[len] = 0;
++    // "lo-hi perms offset dev inode path": lo, offset and path (nullptr: none) of the line at l, which ends at le
++    auto parse = [](const char *l, const char *le, unsigned long *lo, unsigned long *off, const char **path, size_t *plen) {
++        const char *q;
++        *lo = hex(l, &q);
++        hex(*q == '-' ? q + 1 : q, &q);
++        while (q < le && *q == ' ') q++;  // past the perms to the offset
++        while (q < le && *q != ' ') q++;
++        while (q < le && *q == ' ') q++;
++        *off = hex(q, nullptr);
++        for (int f = 0; f < 3; f++) {  // past offset, dev, inode to the path
++            while (q < le && *q != ' ') q++;
++            while (q < le && *q == ' ') q++;
++        }
++        *path = q < le ? q : nullptr;
++        *plen = (size_t)(le - q);
++    };
+     for (char *l = buf; *l;) {
+         char *e = strchr(l, '\n');
+-        if (e) *e = 0;
++        char *le = e ? e : l + strlen(l);
+         const char *q;
+         unsigned long lo = hex(l, &q), hi = hex(*q == '-' ? q + 1 : q, &q);
+         if (a >= lo && a < hi) {
+-            // "lo-hi perms offset ...": report the file offset (= ELF vaddr for these libraries' segments)
+-            while (*q == ' ') q++;
+-            while (*q && *q != ' ') q++;
+-            while (*q == ' ') q++;
+-            unsigned long off = hex(q, nullptr);
+-            const char *path = strrchr(l, ' ');
+-            snprintf(out, n, "%s+%#lx", path ? path + 1 : "?", (unsigned long)(a - lo + off));
++            unsigned long lo2, off;
++            const char *path;
++            size_t plen;
++            parse(l, le, &lo2, &off, &path, &plen);
++            unsigned long foff = a - lo + off;
++            if (!path) {
++                snprintf(out, n, "?+%#lx", foff);
++                return;
++            }
++            // a file: its base is the first line of the same path at offset 0 (an earlier line: the lowest)
++            unsigned long base = 0;
++            bool have = false;
++            if (path[0] == '/') {
++                for (const char *m = buf; *m && !have;) {
++                    const char *me = strchr(m, '\n');
++                    if (!me) me = m + strlen(m);
++                    unsigned long mlo, moff;
++                    const char *mp;
++                    size_t ml;
++                    parse(m, me, &mlo, &moff, &mp, &ml);
++                    if (mp && moff == 0 && ml == plen && !memcmp(mp, path, plen) && mlo <= a) base = mlo, have = true;
++                    m = *me ? me + 1 : me;
++                }
++            }
++            if (have && a - base != foff)
++                snprintf(out, n, "%.*s+%#lx (file offset %#lx)", (int)plen, path, a - base, foff);
++            else
++                snprintf(out, n, "%.*s+%#lx", (int)plen, path, have ? a - base : foff);
+             return;
+         }
+         if (!e) break;
+@@ -1565,6 +1635,35 @@ void print_stats() {
+ 
+ using namespace a64;
+ 
++// GitHub issue #297: an app holds no file-permission override. In the userns mode (docs/RELEASE.md) the container runs
++// as uid 0 of the holder's user namespace with every capability in it, so an app's chmod 000 file or 555 directory
++// never denied it anything (CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER), where Apple's simulator runs the app
++// as the Mac's user and iOS as mobile. Apps (and their extensions: a container bundle's executables) and the XCTest
++// agent (logic tests) give those three up, from the bounding set too, before any of their code runs; their files are
++// still their own (the user outside is uid 0 inside), so POSIX modes apply as the owner's. Darling's own processes and
++// the runtime's daemons keep them (daemons take root paths on uid 0). No-op where the process has none of them (setuid
++// and nonroot Darling: the user's ids). X86SIM_A64_DAC_CAPS=1 keeps them. Capabilities are per thread: this runs on
++// the main thread before the guest starts any, so every guest thread inherits the drop.
++static void drop_dac_caps(const std::string &exe) {
++    if (const char *e = getenv("X86SIM_A64_DAC_CAPS"); e && atoi(e) == 1) return;
++    const char *b = strrchr(exe.c_str(), '/');
++    b = b ? b + 1 : exe.c_str();
++    if (exe.find("/Containers/Bundle/Application/") == std::string::npos && strcmp(b, "xctest") != 0) return;
++    __user_cap_header_struct h = {_LINUX_CAPABILITY_VERSION_3, 0};
++    __user_cap_data_struct d[2] = {};
++    if (syscall(SYS_capget, &h, d) != 0) return;
++    const int caps[] = {CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER};  // all below 32: d[0]
++    uint32_t mask = 0;
++    for (int c : caps) mask |= 1u << c;
++    if (!((d[0].effective | d[0].permitted | d[0].inheritable) & mask)) return;
++    // the bounding set first (PR_CAPBSET_DROP needs CAP_SETPCAP, which stays): an exec as uid 0 would get them back
++    for (int c : caps) prctl(PR_CAPBSET_DROP, c, 0, 0, 0);
++    d[0].effective &= ~mask;
++    d[0].permitted &= ~mask;
++    d[0].inheritable &= ~mask;  // (and so from the ambient set)
++    if (syscall(SYS_capset, &h, d) != 0) logf("dac caps: capset: %s", strerror(errno));
++}
++
+ // Speed 30: set by the a64-penv constructor (end of this file) when it applied a variable
+ static bool g_penv_applied = false;
+ // "K=V K=V" applied from <device>/translator.conf (a64_penv), for the log line in main
+@@ -1604,7 +1703,7 @@ extern "C" __attribute__((visibility("default"))) int a64_host_main(int argc, ch
+     // RunningBoard assertions stay satisfied (process alive) without translating Spotlight/WidgetRenderer
+     // (~0.5–1.5 GB PSS each). Replaces the kill-every-5s slim-reaper thrash.
+     // Park list: env X86SIM_A64_SLIM_PARK, or file (launchd does not pass env to jobs).
+-    // File default: <scratch_dir()>/a64-slim-park (written by boot-a64.sh).
++    // File default: <scratch_dir()>/a64-slim-park (written by the boot).
+     {
+         std::string park;
+         if (const char *e = getenv("X86SIM_A64_SLIM_PARK")) park = e;
+@@ -1639,19 +1738,29 @@ extern "C" __attribute__((visibility("default"))) int a64_host_main(int argc, ch
+         if (fd >= 0) close(fd);
+         else exe = "/Volumes/SystemRoot" + exe;
+     }
++    drop_dac_caps(exe);
+ 
+     // Guest environment: mldr renamed DYLD_* to X86SIM_A64_DYLD_* so Darling's dyld ignores them.
+     std::vector<char *> genv;
+     std::string root, cache_dir;
+     // Speed 30: environ when the a64-penv file applied something (its setenv() calls must reach the guest too), envp
+     // otherwise (unchanged default)
+-    for (char **e = g_penv_applied ? environ : envp; *e; e++) {
++    char **env0 = g_penv_applied ? environ : envp;
++    // Speed 28: X86SIM_A64_GENV_<NAME>=v reaches the guest as NAME=v, in place of any other NAME (launchd jobs only
++    // get X86SIM_A64_*; launchd_sim forces its own DYLD_INSERT_LIBRARIES on every job, and simctl launch sends an
++    // app's own, joined to it, this way): the guest has one NAME, so dyld and getenv see the same value
++    std::vector<std::string> genv_names;
++    for (char **e = env0; *e; e++)
++        if (!strncmp(*e, "X86SIM_A64_GENV_", 16) && strchr(*e, '=')) genv_names.emplace_back(*e + 16, strchr(*e, '=') + 1);
++    for (char **e = env0; *e; e++) {
+         std::string s = *e;
+         auto pre = [&s](std::string_view p) { return s.compare(0, p.size(), p) == 0; };
++        bool from_genv = pre("X86SIM_A64_GENV_");
+         if (pre("X86SIM_A64_DYLD_")) s = s.substr(sizeof("X86SIM_A64_") - 1);
+-        // Speed 28 (debug): X86SIM_A64_GENV_<NAME>=v reaches the guest as NAME=v (launchd jobs only get X86SIM_A64_*)
+-        else if (pre("X86SIM_A64_GENV_")) s = s.substr(sizeof("X86SIM_A64_GENV_") - 1);
++        else if (from_genv) s = s.substr(sizeof("X86SIM_A64_GENV_") - 1);
+         else if (pre("X86SIM_A64_EXE=") || pre("X86SIM_A64_JIT=")) continue;
++        if (!from_genv && std::any_of(genv_names.begin(), genv_names.end(), [&s](const std::string &n) { return s.compare(0, n.size(), n) == 0; }))
++            continue;
+         if (!s.compare(0, 15, "DYLD_ROOT_PATH=")) root = s.substr(15);
+         if (!s.compare(0, 22, "DYLD_SHARED_CACHE_DIR=")) cache_dir = s.substr(22);
+         genv.push_back(strdup(s.c_str()));
+@@ -1746,7 +1855,7 @@ extern "C" __attribute__((visibility("default"))) int a64_host_main(int argc, ch
+ // (many knobs are read once into static consts). File: $X86SIM_A64_PENV_FILE or <scratch_dir()>/a64-penv,
+ // lines "<program basename> K=V [K=V...]" ("*" for every program; '#' comments). Used to bisect one app's knobs without rebooting the phone.
+ // Per-device translator settings: the same format in <device>/translator.conf, named by $X86SIM_A64_DEVICE_CONF (sim.env,
+-// mksimdevice.py), read after the a64-penv file (it wins). Written by `x86sim translator` / MCP sim_translator
++// mksimdevice), read after the a64-penv file (it wins). Written by `x86sim translator` / MCP sim_translator
+ // (core jitconf.rs). Only X86SIM_A64_* names apply from it. A setting that is not runtime-only (kRuntimeOnly) may
+ // change translated code: those go into the cache key (device_conf_key_bits, jitcache.cpp), so such a process uses
+ // a key of its own (no shared AOT image, its own .bin files) instead of mixing its code into the shared ones.
+diff --git a/linux/arm64jit/jit.cpp b/linux/arm64jit/jit.cpp
+index 0ca8e03f..845d0a31 100644
+--- a/linux/arm64jit/jit.cpp
++++ b/linux/arm64jit/jit.cpp
+@@ -339,7 +339,8 @@ extern "C" __attribute__((visibility("default"), used)) int a64_gbt_dump() {
+                 fprintf(o, "  msg bits %#x size %u remote %#x local %#x voucher %#x id %u (%#x)\n", h[0], h[1], h[2], h[3], h[4], h[5], h[5]);
+         }
+         auto fr = [&](int k, u64 a) {
+-            std::string w = a >= 0x180000000ull && a < 0x300000000ull ? "" : where(a);
++            std::string w = where(a);
++            if (w == "cache") w.clear();  // tools/debug/gbt.py names cache addresses
+             fprintf(o, "  #%-2d %#lx %s\n", k, (unsigned long)a, w.c_str());
+         };
+         fr(-1, pc); fr(0, lr);
+@@ -1491,14 +1492,19 @@ static std::string stub_symbol(const char *path, u64 off) {  // "/memfd:libsyste
+     char b[300]; snprintf(b, sizeof b, " (%s+%#lx)", u->second.c_str(), (unsigned long)(off - u->first));
+     return b;
+ }
++// "cache" for the dyld cache (its file's mappings, its private anonymous pieces, or nothing mapped in its window),
++// else the file and offset. An app's own images also load inside the cache's window (a Unity 6 player's
++// UnityFramework and UnityRuntime at 0x2c...-0x2f...): called "cache" by address alone, their frames were looked up
++// among the cache's images and named wrongly or not at all (GitHub issue #264).
+ std::string where(u64 a) {
+-    if (a >= 0x180000000ull && a < 0x300000000ull) return "cache";
++    const bool window = a >= 0x180000000ull && a < 0x300000000ull;
+     std::string r;
+     if (FILE *m = fopen("/proc/self/maps", "r")) {
+         char line[768];
+         while (fgets(line, sizeof line, m)) {
+             unsigned long lo, hi, off; char path[600] = "";
+             if (sscanf(line, "%lx-%lx %*s %lx %*s %*s %599[^\n]", &lo, &hi, &off, path) >= 3 && a >= lo && a < hi) {
++                if (window && (!path[0] || strstr(path, "/dyld_sim_shared_cache"))) break;
+                 char b[700]; snprintf(b, sizeof b, "%s+%#lx", path[0] ? path : "anon", a - lo + off); r = b;
+                 r += stub_symbol(path, a - lo + off);
+                 break;
+@@ -1506,6 +1512,7 @@ std::string where(u64 a) {
+         }
+         fclose(m);
+     }
++    if (r.empty() && window) return "cache";
+     return r;
+ }
+ 
+diff --git a/linux/arm64jit/jitcache.cpp b/linux/arm64jit/jitcache.cpp
+index 657db331..ab6e6e39 100644
+--- a/linux/arm64jit/jitcache.cpp
++++ b/linux/arm64jit/jitcache.cpp
+@@ -47,6 +47,14 @@
+ #include <unordered_map>
+ #include <thread>
+ 
++// What this library puts in a cache key (g_build and the chunk keys), for the tools that name images and chunks
++// without running it: tools/launcher key.rs reads this symbol's value from the installed library and compares it with
++// its own KEY_SCHEME (`x86sim-aot status`, `x86sim check`, the hub). 1: codegen, code-shaping flags, placement table;
++// 2: also the host CPU's features (host_feature_hash). Bump it with every change to what a key holds: a launcher that
++// keys images one way and a translator that looks them up another never match, and nothing else says so (a translator
++// installed before the host features went in left every phone without an image while the status said "current").
++extern "C" __attribute__((visibility("default"), used)) const unsigned long long x86sim_a64_key_scheme = 2;
++
+ namespace a64 {
+ 
+ namespace {
+@@ -64,6 +72,16 @@ constexpr u64 kCacheHi = 0x300000000ull;
+ // alone keeps every image chunk (tools/launcher x86sim-aot mirrors this value: core/src/key.rs).
+ // Loading still checks what can be checked: the prelude size and handler layout, reloc kinds, the image UUID.
+ // History (newest first):
++//   0x4b #264: thunk number 0x80 is kept for a guest's own XNU syscall (svc #0x80): every later thunk's svc number,
++//        so the stub dylibs' code, moved up by one (0x49 in its PR, before Translate 3's 0x4a)
++//   0x4a Translate 3: [base + offset] loads / stores (folded address adds, shared fault fixups in the prelude), DMB
++//        ISHLD / ISHST emit nothing and DMB ISH is lock or, 64-bit ADD / SUB / CMP take imm32 operands, CSEL / CSET on
++//        the live host flags, CBZ / TBZ branch on the flag alone, 32-bit zero-extensions skipped when already zero
++//        (0x49 is #264's raw svc)
++//   0x48 #216: SQRSHL / UQRSHL (scalar, vector) and scalar SQRSHRN / SQRSHRUN / UQRSHRN translated (they were
++//        unimplemented-instruction exits)
++//   0x47 Typing 1: indirect branches (br / blr, objc_msgSend's IMP) probe the fast dispatch table inline (own jump per
++//        site); returns and probes of blocks that do not write FPCR use the entry FPCR (no FPCR load)
+ //   0x46 Load 1: shared link sites 16 / 15 bytes (PC stored by prelude entries), block entries 4-byte aligned,
+ //        one guard int3 (dynarmic: denser block code; 0x44 / 0x45: unreleased experiments, not reused)
+ //   0x43 RAM 14: an unlinked link site's no-halt path goes to the fast dispatch probe (image sites are no longer linked
+@@ -97,7 +115,7 @@ constexpr u64 kCacheHi = 0x300000000ull;
+ //   0x18 RSB on
+ //   0x17 Swift scan steps found per runtime
+ //   0x15 Speed 20: lock-free exclusive monitor
+-constexpr u64 kCodegenVersion = 0x00000046ull;
++constexpr u64 kCodegenVersion = 0x0000004bull;
+ // kCodegenVersion (bits 0-15), code-shaping env flags (16-18), placement table hash (32-63) xor the host CPU's
+ // features (below). The load base is not part of it (relocations cover every base; a mapped image is keyed by its
+ // layout instead, see LoadPersistentCache).
+diff --git a/linux/arm64jit/signals.cpp b/linux/arm64jit/signals.cpp
+index e746c55b..ceb1b644 100644
+--- a/linux/arm64jit/signals.cpp
++++ b/linux/arm64jit/signals.cpp
+@@ -267,18 +267,44 @@ bool guest_sync_signal(GuestThread &t, int sig, int code, u64 addr, u64 pc, u64
+ 
+ extern "C" void a64_call_on_stack(void (*fn)(void *), void *arg, void *stack_top);  // callconv.S
+ namespace {
+-struct FaultCall { GuestThread *t; int sig; bool changed, switched; };
++struct FaultCall { GuestThread *t; int sig; bool changed, switched; unsigned long mask; };
++// rt_sigprocmask without glibc's filtering (its sigprocmask leaves its own internal signals alone)
++void raw_mask(int how, const unsigned long *set, unsigned long *old) { syscall(SYS_rt_sigprocmask, how, set, old, sizeof(unsigned long)); }
+ void fault_call(void *p) {
+     auto *f = (FaultCall *)p;
+     // Off the Linux sigaltstack now (Darling's, which this SA_ONSTACK handler runs on): a signal during the guest's
+     // handler (suspension, a timer) would build its frame over this handler's at the top of that stack. Off for the
+     // handler; such a signal goes on the current stack instead.
++    // Every signal stays blocked from the switch to this stack until the alternate stack is off, and again from the
++    // moment it is back on until the switch back (guest_fault_now): one arriving in between found the alternate stack
++    // on while the thread was not running on it, so the kernel put its frame at the stack's top, over this handler's
++    // frames and the fault's signal frame. The fault's sigreturn then resumed translated code with another context's
++    // registers (GitHub issue #231: a GC's thread_suspend, whose 1 ms re-send timer fires in that window, during a
++    // runtime's null-dereference handler; dynarmic "Segfault wasn't at a fastmem patch location", rip 0x120).
+     stack_t old{}, off{};
+     off.ss_flags = SS_DISABLE;
+     const bool alt = f->switched && sigaltstack(nullptr, &old) == 0 && !(old.ss_flags & SS_DISABLE) && sigaltstack(&off, nullptr) == 0;
++    if (f->switched) raw_mask(SIG_SETMASK, &f->mask, nullptr);
+     f->changed = deliver_one(*f->t, f->sig);
++    if (f->switched) {
++        const unsigned long all = ~0ul;
++        raw_mask(SIG_SETMASK, &all, nullptr);
++    }
+     if (alt) { old.ss_flags = 0; sigaltstack(&old, nullptr); }
+ }
++// guest_backtrace's frame chain, read with process_vm_readv: a bad frame pointer ends the walk instead of faulting
++// inside this fault's handling
++void fault_backtrace(GuestThread &t) {
++    u64 fp = t.x(29);
++    for (int k = 0; k < 32 && fp > 0x10000 && !(fp & 7); k++) {
++        u64 fr[2];
++        iovec l{fr, sizeof fr}, r{(void *)fp, sizeof fr};
++        if (process_vm_readv(getpid(), &l, 1, &r, 1, 0) != (ssize_t)sizeof fr) break;
++        logf("  #%d %#lx %s", k, (unsigned long)fr[1], where(fr[1]).c_str());
++        if (fr[0] <= fp) break;
++        fp = fr[0];
++    }
++}
+ }  // namespace
+ int guest_fault_now(GuestThread &t, int sig, int code, u64 addr, u64 pc, uint32_t esr, void *host_ctx, bool in_jit, bool need_alt) {
+     if (!guest_sig_handled(t, sig)) return 0;
+@@ -295,12 +321,40 @@ int guest_fault_now(GuestThread &t, int sig, int code, u64 addr, u64 pc, uint32_
+     // the guest's handler (and the native calls it makes) runs on the interrupted thread's stack below its red zone,
+     // not on the 48 KB Linux sigaltstack this handler is on (when it is: else right here)
+     const u64 irsp = (u64)uc->uc_mcontext.gregs[REG_RSP], here = (u64)__builtin_frame_address(0);
+-    FaultCall f{&t, sig, false, !(here < irsp && irsp - here < (1u << 20))};
+-    if (f.switched) a64_call_on_stack(fault_call, &f, (void *)((irsp - 256) & ~15ull));
+-    else fault_call(&f);
++    // said before the handler too: a crash reporter's handler that re-raises the signal never returns, so the line after
++    // it never came and the log had only the re-raise ("signal 7 sent by pid 0 (code -6), no guest action": x86sim#231)
++    // Where it was: a bare pc is an address nobody can place in another process (x86sim#264, a Unity player's fault
++    // "at pc 0x2dcac9858 (not translated code)"). Guest code (translated or interpreted): the image and offset of pc and
++    // lr, and the guest's frames for the first faults of a process. A thunk's native code: the thunk only (it may
++    // have faulted inside the host's malloc, which naming the image would take again).
++    const bool interp = !in_jit && t.jit->InInterpreter();
++    const char *thunk = !in_jit && !interp && t.in_thunk >= 0 ? g_thunks[t.in_thunk].name.c_str() : nullptr;
++    const char *at = in_jit ? "" : interp ? " (interpreted code)" : " (native code of a thunk)";
++    if (in_jit || interp) {
++        logf("guest signal %d (code %d) at pc %#lx %s%s addr %#lx lr %#lx %s: the guest's handler runs", sig, code,
++             (unsigned long)pc, where(pc).c_str(), at, (unsigned long)addr, (unsigned long)t.x(30), where(t.x(30)).c_str());
++        static std::atomic<int> traced{0};
++        if (traced.fetch_add(1) < 4) fault_backtrace(t);
++    } else {
++        // the thunk's arguments and the guest code that called it (x86sim#264: which caller passed the bad pointer)
++        logf("guest signal %d (code %d) at pc %#lx (native code of thunk %s) addr %#lx args %#lx %#lx %#lx %#lx %#lx "
++             "lr %#lx %s: the guest's handler runs", sig, code, (unsigned long)pc, thunk ? thunk : "-", (unsigned long)addr,
++             (unsigned long)t.x(0), (unsigned long)t.x(1), (unsigned long)t.x(2), (unsigned long)t.x(3),
++             (unsigned long)t.x(4), (unsigned long)t.x(30), where(t.x(30)).c_str());
++        static std::atomic<int> traced{0};
++        if (traced.fetch_add(1) < 4) fault_backtrace(t);
++    }
++    FaultCall f{&t, sig, false, !(here < irsp && irsp - here < (1u << 20)), 0};
++    if (f.switched) {
++        // blocked across the switches (fault_call); the guest's handler runs with this handler's mask
++        const unsigned long all = ~0ul;
++        raw_mask(SIG_SETMASK, &all, &f.mask);
++        a64_call_on_stack(fault_call, &f, (void *)((irsp - 256) & ~15ull));
++        raw_mask(SIG_SETMASK, &f.mask, nullptr);
++    } else fault_call(&f);
+     // rare, and what a crash or a runtime's fault handling (NullReferenceException) went through: one line each
+     logf("guest signal %d (code %d) at pc %#lx addr %#lx%s: handler %s%s", sig, code, (unsigned long)pc, (unsigned long)addr,
+-         in_jit ? "" : " (not translated code)", f.changed ? "changed the context, resuming at pc " : "returned, retrying",
++         at, f.changed ? "changed the context, resuming at pc " : "returned, retrying",
+          f.changed ? where(t.jit->GetPC()).c_str() : "");
+     return f.changed ? 2 : 1;
+ }
+@@ -429,7 +483,9 @@ bool in_elf(u64 rip) {
+     return false;
+ }
+ std::once_flag g_elf_once;
+-// guest threads by mach port (the suspender names its target by port)
++// guest threads by mach port (the suspender names its target by port). A GuestThread found here stays alive while
++// g_reg_mu is held: susp_thread_fini takes it to remove the thread before it is freed.
++std::mutex g_reg_mu;
+ constexpr int kReg = 8192;
+ std::atomic<GuestThread *> g_reg_t[kReg];
+ std::atomic<uint32_t> g_reg_port[kReg];
+@@ -532,11 +588,20 @@ void for_each_guest_thread(void (*fn)(GuestThread *, void *), void *arg) {
+     for (int k = 0; k < kReg; k++) if (GuestThread *t = g_reg_t[k].load()) fn(t, arg);
+ }
+ void susp_thread_fini(GuestThread &t) {
+-    // the debugger's thread list holds GuestThreads under its mutex: not removed (and freed) meanwhile
+-    // (x86sim profile's sampler too: always taken, a profile can start at any time; uncontended otherwise)
+-    std::lock_guard<std::mutex> dl(dbg_threads_mutex());
+-    for (int k = 0; k < kReg; k++) if (g_reg_t[k].load() == &t) { g_reg_port[k].store(0); g_reg_t[k].store(nullptr); break; }
++    // Not parked while the registry's locks are held (GitHub issue #231: a holder parked by a GC's thread_suspend would
++    // block that GC's thread_get_state of every thread): a suspension is held off until they are released.
++    const unsigned long susp = 1ul << (kSuspSig - 1);
++    unsigned long old = 0;
++    syscall(SYS_rt_sigprocmask, SIG_BLOCK, &susp, &old, sizeof susp);
++    {
++        // the debugger's thread list holds GuestThreads under its mutex: not removed (and freed) meanwhile
++        // (x86sim profile's sampler too: always taken, a profile can start at any time; uncontended otherwise)
++        std::lock_guard<std::mutex> dl(dbg_threads_mutex());
++        std::lock_guard<std::mutex> rl(g_reg_mu);
++        for (int k = 0; k < kReg; k++) if (g_reg_t[k].load() == &t) { g_reg_port[k].store(0); g_reg_t[k].store(nullptr); break; }
++    }
+     if (t.susp_timer) { timer_delete((timer_t)t.susp_timer); t.susp_timer = nullptr; }
++    syscall(SYS_rt_sigprocmask, SIG_SETMASK, &old, nullptr, sizeof old);
+ }
+ 
+ // thread_get_state / thread_set_state(thread, flavor, state, count): ARM flavors of a guest thread of this process
+@@ -544,25 +609,36 @@ void susp_thread_fini(GuestThread &t) {
+ namespace {
+ constexpr int kArmThreadState = 1, kArmThreadState64 = 6, kArmNeonState64 = 17;
+ constexpr uint32_t kTs64Count = 68, kUnifiedCount = 70, kNeonCount = 132;
+-GuestThread *state_target(GuestThread &t, int flavor) {
+-    if (flavor != kArmThreadState && flavor != kArmThreadState64 && flavor != kArmNeonState64) return nullptr;
++// Runs fn(target) for the guest thread of this process named by the port in x0 (the caller itself, or another one
++// once it is parked: thread_suspend may return before it parks, up to 200 ms), with g_reg_mu held: the target can't
++// exit and be freed meanwhile (GitHub issue #231: the target was looked up once and then waited for and read without a
++// hold on it, so a thread exiting during a GC's scan could be read after its GuestThread was freed). false: no such
++// guest thread (Darling answers, as for a thread that is gone).
++// running_ok: a target no thread_suspend of this process holds is read as it runs, at once, as XNU answers
++// thread_get_state of a running thread (issue #231 again: Boehm GC's incremental mark reads every thread's registers
++// without suspending them; waiting for a park that never comes took ~0.4 s per thread with the GC's lock held).
++template <class F> bool with_state_target(GuestThread &t, int flavor, F fn, bool running_ok = false) {
++    if (flavor != kArmThreadState && flavor != kArmThreadState64 && flavor != kArmNeonState64) return false;
+     const uint32_t port = (uint32_t)t.x(0);
+-    if (port_of(t) == port) return &t;
+-    GuestThread *g = find_port(port);
+-    if (!g || !g->jit) return nullptr;
+-    for (int k = 0; k < 4000 && !g->susp_parked.load(); k++) usleep(50);  // thread_suspend returns before it parks (<= 200 ms)
+-    return g;
++    if (port_of(t) == port) { fn(t); return true; }
++    for (int k = 0;; k++) {
++        {
++            std::lock_guard<std::mutex> l(g_reg_mu);
++            GuestThread *g = find_port(port);
++            if (!g || !g->jit) return false;
++            if (g->susp_parked.load() || (running_ok && g->susp_req.load() <= 0) || k >= 4000) { fn(*g); return true; }
++        }
++        usleep(50);
++    }
+ }
+-}  // namespace
+-void h_thread_get_state(GuestThread &t, u32 i) {
+-    const int flavor = (int)t.x(1);
+-    GuestThread *g = state_target(t, flavor);
+-    static std::atomic<int> nlog{0};
+-    if (nlog++ < 4) logf("thread_get_state(%#x, flavor %d): %s", (unsigned)t.x(0), flavor, g ? (g->susp_parked.load() ? "guest thread, parked" : "guest thread, NOT parked") : "to Darling");
+-    if (!g) { h_generic(t, i); return; }
++void log_target(const char *what, uint32_t port, GuestThread *g, std::atomic<int> &n, int max) {
++    if (n++ < max)
++        logf("%s(%#x): %s", what, (unsigned)port, !g ? "to Darling" : g->susp_parked.load() ? "guest thread, parked" : g->susp_req.load() <= 0 ? "guest thread, running" : "guest thread, NOT parked");
++}
++void get_state(GuestThread &t, GuestThread &g, int flavor) {
+     auto *cnt = (uint32_t *)t.x(3);
+     auto *out = (uint32_t *)t.x(2);
+-    auto &j = *g->jit;
++    auto &j = *g.jit;
+     if (flavor == kArmNeonState64) {
+         if (*cnt < kNeonCount) { t.set_x(0, 4); return; }  // KERN_INVALID_ARGUMENT
+         auto v = j.GetVectors();
+@@ -586,43 +662,79 @@ void h_thread_get_state(GuestThread &t, u32 i) {
+     out[66] = j.GetPstate(); out[67] = 0;
+     t.set_x(0, 0);
+ }
++}  // namespace
++void h_thread_get_state(GuestThread &t, u32 i) {
++    static std::atomic<int> nlog{0};
++    const int flavor = (int)t.x(1);
++    const uint32_t port = (uint32_t)t.x(0);
++    if (!with_state_target(t, flavor, [&](GuestThread &g) { log_target("thread_get_state", port, &g, nlog, 4); get_state(t, g, flavor); }, true)) {
++        log_target("thread_get_state", port, nullptr, nlog, 4);
++        h_generic(t, i);
++    }
++}
+ // thread_get_register_pointer_values(thread, uintptr_t *sp, size_t *length, uintptr_t *values): what JavaScriptCore's
+ // conservative GC really calls (WTF::Thread::getRegisters). Darling's would answer with the host (x86) stack pointer and
+ // registers of a guest thread: JSC then scanned the native stack range instead of the guest stack. As libsyscall's
+ // arm64 version: sp minus the 128-byte red zone, lr and x0-x28 + fp values >= the page size.
+ void h_thread_get_register_pointer_values(GuestThread &t, u32 i) {
+-    GuestThread *g = state_target(t, kArmThreadState64);
+     static std::atomic<int> nlog{0};
+-    if (nlog++ < 2) logf("thread_get_register_pointer_values(%#x): %s", (unsigned)t.x(0), g ? (g->susp_parked.load() ? "guest thread, parked" : "guest thread, NOT parked") : "to Darling");
+-    if (!g) { h_generic(t, i); return; }
++    const uint32_t port = (uint32_t)t.x(0);
+     auto *sp = (u64 *)t.x(1); auto *len = (size_t *)t.x(2); auto *vals = (u64 *)t.x(3);
+-    if (!len || (*len > 0 && !vals)) { t.set_x(0, 4); return; }  // KERN_INVALID_ARGUMENT
+-    g_n_state++;
+-    auto &j = *g->jit;
+-    const size_t in = *len;
+-    size_t out = 0;
+-    auto push = [&](u64 v) { if (v >= 0x4000) { if (out < in) vals[out] = v; out++; } };
+-    auto r = j.GetRegisters();
+-    push(r[30]);
+-    for (int k = 0; k < 30; k++) push(r[k]);
+-    if (sp) { const u64 s = j.GetSP(); *sp = s > 128 ? s - 128 : 0; }
+-    *len = out;
+-    t.set_x(0, in == 0 || out > in ? 52 /* KERN_INSUFFICIENT_BUFFER_SIZE */ : 0);
++    const bool found = with_state_target(t, kArmThreadState64, [&](GuestThread &g) {
++        log_target("thread_get_register_pointer_values", port, &g, nlog, 2);
++        if (!len || (*len > 0 && !vals)) { t.set_x(0, 4); return; }  // KERN_INVALID_ARGUMENT
++        g_n_state++;
++        auto &j = *g.jit;
++        const size_t in = *len;
++        size_t out = 0;
++        auto push = [&](u64 v) { if (v >= 0x4000) { if (out < in) vals[out] = v; out++; } };
++        auto r = j.GetRegisters();
++        push(r[30]);
++        for (int k = 0; k < 30; k++) push(r[k]);
++        if (sp) { const u64 s = j.GetSP(); *sp = s > 128 ? s - 128 : 0; }
++        *len = out;
++        t.set_x(0, in == 0 || out > in ? 52 /* KERN_INSUFFICIENT_BUFFER_SIZE */ : 0);
++    }, true);
++    if (!found) { log_target("thread_get_register_pointer_values", port, nullptr, nlog, 2); h_generic(t, i); }
++}
++// thread_suspend / thread_resume: Darling's, counted per guest thread of this process (with_state_target: whether a
++// read waits for the target to park). Only successful calls count; a thread suspending itself is not counted (it is
++// running again when the call returns).
++static void count_susp(GuestThread &t, uint32_t port, int d) {
++    if (port_of(t) == port) return;
++    std::lock_guard<std::mutex> l(g_reg_mu);
++    if (GuestThread *g = find_port(port)) {
++        if (d > 0) g->susp_req++;
++        else if (g->susp_req.load() > 0) g->susp_req--;
++    }
++}
++void h_thread_suspend(GuestThread &t, u32 i) {
++    const uint32_t port = (uint32_t)t.x(0);
++    h_generic(t, i);
++    if ((uint32_t)t.x(0) == 0) count_susp(t, port, 1);
++}
++void h_thread_resume(GuestThread &t, u32 i) {
++    const uint32_t port = (uint32_t)t.x(0);
++    h_generic(t, i);
++    if ((uint32_t)t.x(0) == 0) count_susp(t, port, -1);
+ }
+ void h_thread_set_state(GuestThread &t, u32 i) {
+     const int flavor = (int)t.x(1);
+-    GuestThread *g = flavor == kArmNeonState64 ? nullptr : state_target(t, flavor);
+-    if (!g || g == &t) { h_generic(t, i); return; }
+     const uint32_t cnt = (uint32_t)t.x(3);
+-    auto *in = (const uint32_t *)t.x(2);
+-    if (flavor == kArmThreadState) { if (cnt < kUnifiedCount) { t.set_x(0, 4); return; } in += 2; }
+-    else if (cnt < kTs64Count) { t.set_x(0, 4); return; }
+-    auto *s = (const u64 *)in;
+-    auto &j = *g->jit;
+-    std::array<u64, 31> r;
+-    for (int k = 0; k < 31; k++) r[k] = s[k];
+-    j.SetRegisters(r); j.SetSP(s[31]); j.SetPC(s[32]); j.SetPstate(in[66]);
+-    t.set_x(0, 0);
++    const auto *in = (const uint32_t *)t.x(2);
++    bool self = false;
++    const bool found = flavor != kArmNeonState64 && with_state_target(t, flavor, [&](GuestThread &g) {
++        if (&g == &t) { self = true; return; }
++        if (flavor == kArmThreadState) { if (cnt < kUnifiedCount) { t.set_x(0, 4); return; } in += 2; }
++        else if (cnt < kTs64Count) { t.set_x(0, 4); return; }
++        auto *s = (const u64 *)in;
++        auto &j = *g.jit;
++        std::array<u64, 31> r;
++        for (int k = 0; k < 31; k++) r[k] = s[k];
++        j.SetRegisters(r); j.SetSP(s[31]); j.SetPC(s[32]); j.SetPstate(in[66]);
++        t.set_x(0, 0);
++    });
++    if (!found || self) h_generic(t, i);
+ }
+ 
+ }  // namespace a64
