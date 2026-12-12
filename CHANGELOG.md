@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Pool: `take --wait SECS` waits its turn for a phone (first come, first served); `--pid PID` and `--lease SECS` (with
+  `renew`) end a hold when its holder exits or stops renewing, so a crashed agent does not keep its phone. `release`
+  makes the phone anew from the pool's base phone (a clean phone for the next taker; `--keep` only restarts it). A
+  phone nobody holds is paused with the kernel's cgroup freezer (no CPU, against about a tenth of a core idle) and wakes
+  in milliseconds when taken or named by any command; `phone.sh freeze|thaw` do it for any phone.
 - `press unlock` (CLI and MCP) wakes and opens a locked phone: Home, then a swipe up from the bottom edge (0.5-0.6 s);
   on an unlocked phone it says so.
 - `env --language` on a running phone waits for SpringBoard to restart for the new language (about 15 s on the test

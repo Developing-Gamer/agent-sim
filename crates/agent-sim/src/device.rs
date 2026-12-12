@@ -55,7 +55,32 @@ impl Device {
                 dir.display()
             );
         }
-        Ok(Self { dir })
+        let dev = Self { dir };
+        dev.wake();
+        Ok(dev)
+    }
+
+    /// The freezer file of the phone's unit (`phone.sh freeze`, as the pool pauses a phone nobody holds).
+    fn freezer(&self) -> PathBuf {
+        let n = self.dir.file_name().unwrap_or_default().to_string_lossy();
+        let name = n.strip_prefix("device-a64-").unwrap_or(&n);
+        // this process's user: the owner of /proc/self (Linux only; elsewhere no phone runs under systemd)
+        let uid = std::fs::metadata("/proc/self")
+            .map_or(u32::MAX, |m| std::os::unix::fs::MetadataExt::uid(&m));
+        PathBuf::from(format!(
+            "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/agent-sim-phone-{name}.service/cgroup.freeze"
+        ))
+    }
+
+    /// Thaws a paused phone, so that a command naming it never waits on a phone whose processes are stopped.
+    fn wake(&self) {
+        let f = self.freezer();
+        if std::fs::read_to_string(&f).is_ok_and(|v| v.trim() == "1")
+            && std::fs::write(&f, "0").is_ok()
+        {
+            // the kernel thaws in a few ms; a command sent at once would meet some processes still stopped
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
     }
 
     /// The frame ring simfb writes, as the host sees it (sim.env's SIMFB_RING without Darling's
