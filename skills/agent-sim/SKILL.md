@@ -41,8 +41,8 @@ Every command takes `--device NAME` (default `p`, or `$AGENT_SIM_DEVICE`).
   build.
 - To give an app documents to open, `agent-sim files push report.pdf --to Inbox` copies them into the Files app's
   On My iPhone (`files ls`, `files rm` to check and clean up); then pick them in the app's document picker.
-- `agent-sim pool take` hands out an already booted phone when several agents share a machine; give it back with
-  `agent-sim pool release NAME`.
+- `agent-sim pool take --wait 600 --pid $$` hands out an already booted phone when several agents share a machine
+  (waiting its turn; held until that process exits); give it back with `agent-sim pool release NAME`, which resets it.
 - `agent-sim screenshot --compare baseline.png --diff diff.png` checks for a visual change (exit 1 on a mismatch);
   `agent-sim env --appearance light --status-bar-time 9:41` first makes the screen repeatable.
 - `agent-sim artifacts collect DIR --bundle-id ID` saves the screen, its text, the app's logs and the phone's state

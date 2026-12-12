@@ -2,10 +2,21 @@
 # A pool of phones kept booted, so an agent gets a home screen at once instead of waiting for a boot.
 #
 #   scripts/pool.sh up N          create and boot phones pool1..poolN (one at a time; existing ones are kept)
-#   scripts/pool.sh take          hold a booted phone nobody holds and print its name (exit 1 if none is free)
-#   scripts/pool.sh release NAME  give it back; it restarts in the background, so the next one starts at home
-#   scripts/pool.sh status        each phone: running or not, held or free
+#   scripts/pool.sh take [--wait SECS] [--lease SECS] [--pid PID]
+#                                 hold a booted phone nobody holds and print its name. --wait: wait up to SECS for
+#                                 one, first come first served (default: exit 1 at once if none is free). --lease: the
+#                                 hold ends after SECS unless renewed; --pid: it ends when process PID exits (pass the
+#                                 agent's or the job's, e.g. $$). A hold that ends is released as below.
+#   scripts/pool.sh renew NAME [--lease SECS]   push a lease's end SECS (default: as taken) from now
+#   scripts/pool.sh release NAME [--keep]
+#                                 give it back; in the background it is made anew from the base phone (what the last
+#                                 holder installed and changed is gone) and booted, so the next taker starts at a clean
+#                                 home screen. --keep only restarts it (as before 0.3: faster, keeps the state)
+#   scripts/pool.sh status        each phone: running or not, held or free, paused, the hold's lease
 #   scripts/pool.sh down          stop every pool phone
+#
+# A phone nobody holds is paused (phone.sh freeze: no CPU; an idle phone uses about a tenth of a core) and woken by
+# `take`, or by any agent-sim command that names it, in milliseconds. AGENT_SIM_POOL_PAUSE=0 keeps them running.
 #
 # The first phone is prepared by scripts/setup-vm.sh (as a phone named base-pool, which never boots again); the others
 # are copies of it (x86sim clone: about 15 s each instead of a minute or more). AGENT_SIM_POOL_CLONE=0 prepares each
@@ -25,7 +36,15 @@ export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 export DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}
 mkdir -p "$HELD"
 
-phones() { for d in "$DATA"/var/device-a64-pool*; do [ -d "$d" ] && echo "${d##*/device-a64-}"; done | sort -V; }
+# the pool's phones, with one being made anew (release) while its directory is gone
+phones() {
+	{
+		for d in "$DATA"/var/device-a64-pool*; do [ -d "$d" ] && echo "${d##*/device-a64-}"; done
+		for r in "$HELD"/pool*.releasing; do [ -e "$r" ] && basename "$r" .releasing; done
+		# and one held whose directory is gone (a release that failed: status shows it broken, down clears it)
+		for h in "$HELD"/pool*.held; do [ -d "$h" ] && basename "$h" .held; done
+	} | sort -uV
+}
 # x86Sim's launcher, as phone.sh finds it
 x86sim() {
 	local root=${AGENT_SIM_HOME:-$HOME/.local/share/agent-sim} v=${X86SIM_VERSION:-}
@@ -55,7 +74,57 @@ clone_phone() {
 		[ -e "$m" ] && cp -p "$m" "$DATA/var/device-a64-$d/"
 	done
 }
-running() { [ "$("$HERE/phone.sh" status "$1")" = active ]; }
+# (a phone being made anew has no directory for a moment: not running)
+running() { [ -d "$DATA/var/device-a64-$1" ] && [ "$("$HERE/phone.sh" status "$1" 2>/dev/null)" = active ]; }
+pause() { [ "${AGENT_SIM_POOL_PAUSE:-1}" = 1 ] && "$HERE/phone.sh" freeze "$1" >/dev/null 2>&1 || true; }
+now() { date +%s; }
+alive() { [ "$1" -gt 0 ] && [ -d "/proc/$1" ]; }
+
+# Give phone $1 back (held, so no one takes it meanwhile): made anew from the base phone and booted ($2 = keep: only
+# restarted), paused, then freed. In the background; `down` ends it through the .releasing file.
+# Returns 1 when another release of it is under way: claiming the release is an atomic mkdir, so an explicit release
+# and the reclaims of several takers and status calls never run two at once.
+release_phone() {
+	local d=$1 how=${2:-reset}
+	[ -e "$DATA/var/device-a64-base-pool/.agent-sim-granted" ] || how=keep # phones made by setup-vm.sh one by one
+	mkdir "$HELD/$d.held/releasing" 2>/dev/null || return 1
+	rm -f "$HELD/$d.held/lease"
+	(
+		# its own pid, for `down` to end it (written here: a release that fails at once is done before $! is read)
+		echo "$BASHPID" >"$HELD/$d.releasing"
+		echo "$(date -Is) releasing $d ($how)"
+		if [ "$how" = reset ]; then
+			"$HERE/phone.sh" stop "$d" >/dev/null 2>&1 || true
+			rm -rf "$DATA/var/device-a64-$d"
+		fi
+		# a phone that cannot be made or booted stays held, marked broken, so no one is given it
+		if ! { [ -d "$DATA/var/device-a64-$d" ] || (clone_phone "$d"); } ||
+			! { "$HERE/phone.sh" start "$d" && TIMEOUT=900 "$HERE/phone.sh" wait "$d"; }; then
+			echo "$(date -Is) $d: could not be made anew or booted" | tee "$HELD/$d.held/broken"
+			rmdir "$HELD/$d.held/releasing"
+			rm -f "$HELD/$d.releasing"
+			exit 1
+		fi
+		pause "$d"
+		rm -f "$HELD/$d.releasing"
+		rm -rf "$HELD/$d.held"
+		echo "$(date -Is) $d is free"
+	) >>"$HELD/$d.release.log" 2>&1 </dev/null &
+	disown
+}
+
+# Release the phones whose hold ended: its lease ran out, or its holder (--pid) exited
+reclaim() {
+	local d pid end _
+	for d in $(phones); do
+		[ -f "$HELD/$d.held/lease" ] || continue
+		read -r pid end _ <"$HELD/$d.held/lease" || continue
+		if { [ "$pid" -gt 0 ] && ! alive "$pid"; } || { [ "$end" -gt 0 ] && [ "$(now)" -ge "$end" ]; }; then
+			release_phone "$d" &&
+				echo "pool.sh: $d: its hold ended ($([ "$pid" -gt 0 ] && ! alive "$pid" && echo "process $pid exited" || echo "lease ran out")); releasing it" >&2
+		fi
+	done
+}
 
 case ${1:-} in
 up)
@@ -90,6 +159,7 @@ up)
 		running "$d" && continue
 		"$HERE/phone.sh" start "$d" >/dev/null
 		TIMEOUT=${TIMEOUT:-900} "$HERE/phone.sh" wait "$d"
+		[ -d "$HELD/$d.held" ] || pause "$d"
 	done
 	# slow KSM down once what the boots brought has merged (see the top); a later `up` speeds it up again first
 	idle_scan=${AGENT_SIM_KSM_IDLE_SCAN:-100}
@@ -99,31 +169,78 @@ up)
 	fi
 	;;
 take)
-	for d in $(phones); do
-		running "$d" || continue
-		# mkdir is atomic: two agents asking at once never get the same phone
-		mkdir "$HELD/$d.held" 2>/dev/null || continue
-		echo "$d"
-		exit 0
+	shift
+	wait_s=0 lease=0 pid=0
+	while [ $# -gt 0 ]; do
+		case $1 in
+		--wait) wait_s=${2:?}; shift 2 ;;
+		--lease) lease=${2:?}; shift 2 ;;
+		--pid) pid=${2:?}; shift 2 ;;
+		*) echo "usage: pool.sh take [--wait SECS] [--lease SECS] [--pid PID]" >&2; exit 2 ;;
+		esac
 	done
-	echo "pool.sh: no free phone; run pool.sh up with a larger N" >&2
+	# first come first served: a ticket per taker, named by when it came; only the oldest live one may take a phone
+	mkdir -p "$HELD/queue"
+	ticket=$(date +%s%N).$$
+	echo $$ >"$HELD/queue/$ticket"
+	trap 'rm -f "$HELD/queue/$ticket"' EXIT
+	deadline=$(($(now) + wait_s))
+	while :; do
+		reclaim
+		first=
+		for t in $(ls "$HELD/queue" | sort); do
+			alive "${t##*.}" || { rm -f "$HELD/queue/$t"; continue; }
+			first=$t
+			break
+		done
+		if [ "$first" = "$ticket" ]; then
+			for d in $(phones); do
+				running "$d" || continue
+				# mkdir is atomic: two agents asking at once never get the same phone
+				mkdir "$HELD/$d.held" 2>/dev/null || continue
+				echo "$pid $([ "$lease" -gt 0 ] && echo $(($(now) + lease)) || echo 0) $lease" >"$HELD/$d.held/lease"
+				"$HERE/phone.sh" thaw "$d"
+				echo "$d"
+				exit 0
+			done
+		fi
+		[ "$(now)" -lt "$deadline" ] || break
+		sleep 0.5
+	done
+	echo "pool.sh: no free phone$([ "$wait_s" -gt 0 ] && echo " in $wait_s s"); run pool.sh up with a larger N, or take --wait" >&2
 	exit 1
 	;;
+renew)
+	d=${2:?usage: pool.sh renew NAME [--lease SECS]}
+	read -r pid _ lease <"$HELD/$d.held/lease" 2>/dev/null || { echo "pool.sh: $d is not held" >&2; exit 1; }
+	[ "${3:-}" = --lease ] && lease=${4:?}
+	[ "$lease" -gt 0 ] || { echo "pool.sh: $d's hold has no lease" >&2; exit 1; }
+	echo "$pid $(($(now) + lease)) $lease" >"$HELD/$d.held/lease"
+	;;
 release)
-	d=${2:?usage: pool.sh release NAME}
+	d=${2:?usage: pool.sh release NAME [--keep]}
 	[ -d "$HELD/$d.held" ] || { echo "pool.sh: $d is not held" >&2; exit 1; }
-	# restart it, then free it: a taker never gets a phone that is still booting
-	(
-		"$HERE/phone.sh" start "$d" >/dev/null && TIMEOUT=900 "$HERE/phone.sh" wait "$d" >/dev/null
-		rm -f "$HELD/$d.releasing"
-		rmdir "$HELD/$d.held"
-	) >/dev/null 2>&1 </dev/null &
-	echo $! >"$HELD/$d.releasing"
-	disown
+	release_phone "$d" "$([ "${3:-}" = --keep ] && echo keep || echo reset)" ||
+		{ echo "pool.sh: $d is being released already" >&2; exit 1; }
 	;;
 status)
+	reclaim
 	for d in $(phones); do
-		printf '%-8s %-8s %s\n' "$d" "$("$HERE/phone.sh" status "$d")" "$([ -d "$HELD/$d.held" ] && echo held || echo free)"
+		hold=free
+		if [ -e "$HELD/$d.releasing" ]; then
+			hold=releasing
+		elif [ -e "$HELD/$d.held/broken" ]; then
+			hold="broken (see $HELD/$d.release.log; pool.sh down, then up)"
+		elif [ -d "$HELD/$d.held" ]; then
+			hold=held
+			if read -r pid end _ <"$HELD/$d.held/lease" 2>/dev/null; then
+				[ "$pid" -gt 0 ] && hold="$hold by $pid"
+				[ "$end" -gt 0 ] && hold="$hold, $((end - $(now))) s left"
+			fi
+		fi
+		st=$("$HERE/phone.sh" status "$d" 2>/dev/null || echo inactive)
+		[ "$st" = active ] && "$HERE/phone.sh" frozen "$d" && st=paused
+		printf '%-8s %-8s %s\n' "$d" "$st" "$hold"
 	done
 	;;
 down)
@@ -131,8 +248,8 @@ down)
 		# a release still restarting this phone would start it again
 		if pid=$(cat "$HELD/$d.releasing" 2>/dev/null); then pkill -P "$pid" 2>/dev/null; kill "$pid" 2>/dev/null; fi
 		rm -f "$HELD/$d.releasing"
-		"$HERE/phone.sh" stop "$d"
-		rmdir "$HELD/$d.held" 2>/dev/null || true
+		"$HERE/phone.sh" stop "$d" 2>/dev/null || true
+		rm -rf "$HELD/$d.held"
 	done
 	;;
 *)
