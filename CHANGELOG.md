@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
 - A phone whose SpringBoard exited and was not started again (launchd_sim missed its exit once, as SpringBoard
   restarted for a new language, and left it a zombie) is restarted by its watchdog after a minute, instead of having
