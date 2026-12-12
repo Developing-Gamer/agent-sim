@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A phone whose SpringBoard exited and was not started again (launchd_sim missed its exit once, as SpringBoard
+  restarted for a new language, and left it a zombie) is restarted by its watchdog after a minute, instead of having
+  no home screen until `agent-sim up`; commands meanwhile say the watchdog is restarting it.
 - Pool: `take --wait SECS` waits its turn for a phone (first come, first served); `--pid PID` and `--lease SECS` (with
   `renew`) end a hold when its holder exits or stops renewing, so a crashed agent does not keep its phone. `release`
   puts the phone back as it was made from the pool's base phone, a clean phone for the next taker in about 20 s: each
