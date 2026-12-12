@@ -23,6 +23,10 @@
 #                             nanoregistryd, accounts, media).
 #   AGENT_SIM_HOOKS=1         load agent-sim's hooks (hooks/prebuilt) into SpringBoard
 #   AGENT_SIM_KSM=1           share identical memory pages with other phones (KSM, when the kernel's is on)
+#   A64_BOOTWATCH=0           x86Sim's boot watchdog off: it restarts a phone with no frame 180 s into its boot,
+#                             through x86Sim's MCP server and so outside this unit, which a first boot on a slower
+#                             host (496 s on a 10-vCPU VM without a GPU) always hits; `wait` below has a stall check
+#                             of its own
 #   X86SIM_IO_MAX=0           x86Sim's desktop throttle off: by default it runs the phone in a scope with disk reads
 #                             and writes capped at 40 MB/s and low CPU and IO weight, which on a server only slows
 #                             cold boots (and moves the phone out of this unit's accounting)
@@ -377,7 +381,7 @@ start)
 	passthrough=()
 	while IFS='=' read -r name _; do
 		case $name in
-		X86SIM_METAL | LP_NUM_THREADS | A64_JOBS | VK_ICD_FILENAMES | SIMFB_RING | X86SIM_IO_MAX) ;;
+		X86SIM_METAL | LP_NUM_THREADS | A64_JOBS | A64_BOOTWATCH | VK_ICD_FILENAMES | SIMFB_RING | X86SIM_IO_MAX) ;;
 		X86SIM_* | A64_* | LP_* | VK_* | MESA_* | SIMFB_* | DSERVER_*) passthrough+=(--setenv="$name") ;;
 		esac
 	done < <(env)
@@ -420,6 +424,7 @@ start)
 		--setenv=SIMFB_RING="/Volumes/SystemRoot$RING" \
 		--setenv=LP_NUM_THREADS="${LP_NUM_THREADS:-$(n=$(($(nproc) - 2)); echo $((n < 2 ? 2 : n > 6 ? 6 : n)))}" \
 		--setenv=A64_JOBS="${A64_JOBS:-slim}" \
+		--setenv=A64_BOOTWATCH="${A64_BOOTWATCH:-0}" \
 		--setenv=X86SIM_IO_MAX="${X86SIM_IO_MAX:-0}" \
 		bash -c 'ulimit -Sn "$(ulimit -Hn)" 2>/dev/null; exec "$@"' phone-nofile \
 		"$X" shell -c "A64_DEVICE=$DIR A64_KEEP=1 SECS=7200 cli/libexec/arm64/boot-a64.sh ${AGENT_SIM_EXTRA_JOBS-$DEFAULT_EXTRA_JOBS}"
