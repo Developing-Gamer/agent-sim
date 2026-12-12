@@ -1,13 +1,17 @@
 //! `agent-sim mcp`: agent-sim's commands as Model Context Protocol tools, over stdio (JSON-RPC, one message per
 //! line), for Claude Code, Cursor, Codex and other MCP clients.
 //!
-//! Actions that change the screen (tap, type, scroll, swipe, press, launch, open) answer with a fresh snapshot after
-//! the screen settles, so an agent sees the result without another call.
+//! Actions that change the screen (tap, type, scroll, swipe, press, launch, open) answer with a fresh snapshot once the
+//! screen settles (it stops moving, read from the frame ring: no fixed sleep), so an agent sees the result without
+//! another call. A snapshot whose elements are the ones this session last showed is answered in one line.
 
+use crate::ax;
 use crate::cmd;
 use crate::device::Device;
+use crate::ring::{Ring, Settle, Settled};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -34,8 +38,13 @@ fn tools() -> Value {
         ),
         tool(
             "screenshot",
-            "The phone's screen as a PNG image. Prefer snapshot; use this to check visual details.",
-            json!({}),
+            "The phone's screen as an image. Prefer snapshot; use this to check visual details. By default a JPEG at one pixel per screen point, so a point in the image is the point tap takes (offset by the region's x and y when a region is given).",
+            json!({
+                "format": {"type": "string", "enum": ["jpeg", "png"], "description": "Default jpeg"},
+                "scale": {"type": "number", "description": "Image pixels per screen point (default 1; 2 is full size on these phones)"},
+                "region": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4, "description": "Only this rectangle: [x, y, width, height] in screen points"},
+                "quality": {"type": "integer", "minimum": 1, "maximum": 100, "description": "JPEG quality, default 75"}
+            }),
             &[]
         ),
         tool(
@@ -311,14 +320,99 @@ fn b64(data: &[u8]) -> String {
     out
 }
 
-/// The result of an action, then the screen it led to.
-fn then_snapshot(dev: &Device, done: String) -> Result<Value> {
-    std::thread::sleep(Duration::from_millis(900));
-    let snap = cmd::snapshot(dev, false).unwrap_or_else(|e| format!("(no snapshot: {e:#})"));
-    Ok(json!([{"type": "text", "text": format!("{done}\n\n{snap}")}]))
+/// What a session remembers between calls: the snapshot text it last showed, per phone.
+#[derive(Default)]
+pub struct Session {
+    shown: HashMap<PathBuf, String>,
 }
 
-fn call(default_device: &str, name: &str, args: &Value) -> Result<Value> {
+impl Session {
+    /// The snapshot to show: the text, or one line when this session last showed the same elements (`moved`: the
+    /// screen moved since the action, so something did happen).
+    fn show(&mut self, dev: &Device, snap: String, moved: bool) -> String {
+        if self.shown.get(&dev.dir) == Some(&snap) {
+            if moved {
+                "Same elements as the last snapshot (its @e references still hold).".into()
+            } else {
+                "The screen did not change: same elements as the last snapshot (its @e references still hold).".into()
+            }
+        } else {
+            self.shown.insert(dev.dir.clone(), snap.clone());
+            snap
+        }
+    }
+}
+
+/// Runs an action, waits for the screen to settle, and answers with the action's result and the screen it led to.
+fn act(
+    sess: &mut Session,
+    dev: &Device,
+    how: Settle,
+    action: impl FnOnce() -> Result<String>,
+) -> Result<Value> {
+    let mut ring = Ring::new(&dev.ring_path()?);
+    let before = ring.mark();
+    let done = action()?;
+    let settled = ring.settle(before.as_deref(), how);
+    then_snapshot(sess, dev, done, Some(settled))
+}
+
+/// The result of an action, then the screen it led to.
+fn then_snapshot(
+    sess: &mut Session,
+    dev: &Device,
+    done: String,
+    settled: Option<Settled>,
+) -> Result<Value> {
+    // an app that is still starting does not answer yet: ask it again for a moment
+    let mut snap = ax::snapshot(dev);
+    for _ in 0..4 {
+        match &snap {
+            Ok(s) if s.app_not_answering || s.modal_not_answering => {
+                std::thread::sleep(Duration::from_millis(400));
+                snap = ax::snapshot(dev);
+            }
+            _ => break,
+        }
+    }
+    let mut out = done;
+    if let Some(s) = settled.filter(|s| !s.quiet) {
+        out.push_str(&format!(
+            "\n(the screen was still changing after {:.1} s: an animation or a video; snapshot again to see it later)",
+            s.waited.as_secs_f64()
+        ));
+    }
+    let snap = match snap {
+        Ok(s) => sess.show(
+            dev,
+            ax::format(&s).trim_end().to_string(),
+            settled.is_none_or(|s| s.changed),
+        ),
+        Err(e) => format!("(no snapshot: {e:#})"),
+    };
+    Ok(json!([{"type": "text", "text": format!("{out}\n\n{snap}")}]))
+}
+
+/// A region given as [x, y, width, height].
+fn region(args: &Value) -> Result<Option<[f64; 4]>> {
+    let Some(v) = args.get("region") else {
+        return Ok(None);
+    };
+    let a: Vec<f64> = v
+        .as_array()
+        .context("region must be [x, y, width, height]")?
+        .iter()
+        .filter_map(Value::as_f64)
+        .collect();
+    match a[..] {
+        [x, y, w, h] if w > 0.0 && h > 0.0 => Ok(Some([x, y, w, h])),
+        _ => {
+            bail!("region must be [x, y, width, height] in screen points, width and height above 0")
+        }
+    }
+}
+
+fn call(sess: &mut Session, default_device: &str, name: &str, args: &Value) -> Result<Value> {
     let dev_name = args
         .get("device")
         .and_then(Value::as_str)
@@ -327,17 +421,50 @@ fn call(default_device: &str, name: &str, args: &Value) -> Result<Value> {
     if name == "boot" {
         cmd::up(&dev_name)?;
         let dev = Device::find(&dev_name)?;
-        return then_snapshot(&dev, format!("{dev_name} is up"));
+        let settled = Ring::new(&dev.ring_path()?).settle(
+            None,
+            Settle {
+                react: Duration::ZERO,
+                quiet: Duration::from_millis(500),
+                min: Duration::ZERO,
+                cap: Duration::from_secs(5),
+            },
+        );
+        return then_snapshot(sess, &dev, format!("{dev_name} is up"), Some(settled));
     }
     let dev = Device::find(&dev_name)?;
     let text = |t: String| Ok(json!([{"type": "text", "text": t}]));
     match name {
-        "snapshot" => text(cmd::snapshot(&dev, false)?),
-        "screenshot" => Ok(json!([{
-            "type": "image",
-            "mimeType": "image/png",
-            "data": b64(&cmd::screenshot_png(&dev)?),
-        }])),
+        "snapshot" => {
+            let snap = cmd::snapshot(&dev, false)?;
+            sess.shown.insert(dev.dir.clone(), snap.clone());
+            text(snap)
+        }
+        "screenshot" => {
+            let jpeg = match args.get("format").and_then(Value::as_str) {
+                None | Some("jpeg") | Some("jpg") => Some(
+                    args.get("quality")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(75)
+                        .clamp(1, 100) as u8,
+                ),
+                Some("png") => None,
+                Some(other) => bail!("format must be jpeg or png (got {other:?})"),
+            };
+            let img = cmd::screenshot_image(
+                &dev,
+                cmd::Shot {
+                    jpeg,
+                    scale: Some(args.get("scale").and_then(Value::as_f64).unwrap_or(1.0)),
+                    region: region(args)?,
+                },
+            )?;
+            Ok(json!([{
+                "type": "image",
+                "mimeType": img.mime,
+                "data": b64(&img.bytes),
+            }]))
+        }
         "tap" => {
             let target: Vec<String> = s(args, "target")?
                 .split_whitespace()
@@ -349,70 +476,71 @@ fn call(default_device: &str, name: &str, args: &Value) -> Result<Value> {
                 vec![s(args, "target")?.to_string()]
             };
             let hold = args.get("hold_ms").and_then(Value::as_u64).unwrap_or(80);
-            let done = cmd::tap(&dev, &target, hold)?;
-            then_snapshot(&dev, done)
+            act(sess, &dev, Settle::ACTION, || cmd::tap(&dev, &target, hold))
         }
         "type" => {
             let keys = args.get("keys").and_then(Value::as_bool).unwrap_or(false);
-            let done = cmd::type_text(&dev, &s(args, "text")?.replace("\\n", "\n"), keys)?;
-            then_snapshot(&dev, done)
+            let t = s(args, "text")?.replace("\\n", "\n");
+            act(sess, &dev, Settle::ACTION, || {
+                cmd::type_text(&dev, &t, keys)
+            })
         }
         "scroll" => {
             let amount = args.get("amount").and_then(Value::as_f64).unwrap_or(1.0);
-            let done = cmd::scroll(&dev, s(args, "direction")?, amount)?;
-            then_snapshot(&dev, done)
+            let dir = s(args, "direction")?;
+            act(sess, &dev, Settle::ACTION, || {
+                cmd::scroll(&dev, dir, amount)
+            })
         }
         "swipe" => {
             let ms = args.get("ms").and_then(Value::as_u64).unwrap_or(300);
-            let done = cmd::swipe(
-                &dev,
+            let (from, to) = (
                 (f(args, "x1")?, f(args, "y1")?),
                 (f(args, "x2")?, f(args, "y2")?),
-                ms,
-            )?;
-            then_snapshot(&dev, done)
+            );
+            act(sess, &dev, Settle::ACTION, || {
+                cmd::swipe(&dev, from, to, ms)
+            })
         }
         "pinch" => {
             let ms = args.get("ms").and_then(Value::as_u64).unwrap_or(500);
-            let done = cmd::pinch(
-                &dev,
+            let (cx, cy, r1, r2) = (
                 f(args, "cx")?,
                 f(args, "cy")?,
                 f(args, "r1")?,
                 f(args, "r2")?,
-                ms,
-            )?;
-            then_snapshot(&dev, done)
+            );
+            act(sess, &dev, Settle::ACTION, || {
+                cmd::pinch(&dev, cx, cy, r1, r2, ms)
+            })
         }
-        "orientation" => {
-            let name = args.get("name").and_then(Value::as_str);
-            let done = cmd::set_orientation(&dev, name)?;
-            if name.is_some() {
-                then_snapshot(&dev, done)
-            } else {
-                text(done)
-            }
-        }
+        "orientation" => match args.get("name").and_then(Value::as_str) {
+            Some(n) => act(sess, &dev, Settle::ACTION, || {
+                cmd::set_orientation(&dev, Some(n))
+            }),
+            None => text(cmd::set_orientation(&dev, None)?),
+        },
         "rotate" => {
-            let done = cmd::rotate_device(&dev, s(args, "direction")?)?;
-            then_snapshot(&dev, done)
+            let dir = s(args, "direction")?;
+            act(sess, &dev, Settle::ACTION, || cmd::rotate_device(&dev, dir))
         }
         "press" => {
-            let done = cmd::press(&dev, s(args, "button")?)?;
-            then_snapshot(&dev, done)
+            let button = s(args, "button")?;
+            act(sess, &dev, Settle::ACTION, || cmd::press(&dev, button))
         }
         "launch" => {
             let logs = args.get("logs").and_then(Value::as_bool).unwrap_or(false);
             let env = parse_env(args)?;
             let app_args = parse_string_list(args, "args")?;
-            let done = cmd::launch(&dev, s(args, "bundle_id")?, logs, &env, &app_args)?;
-            std::thread::sleep(Duration::from_millis(1500));
-            then_snapshot(&dev, done)
+            let bundle = s(args, "bundle_id")?;
+            act(sess, &dev, Settle::LOAD, || {
+                cmd::launch(&dev, bundle, logs, &env, &app_args)
+            })
         }
         "terminate" => text(cmd::terminate(&dev, s(args, "bundle_id")?)?),
         "appearance" => {
-            let done = cmd::appearance(&dev, s(args, "mode")?)?;
-            then_snapshot(&dev, done)
+            let mode = s(args, "mode")?;
+            act(sess, &dev, Settle::ACTION, || cmd::appearance(&dev, mode))
         }
         "status_bar" => text(cmd::status_bar(
             &dev,
@@ -466,9 +594,8 @@ fn call(default_device: &str, name: &str, args: &Value) -> Result<Value> {
             args.get("all").and_then(Value::as_bool).unwrap_or(false),
         )?),
         "open_url" => {
-            let done = cmd::open_url(&dev, s(args, "url")?)?;
-            std::thread::sleep(Duration::from_millis(1500));
-            then_snapshot(&dev, done)
+            let url = s(args, "url")?;
+            act(sess, &dev, Settle::LOAD, || cmd::open_url(&dev, url))
         }
         "wait_for" => {
             let t = args.get("timeout").and_then(Value::as_f64).unwrap_or(20.0);
@@ -563,6 +690,7 @@ fn reply(out: &mut impl Write, id: &Value, result: Result<Value, (i64, String)>)
 }
 
 pub fn run(default_device: &str) -> Result<()> {
+    let mut sess = Session::default();
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -604,7 +732,7 @@ pub fn run(default_device: &str) -> Result<()> {
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                Ok(match call(default_device, name, &args) {
+                Ok(match call(&mut sess, default_device, name, &args) {
                     Ok(content) => json!({"content": content}),
                     Err(e) => {
                         json!({"content": [{"type": "text", "text": format!("{e:#}")}], "isError": true})
