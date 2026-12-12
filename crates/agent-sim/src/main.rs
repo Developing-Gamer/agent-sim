@@ -406,9 +406,11 @@ enum Command {
         #[arg(long)]
         gone: bool,
     },
-    /// Keep phones booted for agents: `pool up 3`, `pool take`, `pool release NAME`, `pool status`, `pool down`.
+    /// Keep phones booted for agents: `pool up 3`, `pool take [--wait SECS] [--lease SECS] [--pid PID]`,
+    /// `pool renew NAME`, `pool release NAME [--keep]`, `pool status`, `pool down`. A phone nobody holds is paused (no
+    /// CPU) and woken when taken or named; a released one is made anew from the pool's base phone.
     Pool {
-        #[arg(required = true, num_args = 1..=2)]
+        #[arg(required = true, num_args = 1.., trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
     /// Serve agent-sim's tools over MCP (stdio), for Claude Code, Cursor and other MCP clients.
