@@ -21,8 +21,13 @@ BUILD=$ROOT/build/arm64jit-$X86SIM_VERSION
 DBUILD=$ROOT/build/darling-$X86SIM_VERSION
 DATA=${X86SIM_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/x86sim}
 DS_SRC=$SRC/external/darling/src/external/darlingserver
-mapfile -t JIT_PATCHES < <(find "$PATCHES" -maxdepth 1 -name '[0-9][0-9][0-9][0-9]-*.patch' ! -name '*-darlingserver-*' | sort)
+mapfile -t JIT_PATCHES < <(find "$PATCHES" -maxdepth 1 -name '[0-9][0-9][0-9][0-9]-*.patch' ! -name '*-darlingserver-*' \
+	! -name '*-cli-*' | sort)
 mapfile -t DS_PATCHES < <(find "$PATCHES" -maxdepth 1 -name '[0-9][0-9][0-9][0-9]-darlingserver-*.patch' | sort)
+# x86Sim's own scripts (cli/ in its tree), patched where they are installed
+mapfile -t CLI_PATCHES < <(find "$PATCHES" -maxdepth 1 -name '[0-9][0-9][0-9][0-9]-cli-*.patch' | sort)
+# the dynarmic commit the translator builds against, when the patches need a newer one than the release's
+DYNARMIC=$(cat "$PATCHES/dynarmic.commit" 2>/dev/null || true)
 # the unpacked AppImage, the copy x86Sim installs under its data directory on first run (userns mode), and the
 # root-owned system-mode install under /opt/x86sim (the one phones load when it exists, unless
 # X86SIM_DARLING_MODE=userns: then it is unused, and patching it would only ask for root)
@@ -80,11 +85,32 @@ marked() {
 if [ "${1:-}" = restore ]; then
 	restore "${LIBS[@]}"
 	restore "${SERVERS[@]}"
+	for p in "${CLI_PATCHES[@]}"; do
+		for root in "$ROOT/x86sim-$X86SIM_VERSION/usr/share/x86sim/payload" "$DATA"/app/"$X86SIM_VERSION"*; do
+			[ -d "$root/cli" ] || continue
+			patch -s -p1 -d "$root" --dry-run -R -f <"$p" >/dev/null 2>&1 &&
+				patch -s -p1 -d "$root" -R -f --no-backup-if-mismatch <"$p" >/dev/null
+		done
+	done
 	exit 0
 fi
 
 sha_of() { [ $# -eq 0 ] || cat "$@" | sha256sum | cut -d' ' -f1; }
-JIT_SHA=$(sha_of "${JIT_PATCHES[@]}")
+
+# --- x86Sim's scripts: patched in place in each installed copy (the AppImage's payload and x86Sim's data directory).
+# Cheap and idempotent, so done on every run, before the builds' early exit.
+for p in "${CLI_PATCHES[@]}"; do
+	for root in "$ROOT/x86sim-$X86SIM_VERSION/usr/share/x86sim/payload" "$DATA"/app/"$X86SIM_VERSION"*; do
+		[ -d "$root/cli" ] || continue
+		if patch -s -p1 -d "$root" --dry-run -f <"$p" >/dev/null 2>&1; then
+			patch -s -p1 -d "$root" -f --no-backup-if-mismatch <"$p" >/dev/null && echo "patch-x86sim.sh: $(basename "$p") in $root"
+		elif ! patch -s -p1 -d "$root" --dry-run -R -f <"$p" >/dev/null 2>&1; then
+			echo "patch-x86sim.sh: $(basename "$p") does not apply to $root (that script changed); skipping it" >&2
+		fi
+	done
+done
+
+JIT_SHA=$(sha_of "${JIT_PATCHES[@]}" ${DYNARMIC:+"$PATCHES/dynarmic.commit"})
 DS_SHA=$(sha_of "${DS_PATCHES[@]}")
 if marked "$JIT_SHA" "${LIBS[@]}" && marked "$DS_SHA" "${SERVERS[@]}"; then
 	echo "patch-x86sim.sh: the patched translator and server are already installed"
@@ -159,6 +185,11 @@ if [ ${#JIT_PATCHES[@]} -gt 0 ]; then
 		if [ ! -f "$SRC/external/dynarmic/CMakeLists.txt" ]; then
 			https "$SRC" external/dynarmic dynarmic
 			git -C "$SRC" submodule -q update --init --depth 1 external/dynarmic
+			git -C "$SRC/external/dynarmic" submodule -q update --init --recursive --depth 1
+		fi
+		if [ -n "$DYNARMIC" ] && [ "$(git -C "$SRC/external/dynarmic" rev-parse HEAD)" != "$DYNARMIC" ]; then
+			git -C "$SRC/external/dynarmic" fetch -q --depth 1 origin "$DYNARMIC"
+			git -C "$SRC/external/dynarmic" checkout -q "$DYNARMIC"
 			git -C "$SRC/external/dynarmic" submodule -q update --init --recursive --depth 1
 		fi
 		[ -f "$BUILD/build.ninja" ] || cmake -S "$SRC/linux/arm64jit" -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release \
