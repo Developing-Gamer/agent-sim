@@ -34,6 +34,9 @@ const GRID: usize = 8;
 const MOVED: f64 = 0.004;
 /// A color channel has to change by more than this for its pixel to count (dithering and blending noise do not).
 const CHANNEL: i32 = 24;
+/// The share of the grid a fade changes from one frame to the next (most of the screen); the slow last moments of
+/// a smaller animation (a page settling into place) are not waited for, as nothing they change can be read.
+const FADE: f64 = 0.25;
 
 /// How `Ring::settle` waits.
 #[derive(Clone, Copy, Debug)]
@@ -103,14 +106,14 @@ fn moved(a: &[u32], b: &[u32]) -> bool {
     n as f64 > MOVED * a.len() as f64
 }
 
-/// Whether more than `MOVED` of two grids differ at all: a fade, frame to frame, changes too little for `moved`.
+/// Whether more than `FADE` of two grids differ at all: a fade, frame to frame, changes too little for `moved`.
 fn drifted(a: &[u32], b: &[u32]) -> bool {
     let n = a
         .iter()
         .zip(b)
         .filter(|(p, q)| (**p ^ **q) & 0x00ff_ffff != 0)
         .count();
-    n as f64 > MOVED * a.len() as f64
+    n as f64 > FADE * a.len() as f64
 }
 
 /// One frame copied out of the ring, rows packed to `width * 4` bytes.
