@@ -9,9 +9,9 @@
 #                                 agent's or the job's, e.g. $$). A hold that ends is released as below.
 #   scripts/pool.sh renew NAME [--lease SECS]   push a lease's end SECS (default: as taken) from now
 #   scripts/pool.sh release NAME [--keep]
-#                                 give it back; in the background it is made anew from the base phone (what the last
-#                                 holder installed and changed is gone) and booted, so the next taker starts at a clean
-#                                 home screen. --keep only restarts it (as before 0.3: faster, keeps the state)
+#                                 give it back; in the background it is put back as it was made from the base phone
+#                                 (what the last holder installed and changed is gone) and booted, so the next taker
+#                                 starts at a clean home screen. --keep only restarts it (keeps the state)
 #   scripts/pool.sh status        each phone: running or not, held or free, paused, the hold's lease
 #   scripts/pool.sh down          stop every pool phone
 #
@@ -20,18 +20,23 @@
 #
 # The first phone is prepared by scripts/setup-vm.sh (as a phone named base-pool, which never boots again); the others
 # are copies of it (x86sim clone: about 15 s each instead of a minute or more). AGENT_SIM_POOL_CLONE=0 prepares each
-# phone with setup-vm.sh instead. With two or more, phones share memory through KSM (pool.sh turns it on,
-# which needs root: sudo asks on a terminal, and without one a cached sudo is used or KSM is skipped with a note;
-# AGENT_SIM_KSM=0 leaves it off); see docs/BENCHMARKS.md for how many fit. KSM scans fast while the phones boot
-# (1000 pages every 20 ms) and slowly once they are up (AGENT_SIM_KSM_IDLE_SCAN, default 100 pages, two minutes after
-# the last boot): the fast scan's own CPU (ksmd, about 0.2 of a core with eight phones) cost 1.2-1.5 fps per phone
-# when eight phones animate, and nearly everything that merges has merged by then. =1000 keeps the fast scan.
+# phone with setup-vm.sh instead. Each copy is also kept, as it is after its first boot, in $DATA/pool-clean (1.2 GB a
+# phone; nothing on a filesystem with reflinks): a release puts back only the files its holder's run changed (rsync: 1-2
+# s) instead of copying the base phone again (15 s), and the phone's boot is a restart (about 25 s instead of 55-100 s
+# for a new copy's first boot). AGENT_SIM_POOL_KEEP_CLEAN=0 keeps no copies. With two or more, phones share memory
+# through KSM (pool.sh turns it on, which needs root: sudo asks on a terminal, and without one a cached sudo is used or
+# KSM is skipped with a note; AGENT_SIM_KSM=0 leaves it off); see docs/BENCHMARKS.md for how many fit. KSM scans fast
+# while the phones boot (1000 pages every 20 ms) and slowly once they are up (AGENT_SIM_KSM_IDLE_SCAN, default 100
+# pages, two minutes after the last boot): the fast scan's own CPU (ksmd, about 0.2 of a core with eight phones) cost
+# 1.2-1.5 fps per phone when eight phones animate, and nearly everything that merges has merged by then. =1000 keeps the
+# fast scan.
 # Everything phone.sh reads from the environment (LP_NUM_THREADS, AGENT_SIM_EXTRA_JOBS...) applies to each phone.
 set -Eeuo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 DATA=${X86SIM_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/x86sim}
 HELD=${XDG_CACHE_HOME:-$HOME/.cache}/agent-sim/pool
+CLEAN=$DATA/pool-clean
 export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 export DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}
 mkdir -p "$HELD"
@@ -55,9 +60,48 @@ x86sim() {
 	fi
 	echo "$root/x86sim-$v/AppRun"
 }
+# which preparation of the base phone a copy comes from (setup run again makes another)
+base_id() { stat -c %Y "$DATA/var/device-a64-base-pool/.agent-sim-granted" 2>/dev/null || echo none; }
+# Keep phone $1 (off) as it is now, for a release to put back
+keep_clean() {
+	local d=$1
+	[ "${AGENT_SIM_POOL_KEEP_CLEAN:-1}" = 1 ] || return 0
+	mkdir -p "$CLEAN"
+	rm -rf "${CLEAN:?}/$d" "$CLEAN/$d.base" "$CLEAN/$d.part"
+	if cp -a --reflink=auto "$DATA/var/device-a64-$d" "$CLEAN/$d.part" && mv "$CLEAN/$d.part" "$CLEAN/$d"; then
+		base_id >"$CLEAN/$d.base"
+	else
+		rm -rf "$CLEAN/$d.part"
+		echo "pool.sh: could not keep a clean copy of $d; its releases copy the base phone again" >&2
+	fi
+}
+# Boot phone $1 (just made) once, stop it and keep it: a release puts that back, so the phone's boot is then a restart
+# (about 25 s) where a just-made phone's first boot takes 55-100 s
+keep_booted() {
+	local d=$1
+	[ "${AGENT_SIM_POOL_KEEP_CLEAN:-1}" = 1 ] || return 0
+	if "$HERE/phone.sh" start "$d" >/dev/null && TIMEOUT=900 "$HERE/phone.sh" wait "$d" >/dev/null &&
+		"$HERE/phone.sh" stop "$d" >/dev/null; then
+		keep_clean "$d"
+	else
+		"$HERE/phone.sh" stop "$d" >/dev/null 2>&1 || true
+		echo "pool.sh: $d did not boot to be kept; its releases copy the base phone again" >&2
+	fi
+}
+# Put phone $1 (off) back as it was kept; 1 when there is no copy, or one of an older base phone
+restore_clean() {
+	local d=$1 dev=$DATA/var/device-a64-$1
+	[ -d "$CLEAN/$d" ] && [ "$(cat "$CLEAN/$d.base" 2>/dev/null)" = "$(base_id)" ] || return 1
+	if command -v rsync >/dev/null; then
+		# only what the phone's run changed: a few hundred files of its 4000
+		mkdir -p "$dev" && rsync -aHAX --delete "$CLEAN/$d/" "$dev/"
+	else
+		rm -rf "$dev" && cp -a --reflink=auto "$CLEAN/$d" "$dev"
+	fi
+}
 # Phone $1, made as a copy of the base phone (prepared first, once)
 clone_phone() {
-	local base=base-pool d=$1 x
+	local base=base-pool d=$1 x made=0
 	x=$(x86sim)
 	if [ ! -e "$DATA/var/device-a64-$base/.agent-sim-granted" ]; then
 		echo "pool.sh: preparing the base phone"
@@ -68,11 +112,13 @@ clone_phone() {
 		"$HERE/phone.sh" stop "$base" >/dev/null 2>&1 || true
 		(cd "$DATA" && "$x" x86sim clone "$base" "$d" >/dev/null) ||
 			{ echo "pool.sh: cloning $base to $d failed" >&2; exit 1; }
+		made=1
 	fi
 	# what setup-vm.sh records about a prepared phone
 	for m in "$DATA/var/device-a64-$base"/.agent-sim-*; do
 		[ -e "$m" ] && cp -p "$m" "$DATA/var/device-a64-$d/"
 	done
+	[ "$made" = 0 ] || keep_booted "$d"
 }
 # (a phone being made anew has no directory for a moment: not running)
 running() { [ -d "$DATA/var/device-a64-$1" ] && [ "$("$HERE/phone.sh" status "$1" 2>/dev/null)" = active ]; }
@@ -80,8 +126,9 @@ pause() { [ "${AGENT_SIM_POOL_PAUSE:-1}" = 1 ] && "$HERE/phone.sh" freeze "$1" >
 now() { date +%s; }
 alive() { [ "$1" -gt 0 ] && [ -d "/proc/$1" ]; }
 
-# Give phone $1 back (held, so no one takes it meanwhile): made anew from the base phone and booted ($2 = keep: only
-# restarted), paused, then freed. In the background; `down` ends it through the .releasing file.
+# Give phone $1 back (held, so no one takes it meanwhile): put back as made from the base phone (its kept copy, else
+# a new copy of the base phone) and booted ($2 = keep: only restarted), paused, then freed. In the background; `down`
+# ends it through the .releasing file.
 # Returns 1 when another release of it is under way: claiming the release is an atomic mkdir, so an explicit release
 # and the reclaims of several takers and status calls never run two at once.
 release_phone() {
@@ -95,7 +142,11 @@ release_phone() {
 		echo "$(date -Is) releasing $d ($how)"
 		if [ "$how" = reset ]; then
 			"$HERE/phone.sh" stop "$d" >/dev/null 2>&1 || true
-			rm -rf "$DATA/var/device-a64-$d"
+			if restore_clean "$d"; then
+				echo "$(date -Is) $d put back as made"
+			else
+				rm -rf "$DATA/var/device-a64-$d"
+			fi
 		fi
 		# a phone that cannot be made or booted stays held, marked broken, so no one is given it
 		if ! { [ -d "$DATA/var/device-a64-$d" ] || (clone_phone "$d"); } ||

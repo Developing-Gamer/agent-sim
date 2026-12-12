@@ -127,14 +127,16 @@ private.
 agent-sim pool up 3                # prepare and boot pool1..pool3
 phone=$(agent-sim pool take --wait 600 --pid $$)   # a booted phone nobody else holds, in turn; held while this shell runs
 agent-sim --device "$phone" snapshot
-agent-sim pool release "$phone"    # made anew from the base phone in the background, for the next taker
+agent-sim pool release "$phone"    # put back as it was made, in the background, for the next taker
 ```
 
-`take --wait` queues takers first come, first served. A hold ends by itself when the `--pid` process exits or a
-`--lease SECS` runs out (`pool renew NAME` extends it), so an agent that crashes does not keep its phone. A released
-phone is a fresh copy of the pool's base phone (what the last holder installed or changed is gone; `release --keep`
-only restarts it). A phone nobody holds is paused, using no CPU (an idle one uses about a tenth of a core), and wakes in
-milliseconds when taken or when a command names it (`AGENT_SIM_POOL_PAUSE=0` keeps them running).
+`take --wait` queues takers first come, first served. A hold ends by itself when the `--pid` process exits or a `--lease
+SECS` runs out (`pool renew NAME` extends it), so an agent that crashes does not keep its phone. A released phone is put
+back as it was first made from the pool's base phone (what the last holder installed or changed is gone; `release
+--keep` only restarts it): each phone is kept as it is after its first boot, and a release copies back only the files
+the last run changed and restarts it, so the phone is free again in about 20 s. A phone nobody holds is paused, using no
+CPU (an idle one uses about a tenth of a core), and wakes in milliseconds when taken or when a command names it
+(`AGENT_SIM_POOL_PAUSE=0` keeps them running).
 
 Phones share memory through the kernel's KSM: three take 6.8 GB together instead of 8.7 GB. `pool up` turns KSM on
 with sudo (it asks on a terminal; without one it needs a cached sudo, or skips KSM and says so; `AGENT_SIM_KSM=0`
