@@ -129,7 +129,7 @@ fn tools() -> Value {
         ),
         tool(
             "press",
-            "Press a hardware button: home, lock, volup, voldown, siri, action.",
+            "Press a hardware button: home, lock, volup, voldown, siri, action; or unlock, which wakes and opens a locked phone (Home, then a swipe up).",
             json!({"button": {"type": "string"}, "ms": {"type": "integer", "description": "How long to hold home, lock or a volume button (default 100)"}}),
             &["button"]
         ),

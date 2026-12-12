@@ -582,6 +582,39 @@ fn scroll_segment(bounds: (f64, f64), dir: &str, amount: f64) -> Result<((f64, f
 
 /// Scrolls the content: `down` shows what is below (the finger moves up), as on a phone.
 /// Slows into the endpoint and holds briefly before lifting so the next tap is not eaten by scroll deceleration.
+/// Unlocks the phone (it has no passcode): Home wakes a dark screen, then a swipe up from the bottom edge opens it, as
+/// on a phone. Answers once the Lock Screen is gone.
+pub fn unlock(dev: &Device) -> Result<String> {
+    if !ax::snapshot(dev)?.locked {
+        return Ok("the phone is not locked".into());
+    }
+    press(dev, "home", 100)?;
+    std::thread::sleep(Duration::from_millis(400));
+    let scr = Screen::of(dev)?;
+    let orient = input_orientation(dev);
+    let (w, h) = upright_bounds(scr, &orient);
+    let start = Instant::now();
+    for _ in 0..3 {
+        // from the bottom edge (a system gesture there), a third of the screen up, quickly as a flick
+        drag_oriented(
+            dev,
+            (w / 2.0, h - 1.0),
+            (w / 2.0, h * 0.45),
+            180,
+            0,
+            &orient,
+        )?;
+        let until = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(150));
+            if !ax::snapshot(dev)?.locked {
+                return Ok(format!("unlocked ({:.1} s)", start.elapsed().as_secs_f64()));
+            }
+        }
+    }
+    bail!("the phone is still locked after three swipes up")
+}
+
 pub fn scroll(dev: &Device, dir: &str, amount: f64) -> Result<String> {
     let scr = Screen::of(dev)?;
     let orient = input_orientation(dev);
@@ -782,6 +815,7 @@ fn ask_front_app(dev: &Device, req: &str) -> Result<Option<String>> {
 
 pub fn press(dev: &Device, button: &str, ms: u64) -> Result<String> {
     match button {
+        "unlock" => return unlock(dev),
         "home" | "lock" | "volup" | "voldown" => {
             let mut h = hid(dev);
             h.button(button, true)?;

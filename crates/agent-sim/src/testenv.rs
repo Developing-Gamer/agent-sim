@@ -85,6 +85,12 @@ pub fn apply(name: &str, s: &Settings, restart: bool) -> Result<String> {
         x86sim_line(&dev, &["timezone", tz])?;
         out.push(format!("timezone {tz}"));
     }
+    // SpringBoard's processes before a language change: on a running phone SpringBoard restarts for it a few seconds
+    // later (as on a phone), and a launch or a tap sent meanwhile is lost
+    let springboard_before =
+        (was_running && !reboot && changes_language(&dev, s.language.as_deref()))
+            .then(|| springboard_pids(&dev))
+            .flatten();
     if s.language.is_some() || s.locale.is_some() {
         let mut a = vec!["locale"];
         if let Some(l) = &s.language {
@@ -112,6 +118,9 @@ pub fn apply(name: &str, s: &Settings, restart: bool) -> Result<String> {
         cmd::up(name)?;
         out.push("restarted the phone for the time zone and language".into());
     } else if s.needs_restart() && was_running {
+        if let Some(before) = springboard_before {
+            out.push(wait_springboard_restart(&dev, &before));
+        }
         out.push(
             "the time zone applies at the next boot and the language at each app's next start \
              (--restart reboots the phone now)"
@@ -268,6 +277,58 @@ pub fn delete(snap: &str) -> Result<String> {
     }
     x86sim_global(&["device", "delete", &d])?;
     Ok(format!("deleted {snap}"))
+}
+
+/// Whether `language` differs from the phone's preferred languages (`x86sim locale` prints "languages: en-US", more
+/// than one comma-separated).
+fn changes_language(dev: &Device, language: Option<&str>) -> bool {
+    let Some(l) = language else { return false };
+    let want = l.replace(' ', "");
+    x86sim_line(dev, &["locale"]).map_or(true, |cur| {
+        !cur.lines().any(|line| {
+            line.strip_prefix("languages: ")
+                .is_some_and(|v| v.replace(' ', "") == want)
+        })
+    })
+}
+
+/// SpringBoard's Linux process ids, or None when it cannot be found.
+fn springboard_pids(dev: &Device) -> Option<Vec<u32>> {
+    let p: Vec<u32> = phone::process_ids(dev, |_, exe| exe == "SpringBoard")
+        .ok()?
+        .into_iter()
+        .map(|(linux, _)| linux)
+        .collect();
+    (!p.is_empty()).then_some(p)
+}
+
+/// Waits for SpringBoard to restart after a language change (it went in 5-6 s on the test VM, and answered again
+/// about 4 s later) and says how it went.
+fn wait_springboard_restart(dev: &Device, before: &[u32]) -> String {
+    let start = std::time::Instant::now();
+    let mut restarted = false;
+    while start.elapsed() < std::time::Duration::from_secs(25) {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let now = springboard_pids(dev);
+        if !restarted
+            && now
+                .as_deref()
+                .is_none_or(|n| n.iter().all(|p| !before.contains(p)))
+        {
+            restarted = true;
+        }
+        if restarted && now.is_some() && phone::springboard_answers(dev) == Some(true) {
+            return format!(
+                "SpringBoard restarted for the language ({:.1} s): the home screen shows it",
+                start.elapsed().as_secs_f64()
+            );
+        }
+        // the language was already in place: SpringBoard did not restart
+        if !restarted && start.elapsed() > std::time::Duration::from_secs(12) {
+            return "SpringBoard did not restart (the language may be the same as before)".into();
+        }
+    }
+    "SpringBoard is restarting for the language and does not answer yet".into()
 }
 
 #[cfg(test)]

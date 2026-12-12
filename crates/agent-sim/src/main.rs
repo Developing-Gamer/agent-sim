@@ -174,7 +174,7 @@ enum Command {
         #[arg(value_parser = ["left", "right"])]
         direction: String,
     },
-    /// Press a button: home, lock, volup, voldown, siri, action...
+    /// Press a button: home, lock, volup, voldown, siri, action...; `unlock` wakes and opens a locked phone
     Press {
         button: String,
         /// How long to hold it (home, lock, volup, voldown), in ms.

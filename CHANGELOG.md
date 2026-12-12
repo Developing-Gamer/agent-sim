@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `press unlock` (CLI and MCP) wakes and opens a locked phone: Home, then a swipe up from the bottom edge (0.5-0.6 s);
+  on an unlocked phone it says so.
+- `env --language` on a running phone waits for SpringBoard to restart for the new language (about 15 s on the test
+  VM) instead of returning while it is about to: a launch or tap sent in those seconds was lost. A language the phone
+  already has does not wait.
 - `install` takes 2 to 3 s instead of 20 to 64 s, and `uninstall` half a second instead of 14 to 16 s (a one-screen
   app on the test VM): x86Sim's ahead-of-time translation of the app into the shared image is skipped, as agent-sim
   runs installed apps on their own code caches, without that image. With `AGENT_SIM_JIT_LIVE=0` (apps on the image)
