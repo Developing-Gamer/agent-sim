@@ -222,7 +222,22 @@ pub fn x86sim_command(dev: &Device, args: &[&str]) -> Result<Command> {
     if let Some(r) = ring {
         cmd.env("SIMFB_RING_LINUX", r);
     }
+    if let Some(v) = app_aot(args) {
+        cmd.env("X86SIM_APP_AOT", v);
+    }
     Ok(cmd)
+}
+
+/// x86Sim's `X86SIM_APP_AOT` for an install or uninstall: "0" unless installed apps use the shared pre-translated
+/// image. x86Sim translates an installed app ahead of time into that image and rebuilds the image after an uninstall
+/// (20 to 64 s an install, 14 to 16 s an uninstall, measured with a one-screen app), but phone.sh runs every installed
+/// app on its own code cache without the image (X86SIM_A64_AOT=0, docs/KNOWN_ISSUES.md), so that work was never used:
+/// without it an install takes 2 to 3 s and an uninstall half a second. With `AGENT_SIM_JIT_LIVE=0` apps use the image,
+/// and x86Sim's default stands; an `X86SIM_APP_AOT` set by the caller always does.
+fn app_aot(args: &[&str]) -> Option<&'static str> {
+    let installs = matches!(args.first(), Some(&"install" | &"uninstall"));
+    let live = std::env::var("AGENT_SIM_JIT_LIVE").map_or(true, |v| v != "0");
+    (installs && live && std::env::var_os("X86SIM_APP_AOT").is_none()).then_some("0")
 }
 
 /// Like x86sim_run, but fails with x86Sim's own message when it fails.

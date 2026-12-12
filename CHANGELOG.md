@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `install` takes 2 to 3 s instead of 20 to 64 s, and `uninstall` half a second instead of 14 to 16 s (a one-screen
+  app on the test VM): x86Sim's ahead-of-time translation of the app into the shared image is skipped, as agent-sim
+  runs installed apps on their own code caches, without that image. With `AGENT_SIM_JIT_LIVE=0` (apps on the image)
+  x86Sim translates as before.
 - MCP actions answer once the screen stops moving, read from the phone's frames, instead of after a fixed 900 ms
   (2.4-3.9 s after `launch` and `open_url`). A screen that has not moved after a second (1.2 s after a button) is taken
   as unchanged; one that moved is read 250 ms after it stopped; one that never stops (a video, a game) is read at 3 s,
