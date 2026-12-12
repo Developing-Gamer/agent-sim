@@ -7,6 +7,7 @@ mod encode_bench;
 mod files;
 mod input;
 mod ipa;
+mod jpeg;
 mod mac;
 mod mcp;
 mod phone;
@@ -78,12 +79,21 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Save the screen as a PNG, or compare it with a baseline (--compare): exit 1 when more than --tolerance
-    /// percent of the pixels differ.
+    /// Save the screen as a PNG (a JPEG when the file ends in .jpg), or compare it with a baseline (--compare): exit 1
+    /// when more than --tolerance percent of the pixels differ.
     Screenshot {
         /// Output file (with --compare: also save the screenshot here).
         #[arg(short, long)]
         out: Option<PathBuf>,
+        /// Image pixels per screen point: 1 makes the image's coordinates the points `tap` takes.
+        #[arg(long, conflicts_with = "compare")]
+        scale: Option<f64>,
+        /// Only this rectangle: X,Y,W,H in screen points.
+        #[arg(long, conflicts_with = "compare")]
+        region: Option<String>,
+        /// JPEG quality (1-100), for a .jpg file.
+        #[arg(long, default_value_t = 80, conflicts_with = "compare")]
+        quality: u8,
         /// A baseline PNG to compare the screen with.
         #[arg(long)]
         compare: Option<PathBuf>,
@@ -364,8 +374,9 @@ enum Command {
     /// Open a URL (web pages in Safari, or an app's deep link).
     Open { url: String },
     /// Wait until text is on screen (or, with --gone, no longer is).
+    /// With no text: wait until the screen stops changing (an animation, a page loading).
     Wait {
-        text: String,
+        text: Option<String>,
         /// Seconds.
         #[arg(long, default_value_t = 20.0)]
         timeout: f64,
@@ -693,8 +704,16 @@ fn main() -> Result<()> {
         Command::Status => cmd::status(),
         Command::Snapshot { json } => say(cmd::snapshot(&dev()?, json)),
         Command::Screenshot {
-            out, compare: None, ..
-        } => say(cmd::screenshot(&dev()?, out)),
+            out,
+            compare: None,
+            scale,
+            region,
+            quality,
+            ..
+        } => {
+            let region = region.as_deref().map(cmd::parse_region).transpose()?;
+            say(cmd::screenshot(&dev()?, out, scale, region, quality))
+        }
         Command::Screenshot {
             out,
             compare: Some(baseline),
@@ -704,6 +723,7 @@ fn main() -> Result<()> {
             mask,
             image,
             update,
+            ..
         } => {
             let actual = match image {
                 Some(p) => std::fs::read(&p).with_context(|| format!("reading {}", p.display()))?,
@@ -763,12 +783,13 @@ fn main() -> Result<()> {
             text,
             timeout,
             gone,
-        } => say(cmd::wait(
-            &dev()?,
-            &text,
-            Duration::from_secs_f64(timeout.max(0.0)),
-            gone,
-        )),
+        } => {
+            let timeout = Duration::from_secs_f64(timeout.clamp(0.0, 3600.0));
+            match text {
+                Some(text) => say(cmd::wait(&dev()?, &text, timeout, gone)),
+                None => say(cmd::wait_still(&dev()?, timeout)),
+            }
+        }
         Command::EncodeBench {
             width,
             height,

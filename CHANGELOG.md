@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- MCP actions answer once the screen stops moving, read from the phone's frames, instead of after a fixed 900 ms
+  (2.4-3.9 s after `launch` and `open_url`). A screen that has not moved after a second (1.2 s after a button) is taken
+  as unchanged; one that moved is read 250 ms after it stopped; one that never stops (a video, a game) is read at 3 s,
+  saying so. A blinking cursor, the clock or a spinner do not count as moving. Snapshots are no longer taken in the
+  middle of a page sliding in, and a step that changed nothing is answered in one line. `agent-sim wait` with no text
+  waits for the screen to stop moving.
+- MCP `screenshot` is a JPEG at one pixel per screen point (34 KB instead of a 165 KB PNG for a phone screen), so a
+  point in the image is a point `tap` takes; `format`, `scale`, `region` and `quality` change it. The CLI takes
+  `--scale`, `--region` and a `.jpg` output. The JPEG encoder is agent-sim's own (no new dependency).
+- `snapshot` lists only the sheet or alert in front (`accessibilityViewIsModal`, as VoiceOver reads it): what is
+  behind it cannot be tapped. Each element's point is where a tap activates it: a row holding a switch (Settings,
+  SwiftUI `Toggle`) is tapped on its switch, which toggles it, where its middle is its label, which does not; other
+  elements use the activation point the app gives (Apple's `accessibilityActivationPoint`), else their middle.
+- A tap is never sent as a system edge gesture, even on an element at the screen's edge.
+
 ## 0.2.1
 
 - Phones start on a resumed Boat VM. While Boat fetches a resumed VM's files (8 to 12 minutes) the home is on FUSE, where

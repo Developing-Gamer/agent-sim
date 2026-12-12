@@ -209,6 +209,16 @@ impl Hid {
         }
     }
 
+    /// A touch going down at x, y as `edge` says (none, bottom, top, left, right) rather than as its position says.
+    pub fn touch_edge(&mut self, phase: &str, x: f64, y: f64, edge: &str) -> Result<()> {
+        if phase != "down" {
+            return self.touch(phase, x, y);
+        }
+        let (x, y) = (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0));
+        self.last_down = Instant::now();
+        self.send(&format!("touch down {x:.5} {y:.5} {edge}"))
+    }
+
     /// Two-finger touch (`phase` is down, move or up); coordinates are 0..1 on the physical panel.
     pub fn touch2(&mut self, phase: &str, p1: (f64, f64), p2: (f64, f64)) -> Result<()> {
         let (x1, y1) = (p1.0.clamp(0.0, 1.0), p1.1.clamp(0.0, 1.0));

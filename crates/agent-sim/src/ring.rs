@@ -27,6 +27,95 @@ const WANT_VERSION: u32 = 3;
 const WANT_FOR: Duration = Duration::from_secs(3);
 const WANT_EVERY: Duration = Duration::from_millis(250);
 
+/// `sample` reads every GRID-th pixel of every GRID-th row (on a 2x phone, one point in four each way).
+const GRID: usize = 8;
+/// The share of the grid that has to change for the screen to count as moving: a cursor or a clock is well under it,
+/// a page sliding in or a list scrolling is well over it.
+const MOVED: f64 = 0.004;
+/// A color channel has to change by more than this for its pixel to count (dithering and blending noise do not).
+const CHANNEL: i32 = 24;
+/// The share of the grid a fade changes from one frame to the next (most of the screen); the slow last moments of
+/// a smaller animation (a page settling into place) are not waited for, as nothing they change can be read.
+const FADE: f64 = 0.25;
+
+/// How `Ring::settle` waits.
+#[derive(Clone, Copy, Debug)]
+pub struct Settle {
+    /// With no movement since the mark, how long to wait for some before deciding nothing will happen.
+    pub react: Duration,
+    /// How long the screen must stay still after it moved.
+    pub quiet: Duration,
+    /// Never return sooner.
+    pub min: Duration,
+    /// Never wait longer (an animation or a video never goes still).
+    pub cap: Duration,
+}
+
+impl Settle {
+    /// After a tap, a key or a scroll. Measured on a 16-core VM, Settings took 190-450 ms to start moving after a
+    /// tap: a screen that has not moved after a second is taken as one the action did not change.
+    pub const ACTION: Self = Self {
+        react: Duration::from_millis(1000),
+        quiet: Duration::from_millis(250),
+        min: Duration::ZERO,
+        cap: Duration::from_secs(3),
+    };
+    /// After a hardware button: SpringBoard took 490-545 ms to start going home.
+    pub const BUTTON: Self = Self {
+        react: Duration::from_millis(1200),
+        ..Self::ACTION
+    };
+    /// After an app was started (its launch animation is mostly over by then) or a URL opened (a page loads).
+    pub const LOAD: Self = Self {
+        react: Duration::from_millis(1000),
+        quiet: Duration::from_millis(400),
+        min: Duration::ZERO,
+        cap: Duration::from_secs(6),
+    };
+}
+
+/// What `Ring::settle` saw.
+#[derive(Clone, Copy, Debug)]
+pub struct Settled {
+    /// The screen moved after the mark.
+    pub changed: bool,
+    /// It went still (false: it was still moving at the cap).
+    pub quiet: bool,
+    pub waited: Duration,
+    /// When it first moved, after the settle began (None: it had moved already, or never did).
+    pub first_move: Option<Duration>,
+    /// Whether a frame was read at all (false: the phone is not drawing, so nothing is known of its screen).
+    pub seen: bool,
+}
+
+/// Whether two grids of the same frame size differ in more than `MOVED` of their pixels.
+fn moved(a: &[u32], b: &[u32]) -> bool {
+    if a.len() != b.len() {
+        return true; // a rotation or another screen size
+    }
+    if a.is_empty() {
+        return false;
+    }
+    let differs = |p: u32, q: u32| {
+        (0..3).any(|i| {
+            let (x, y) = ((p >> (8 * i)) & 0xff, (q >> (8 * i)) & 0xff);
+            (x as i32 - y as i32).abs() > CHANNEL
+        })
+    };
+    let n = a.iter().zip(b).filter(|(p, q)| differs(**p, **q)).count();
+    n as f64 > MOVED * a.len() as f64
+}
+
+/// Whether more than `FADE` of two grids differ at all: a fade, frame to frame, changes too little for `moved`.
+fn drifted(a: &[u32], b: &[u32]) -> bool {
+    let n = a
+        .iter()
+        .zip(b)
+        .filter(|(p, q)| (**p ^ **q) & 0x00ff_ffff != 0)
+        .count();
+    n as f64 > FADE * a.len() as f64
+}
+
 /// One frame copied out of the ring, rows packed to `width * 4` bytes.
 pub struct Frame {
     pub width: usize,
@@ -201,6 +290,130 @@ impl Ring {
         self.seq()
     }
 
+    /// A coarse grid of the newest frame (one pixel in `GRID` of each row and column), with its sequence: enough to
+    /// tell a screen that moved from one that only blinked a cursor, at a hundredth of a frame copy.
+    fn sample(&mut self) -> Option<(u64, Vec<u32>)> {
+        if !self.open() {
+            return None;
+        }
+        self.want();
+        let map = self.map.as_ref().unwrap();
+        let slots = Self::u32_at(map, 8) as usize;
+        let slot_bytes = Self::u32_at(map, 12) as usize;
+        for _ in 0..4 {
+            let latest = Self::u32_at(map, 40) as usize;
+            if latest >= slots {
+                return None;
+            }
+            let d = 64 + 32 * latest;
+            let sseq = Self::slot_seq(map, d);
+            let width = Self::u32_at(map, d + 16) as usize;
+            let height = Self::u32_at(map, d + 20) as usize;
+            let stride = Self::u32_at(map, d + 24) as usize;
+            let base = HEADER + latest * slot_bytes;
+            if sseq == 0
+                || width == 0
+                || stride < width * 4
+                || stride * height > slot_bytes
+                || base + stride * height > map.len()
+            {
+                continue;
+            }
+            let mut grid = Vec::with_capacity((width / GRID + 1) * (height / GRID + 1));
+            for y in (0..height).step_by(GRID) {
+                let row = base + y * stride;
+                for x in (0..width).step_by(GRID) {
+                    let p = row + x * 4;
+                    grid.push(u32::from_le_bytes(map[p..p + 4].try_into().unwrap()));
+                }
+            }
+            if Self::slot_seq(map, d) == sseq {
+                return Some((sseq, grid));
+            }
+        }
+        None
+    }
+
+    /// The screen before an action, for `settle` to compare with: frames are wanted from here on, and a present
+    /// simfb held while no one read is let through first, so the mark is the screen as it is now.
+    pub fn mark(&mut self) -> Option<Vec<u32>> {
+        let seq = self.seq();
+        if self.map.as_ref().is_some_and(Self::held) {
+            self.wait(seq, Duration::from_millis(250));
+        }
+        self.sample().map(|(_, g)| g)
+    }
+
+    /// Waits for the screen to settle after an action: until it has not moved for `quiet` (or, when it has not moved
+    /// at all, for `react`), never before `min` and never after `cap`. "Moved" means more than `MOVED` of the grid
+    /// changed, so a blinking cursor, the status bar's clock or a spinner does not keep it waiting. A fade, which
+    /// changes too little from one frame to the next, moves it once it has changed enough from where it was, and keeps
+    /// it waiting while each frame still differs from the last.
+    pub fn settle(&mut self, before: Option<&[u32]>, w: Settle) -> Settled {
+        let start = Instant::now();
+        let mut prev = self.sample();
+        let mut changed = matches!((before, &prev), (Some(b), Some((_, p))) if moved(b, p));
+        let mut last_move = changed.then_some(start);
+        let mut first_move = None;
+        // the screen as it was when it last moved, to add up changes too small to see from frame to frame
+        let mut anchor = before
+            .map(<[u32]>::to_vec)
+            .or_else(|| prev.as_ref().map(|(_, g)| g.clone()));
+        loop {
+            let now = start.elapsed();
+            if now >= w.cap {
+                return Settled {
+                    changed,
+                    quiet: false,
+                    waited: now,
+                    first_move,
+                    seen: prev.is_some(),
+                };
+            }
+            let still = last_move.map_or(now, |t| t.elapsed());
+            let left = if changed {
+                w.quiet.saturating_sub(still)
+            } else {
+                w.react.saturating_sub(now)
+            }
+            .max(w.min.saturating_sub(now));
+            if left.is_zero() {
+                return Settled {
+                    changed,
+                    // nothing read: not known to be still
+                    quiet: prev.is_some(),
+                    waited: now,
+                    first_move,
+                    seen: prev.is_some(),
+                };
+            }
+            let seen = prev.as_ref().map_or_else(|| self.seq(), |(s, _)| *s);
+            self.wait(seen, left.min(w.cap - now).max(Duration::from_millis(1)));
+            let cur = self.sample();
+            if let (Some((s0, a)), Some((s1, b))) = (&prev, &cur) {
+                if s0 != s1 && (moved(a, b) || anchor.as_deref().is_some_and(|g| moved(g, b))) {
+                    if !changed {
+                        first_move = Some(start.elapsed());
+                    }
+                    changed = true;
+                    last_move = Some(Instant::now());
+                    anchor = Some(b.clone());
+                } else if s0 != s1 && changed && drifted(a, b) {
+                    // still fading after it moved
+                    last_move = Some(Instant::now());
+                }
+            } else if prev.is_none() && cur.is_some() {
+                // the first frame of a phone that just started drawing
+                changed = true;
+                last_move = Some(Instant::now());
+                anchor = cur.as_ref().map(|(_, g)| g.clone());
+            }
+            if cur.is_some() {
+                prev = cur;
+            }
+        }
+    }
+
     /// The newest frame, or None (no ring yet, or it changed under every attempt).
     pub fn latest(&mut self) -> Option<Frame> {
         if !self.open() {
@@ -253,5 +466,219 @@ impl Ring {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    const W: usize = 64;
+    const H: usize = 64;
+
+    /// A ring as simfb lays it out (version 2: no `want_ns`), with two slots of W x H.
+    struct Fake {
+        path: PathBuf,
+        seq: u64,
+    }
+
+    impl Fake {
+        fn new(name: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("agent-sim-ring-{}-{name}", std::process::id()));
+            let slot = W * H * 4;
+            let mut buf = vec![0u8; HEADER + 2 * slot];
+            buf[..4].copy_from_slice(MAGIC);
+            buf[4..8].copy_from_slice(&2u32.to_le_bytes());
+            buf[8..12].copy_from_slice(&2u32.to_le_bytes());
+            buf[12..16].copy_from_slice(&(slot as u32).to_le_bytes());
+            std::fs::write(&path, buf).unwrap();
+            let mut f = Self { path, seq: 0 };
+            f.publish(0, 0);
+            f
+        }
+
+        /// Publishes a frame of one colour, with a `box_px` square of another in its corner.
+        fn publish(&mut self, colour: u8, box_px: usize) {
+            let slot = W * H * 4;
+            self.seq += 1;
+            let i = (self.seq % 2) as usize;
+            let mut px = vec![colour; slot];
+            // from (1, 1): a small box like a cursor mostly falls between the sampled pixels, as on a real screen
+            for y in 1..1 + box_px {
+                for x in 1..1 + box_px {
+                    let p = (y * W + x) * 4;
+                    px[p..p + 4].copy_from_slice(&[255 - colour; 4]);
+                }
+            }
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&self.path)
+                .unwrap();
+            f.write_all_at(&px, (HEADER + i * slot) as u64).unwrap();
+            let d = 64 + 32 * i;
+            let mut desc = [0u8; 32];
+            desc[..8].copy_from_slice(&self.seq.to_le_bytes());
+            desc[16..20].copy_from_slice(&(W as u32).to_le_bytes());
+            desc[20..24].copy_from_slice(&(H as u32).to_le_bytes());
+            desc[24..28].copy_from_slice(&((W * 4) as u32).to_le_bytes());
+            f.write_all_at(&desc, d as u64).unwrap();
+            f.write_all_at(&(i as u32).to_le_bytes(), 40).unwrap();
+            f.write_all_at(&self.seq.to_le_bytes(), 32).unwrap();
+            // wake readers on the sequence word, as simfb does
+            #[cfg(target_os = "linux")]
+            {
+                // SAFETY: the test owns the file; the map is only used for the word's address, and FUTEX_WAKE only
+                // uses that address, inside the live map.
+                #[allow(unsafe_code)]
+                unsafe {
+                    let map = memmap2::MmapMut::map_mut(&f).unwrap();
+                    libc::syscall(
+                        libc::SYS_futex,
+                        map.as_ptr().add(32),
+                        libc::FUTEX_WAKE,
+                        i32::MAX,
+                    );
+                }
+            }
+        }
+    }
+
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    const QUICK: Settle = Settle {
+        react: Duration::from_millis(150),
+        quiet: Duration::from_millis(150),
+        min: Duration::ZERO,
+        cap: Duration::from_millis(1500),
+    };
+
+    #[test]
+    fn small_changes_do_not_count_as_movement() {
+        let a: Vec<u32> = vec![0; 1000];
+        let mut b = a.clone();
+        b[..3].fill(0x00ff_ffff); // 0.3%: a cursor
+        assert!(!moved(&a, &b));
+        b[..10].fill(0x00ff_ffff); // 1%
+        assert!(moved(&a, &b));
+        let mut c = a.clone();
+        c.iter_mut().for_each(|p| *p = 0x0010_1010); // noise under CHANNEL everywhere
+        assert!(!moved(&a, &c));
+    }
+
+    #[test]
+    fn a_still_screen_settles_after_react() {
+        let fake = Fake::new("still");
+        let mut ring = Ring::new(&fake.path);
+        let before = ring.mark();
+        let s = ring.settle(before.as_deref(), QUICK);
+        assert!(s.quiet && !s.changed);
+        assert!(s.waited >= QUICK.react && s.waited < Duration::from_millis(600));
+    }
+
+    #[test]
+    fn waits_for_movement_to_stop() {
+        let mut fake = Fake::new("moving");
+        let mut ring = Ring::new(&fake.path);
+        let before = ring.mark();
+        // the screen moves for 400 ms in 50 ms steps, then stops
+        let path = fake.path.clone();
+        let t = std::thread::spawn(move || {
+            for i in 0..8u8 {
+                std::thread::sleep(Duration::from_millis(50));
+                fake.publish(if i % 2 == 0 { 200 } else { 40 }, 0);
+            }
+            fake
+        });
+        let s = ring.settle(before.as_deref(), QUICK);
+        let _fake = t.join().unwrap();
+        let _ = path;
+        assert!(s.quiet && s.changed);
+        assert!(s.waited >= Duration::from_millis(500), "{:?}", s.waited);
+        assert!(s.waited < Duration::from_millis(1200), "{:?}", s.waited);
+    }
+
+    #[test]
+    fn a_slow_fade_is_waited_out() {
+        let mut fake = Fake::new("fade");
+        let mut ring = Ring::new(&fake.path);
+        let before = ring.mark();
+        // 3 levels every 20 ms for 800 ms: no frame is far from the last, but the screen goes from black to grey
+        let t = std::thread::spawn(move || {
+            for i in 1..=40u8 {
+                std::thread::sleep(Duration::from_millis(20));
+                fake.publish(3 * i, 0);
+            }
+            fake
+        });
+        let s = ring.settle(
+            before.as_deref(),
+            Settle {
+                react: Duration::from_millis(400),
+                ..QUICK
+            },
+        );
+        let _fake = t.join().unwrap();
+        assert!(s.quiet && s.changed, "{s:?}");
+        assert!(s.waited >= Duration::from_millis(800), "{:?}", s.waited);
+    }
+
+    #[test]
+    fn no_frames_is_not_a_still_screen() {
+        let mut ring = Ring::new(&std::env::temp_dir().join("agent-sim-ring-none"));
+        let before = ring.mark();
+        let s = ring.settle(before.as_deref(), QUICK);
+        assert!(!s.quiet && !s.seen);
+    }
+
+    #[test]
+    fn an_endless_animation_stops_at_the_cap() {
+        let mut fake = Fake::new("endless");
+        let mut ring = Ring::new(&fake.path);
+        let before = ring.mark();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let t = std::thread::spawn(move || {
+            let mut i = 0u8;
+            while !stop2.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(40));
+                i = i.wrapping_add(97); // every frame, and every few frames, far from the last
+                fake.publish(i, 0);
+            }
+        });
+        let s = ring.settle(before.as_deref(), QUICK);
+        stop.store(true, Ordering::Relaxed);
+        t.join().unwrap();
+        assert!(!s.quiet && s.changed);
+        assert!(s.waited >= QUICK.cap);
+    }
+
+    #[test]
+    fn a_blinking_cursor_does_not_hold_it_up() {
+        let mut fake = Fake::new("cursor");
+        let mut ring = Ring::new(&fake.path);
+        let before = ring.mark();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let t = std::thread::spawn(move || {
+            let mut on = false;
+            while !stop2.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(40));
+                on = !on;
+                // a 2x2 box in a 64x64 frame
+                fake.publish(0, if on { 2 } else { 0 });
+            }
+        });
+        let s = ring.settle(before.as_deref(), QUICK);
+        stop.store(true, Ordering::Relaxed);
+        t.join().unwrap();
+        assert!(s.quiet && !s.changed, "{s:?}");
     }
 }

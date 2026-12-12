@@ -150,6 +150,30 @@ pub(crate) fn upright_bounds(scr: Screen, orientation: &str) -> (f64, f64) {
 
 /// The screen as a PNG, upright as the user sees it: turned with the phone, as Apple's Simulator turns its window.
 pub fn screenshot_png(dev: &Device) -> Result<Vec<u8>> {
+    Ok(screenshot_image(dev, Shot::default())?.bytes)
+}
+
+/// How to take a screenshot: full size as PNG by default.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Shot {
+    /// JPEG of this quality (1-100) instead of PNG.
+    pub jpeg: Option<u8>,
+    /// Image pixels per screen point (1: the image's coordinates are the points `tap` takes). At most the
+    /// framebuffer's own scale; None keeps it.
+    pub scale: Option<f64>,
+    /// Only this rectangle, as x, y, width, height in screen points.
+    pub region: Option<[f64; 4]>,
+}
+
+pub struct Image {
+    pub bytes: Vec<u8>,
+    pub mime: &'static str,
+    pub width: usize,
+    pub height: usize,
+}
+
+/// The screen, upright, as `shot` asks.
+pub fn screenshot_image(dev: &Device, shot: Shot) -> Result<Image> {
     let mut ring = Ring::new(&dev.ring_path()?);
     let frame = ring
         .latest()
@@ -159,14 +183,86 @@ pub fn screenshot_png(dev: &Device) -> Result<Vec<u8>> {
     for px in frame.bgra.chunks_exact(4) {
         rgb.extend_from_slice(&[px[2], px[1], px[0]]);
     }
-    let (rgb, w, h) = rotate(rgb, w, h, &current_orientation(dev));
-    let mut png_bytes = Vec::new();
-    let mut enc = png::Encoder::new(&mut png_bytes, w as u32, h as u32);
-    enc.set_color(png::ColorType::Rgb);
-    enc.set_depth(png::BitDepth::Eight);
-    enc.set_compression(png::Compression::Fast);
-    enc.write_header()?.write_image_data(&rgb)?;
-    Ok(png_bytes)
+    let orientation = current_orientation(dev);
+    let (mut rgb, mut w, mut h) = rotate(rgb, w, h, &orientation);
+    if shot.scale.is_some() || shot.region.is_some() {
+        // the framebuffer's pixels per point (2 on agent-sim's phones, which draw at 2x)
+        let (bw, _) = upright_bounds(Screen::of(dev)?, &orientation);
+        let fs = w as f64 / bw;
+        if let Some([x, y, rw, rh]) = shot.region {
+            let x0 = ((x * fs).round().max(0.0) as usize).min(w);
+            let y0 = ((y * fs).round().max(0.0) as usize).min(h);
+            let x1 = (((x + rw) * fs).round().max(0.0) as usize).min(w);
+            let y1 = (((y + rh) * fs).round().max(0.0) as usize).min(h);
+            if x1 <= x0 || y1 <= y0 {
+                bail!("the region {x},{y} {rw}x{rh} is outside the screen");
+            }
+            rgb = crop(&rgb, w, x0, y0, x1, y1);
+            (w, h) = (x1 - x0, y1 - y0);
+        }
+        if let Some(s) = shot.scale {
+            let k = (s / fs).clamp(0.05, 1.0);
+            let (ow, oh) = (
+                ((w as f64 * k).round() as usize).max(1),
+                ((h as f64 * k).round() as usize).max(1),
+            );
+            if (ow, oh) != (w, h) {
+                rgb = shrink(&rgb, w, h, ow, oh);
+                (w, h) = (ow, oh);
+            }
+        }
+    }
+    let (bytes, mime) = match shot.jpeg {
+        Some(q) => (crate::jpeg::encode_rgb(&rgb, w, h, q), "image/jpeg"),
+        None => {
+            let mut png_bytes = Vec::new();
+            let mut enc = png::Encoder::new(&mut png_bytes, w as u32, h as u32);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_compression(png::Compression::Fast);
+            enc.write_header()?.write_image_data(&rgb)?;
+            (png_bytes, "image/png")
+        }
+    };
+    Ok(Image {
+        bytes,
+        mime,
+        width: w,
+        height: h,
+    })
+}
+
+/// The rows y0..y1 and columns x0..x1 of an RGB image `w` pixels wide.
+fn crop(src: &[u8], w: usize, x0: usize, y0: usize, x1: usize, y1: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity((x1 - x0) * (y1 - y0) * 3);
+    for y in y0..y1 {
+        out.extend_from_slice(&src[(y * w + x0) * 3..(y * w + x1) * 3]);
+    }
+    out
+}
+
+/// An RGB image made smaller by averaging the source pixels each output pixel covers (text stays legible, where
+/// picking one pixel in N would break thin strokes).
+fn shrink(src: &[u8], w: usize, h: usize, ow: usize, oh: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ow * oh * 3);
+    for oy in 0..oh {
+        let (y0, y1) = (oy * h / oh, ((oy + 1) * h / oh).max(oy * h / oh + 1));
+        for ox in 0..ow {
+            let (x0, x1) = (ox * w / ow, ((ox + 1) * w / ow).max(ox * w / ow + 1));
+            let mut sum = [0u32; 3];
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let p = (y * w + x) * 3;
+                    for c in 0..3 {
+                        sum[c] += src[p + c] as u32;
+                    }
+                }
+            }
+            let n = ((y1 - y0) * (x1 - x0)) as u32;
+            out.extend(sum.map(|s| ((s + n / 2) / n) as u8));
+        }
+    }
+    out
 }
 
 /// Turns an RGB image so a landscape or upside-down screen reads upright.
@@ -205,11 +301,78 @@ fn rotate(src: Vec<u8>, w: usize, h: usize, orientation: &str) -> (Vec<u8>, usiz
     }
 }
 
-pub fn screenshot(dev: &Device, out: Option<PathBuf>) -> Result<String> {
+pub fn screenshot(
+    dev: &Device,
+    out: Option<PathBuf>,
+    scale: Option<f64>,
+    region: Option<[f64; 4]>,
+    quality: u8,
+) -> Result<String> {
     let out = out.unwrap_or_else(|| PathBuf::from("screenshot.png"));
-    std::fs::write(&out, screenshot_png(dev)?)
-        .with_context(|| format!("writing {}", out.display()))?;
-    Ok(out.display().to_string())
+    let jpeg = out
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"))
+        .then_some(quality.clamp(1, 100));
+    let img = screenshot_image(
+        dev,
+        Shot {
+            jpeg,
+            scale,
+            region,
+        },
+    )?;
+    std::fs::write(&out, img.bytes).with_context(|| format!("writing {}", out.display()))?;
+    Ok(format!("{} ({}x{})", out.display(), img.width, img.height))
+}
+
+/// `X,Y,W,H` in screen points.
+pub fn parse_region(s: &str) -> Result<[f64; 4]> {
+    let v: Vec<f64> = s
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|p| !p.is_empty())
+        .map(|p| p.parse::<f64>())
+        .collect::<Result<_, _>>()
+        .with_context(|| format!("a region is X,Y,W,H in screen points (got {s:?})"))?;
+    match v[..] {
+        [x, y, w, h] if w > 0.0 && h > 0.0 => Ok([x, y, w, h]),
+        _ => bail!("a region is X,Y,W,H in screen points, with W and H above 0 (got {s:?})"),
+    }
+}
+
+/// Waits until the screen stops changing, up to `timeout`.
+pub fn wait_still(dev: &Device, timeout: Duration) -> Result<String> {
+    let mut ring = Ring::new(&dev.ring_path()?);
+    let before = ring.mark();
+    let s = ring.settle(
+        before.as_deref(),
+        crate::ring::Settle {
+            quiet: Duration::from_millis(400),
+            cap: timeout,
+            ..crate::ring::Settle::ACTION
+        },
+    );
+    if !s.seen {
+        bail!("the phone is not drawing (no frames to read): is it running?");
+    }
+    Ok(if s.quiet {
+        match s.first_move {
+            Some(m) => format!(
+                "the screen is still (it moved after {:.1} s, and stopped by {:.1} s)",
+                m.as_secs_f64(),
+                s.waited.as_secs_f64()
+            ),
+            None => format!(
+                "the screen is still (after {:.1} s)",
+                s.waited.as_secs_f64()
+            ),
+        }
+    } else {
+        bail!(
+            "the screen was still changing after {:.0} s (an animation or a video?)",
+            timeout.as_secs_f64()
+        )
+    })
 }
 
 pub fn snapshot(dev: &Device, json: bool) -> Result<String> {
@@ -251,7 +414,7 @@ fn point_role(
         )),
         [r] if r.starts_with('@') => {
             let (e, orient) = ax::resolve_with_orientation(dev, r)?;
-            let (x, y) = e.center();
+            let (x, y) = e.tap_point();
             Ok((x, y, describe(&e), e.role.clone(), orient))
         }
         [] => bail!("tap what? an element (@e3), a point (x y) or text"),
@@ -262,7 +425,7 @@ fn point_role(
             loop {
                 let s = ax::snapshot(dev)?;
                 if let Some(e) = ax::find(&s, &text) {
-                    let (x, y) = e.center();
+                    let (x, y) = e.tap_point();
                     return Ok((x, y, describe(e), e.role.clone(), s.orientation));
                 }
                 if start.elapsed() > Duration::from_secs(3) {
@@ -291,7 +454,8 @@ pub fn tap(dev: &Device, target: &[String], hold_ms: u64) -> Result<String> {
     let orient = orient.unwrap_or_else(|| input_orientation(dev));
     let (u, v) = upright_to_panel(scr, x, y, &orient);
     let mut h = hid(dev);
-    h.touch("down", u, v)?;
+    // a tap is never a system gesture, even on an element at the screen's edge (a tab bar, a bottom button)
+    h.touch_edge("down", u, v, "none")?;
     std::thread::sleep(Duration::from_millis(hold_ms.max(80)));
     h.touch("up", u, v)?;
     if role == "textfield" {
