@@ -19,9 +19,12 @@ Every command takes `--device NAME` (default `p`, or `$AGENT_SIM_DEVICE`).
 4. Act:
    - `agent-sim tap @e4` (reference from the last snapshot), `agent-sim tap "Sign in"` (text), `agent-sim tap 201 640`
      (screen points)
-   - `agent-sim type "me@example.com"`: tap the field first; `\n` presses Return
+   - `agent-sim type "me@example.com" --into "Email"`: into that field (its label, placeholder or `@e3`), the way
+     the app's own input does it, which is quicker and does not depend on the keyboard; `--replace` replaces what it
+     holds. Without `--into`, tap the field first; `\n` presses Return
+   - `agent-sim key return` (or `tab`, `escape`, `backspace`, an arrow, a character); `--down`/`--up` hold a key
    - `agent-sim scroll down` (shows what is below), `agent-sim swipe x1 y1 x2 y2`
-   - `agent-sim press home`
+   - `agent-sim press home` (`--ms 800` holds it)
    - `agent-sim open https://example.com` or a deep link
 5. `agent-sim wait "Welcome" --timeout 20` instead of sleeping; `--gone` waits for something to disappear, and
    `agent-sim wait` with no text waits until the screen stops moving (an animation, a page loading).

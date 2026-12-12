@@ -255,7 +255,12 @@ pub fn phone_command(device: &str, command: &Command) -> Result<String> {
             }
             format!("tapped {what}")
         }
-        Command::Type { text, .. } => {
+        Command::Type { text, into, .. } => {
+            if into.is_some() {
+                bail!(
+                    "--into is for x86Sim phones; on a Mac's Simulator, tap the field, then type"
+                );
+            }
             t.ad(&format!("type {}", q(&text.replace("\\n", "\n"))))?;
             format!("typed {} characters", text.chars().count())
         }
@@ -267,7 +272,7 @@ pub fn phone_command(device: &str, command: &Command) -> Result<String> {
             t.ad(&format!("scroll {direction}"))?;
             format!("scrolled {direction}")
         }
-        Command::Press { button } => match button.as_str() {
+        Command::Press { button, .. } => match button.as_str() {
             "home" => {
                 t.ad("home")?;
                 "pressed home".into()
