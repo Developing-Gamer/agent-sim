@@ -76,7 +76,27 @@ export DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTI
 WATCH_UNIT=agent-sim-watch-$DEVICE
 HEALING=$DIR/.agent-sim-healing
 
+# The phone's cgroup directory (its unit's), when it runs
+cgroup_dir() {
+	local cg
+	cg=$(systemctl --user show -p ControlGroup --value "$UNIT" 2>/dev/null) || return 1
+	[ -n "$cg" ] && [ -e "/sys/fs/cgroup$cg/cgroup.freeze" ] && echo "/sys/fs/cgroup$cg"
+}
+# Whether the phone is paused (`freeze`): its processes are stopped by the kernel and use no CPU
+frozen() {
+	local cg
+	cg=$(cgroup_dir) || return 1
+	grep -q '^frozen 1' "$cg/cgroup.events" 2>/dev/null
+}
+thaw_phone() {
+	local cg
+	cg=$(cgroup_dir) || return 0
+	echo 0 >"$cg/cgroup.freeze" 2>/dev/null || true
+}
+
 stop_phone() {
+	# a paused phone's processes could not take the stop signal
+	thaw_phone
 	# a restart by the watchdog itself (AGENT_SIM_IN_WATCH) keeps the watchdog running
 	[ -n "${AGENT_SIM_IN_WATCH:-}" ] || systemctl --user stop "$WATCH_UNIT" 2>/dev/null || true
 	systemctl --user reset-failed "$WATCH_UNIT" 2>/dev/null || true
@@ -449,6 +469,11 @@ watch)
 	bad=0
 	while systemctl --user is-active --quiet "$UNIT"; do
 		sleep "$every"
+		# a paused phone (`freeze`) is not a hung one
+		if frozen; then
+			bad=0
+			continue
+		fi
 		if touch_served; then
 			booted=1
 			bad=0
@@ -530,8 +555,27 @@ stop)
 status)
 	systemctl --user is-active "$UNIT" || true
 	;;
+freeze)
+	# Pause the phone: the kernel stops its processes (cgroup v2's freezer) in about 30 ms, and it uses no CPU until
+	# `thaw` (an idle phone at its home screen uses about a tenth of a core). Frames, touches and snapshots wait for
+	# the thaw; agent-sim thaws a phone a command names. Its memory stays (and KSM still merges it).
+	cg=$(cgroup_dir) || { echo "phone.sh: $DEVICE is not running" >&2; exit 1; }
+	echo 1 >"$cg/cgroup.freeze"
+	for _ in $(seq 100); do
+		frozen && exit 0
+		sleep 0.05
+	done
+	echo "phone.sh: $DEVICE did not pause in 5 s" >&2
+	exit 1
+	;;
+thaw)
+	thaw_phone
+	;;
+frozen)
+	frozen
+	;;
 *)
-	echo "usage: phone.sh start|wait|stop|status|watch [DEVICE]" >&2
+	echo "usage: phone.sh start|wait|stop|status|freeze|thaw|frozen|watch [DEVICE]" >&2
 	exit 2
 	;;
 esac

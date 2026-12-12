@@ -256,13 +256,13 @@ impl Runner for X86Runner {
 
     fn replace(&self, dead: &str) -> Result<String> {
         if self.from_pool
-            && let Ok(next) = pool(&["take"])
+            && let Ok(next) = pool(&["take", "--pid", &std::process::id().to_string()])
         {
             self.held.lock().unwrap().push(next.clone());
             let mut held = self.held.lock().unwrap();
             if let Some(i) = held.iter().position(|h| h == dead) {
                 held.remove(i);
-                // given back: the pool restarts it in the background for the next taker
+                // given back: the pool makes it anew in the background for the next taker
                 let _ = pool(&["release", dead]);
             }
             drop(held);
@@ -293,7 +293,7 @@ fn acquire(ci: &Ci, default: &str) -> Result<(Vec<String>, bool)> {
     }
     let mut got = Vec::new();
     while got.len() < ci.shards {
-        match pool(&["take"]) {
+        match pool(&["take", "--pid", &std::process::id().to_string()]) {
             Ok(p) => got.push(p),
             Err(_) => break,
         }
