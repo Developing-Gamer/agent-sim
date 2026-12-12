@@ -60,16 +60,29 @@ x86sim() {
 	fi
 	echo "$root/x86sim-$v/AppRun"
 }
-# which preparation of the base phone a copy comes from (setup run again makes another)
-base_id() { stat -c %Y "$DATA/var/device-a64-base-pool/.agent-sim-granted" 2>/dev/null || echo none; }
+# Which preparation of the base phone a copy comes from: setup run again changes its settings files (the model...),
+# its markers or its data. Data files by name and size: a stop rewrites a few of them, the same, at a new time.
+base_id() {
+	local b=$DATA/var/device-a64-base-pool
+	[ -d "$b" ] || { echo none; return; }
+	{
+		(cd "$b" && find . -path ./data -prune -o -type f ! -name '*.lock' ! -name '.agent-sim-*' -print | sort |
+			xargs -r -d '\n' sha1sum)
+		find "$b" -maxdepth 1 -name '.agent-sim-*' -printf '%P %T@\n' | sort
+		find "$b/data" -printf '%P %s\n' | sort
+	} | sha1sum | cut -c1-40
+}
+# phone $1 is as kept, as of a second before now: what changes after it shows in its files' ctime (find -cnewer)
+mark_restored() { touch -d "@$(($(date +%s) - 1))" "$CLEAN/$1.restored"; }
 # Keep phone $1 (off) as it is now, for a release to put back
 keep_clean() {
 	local d=$1
 	[ "${AGENT_SIM_POOL_KEEP_CLEAN:-1}" = 1 ] || return 0
 	mkdir -p "$CLEAN"
-	rm -rf "${CLEAN:?}/$d" "$CLEAN/$d.base" "$CLEAN/$d.part"
+	rm -rf "${CLEAN:?}/$d" "$CLEAN/$d.base" "$CLEAN/$d.part" "$CLEAN/$d.restored"
 	if cp -a --reflink=auto "$DATA/var/device-a64-$d" "$CLEAN/$d.part" && mv "$CLEAN/$d.part" "$CLEAN/$d"; then
 		base_id >"$CLEAN/$d.base"
+		mark_restored "$d"
 	else
 		rm -rf "$CLEAN/$d.part"
 		echo "pool.sh: could not keep a clean copy of $d; its releases copy the base phone again" >&2
@@ -92,12 +105,16 @@ keep_booted() {
 restore_clean() {
 	local d=$1 dev=$DATA/var/device-a64-$1
 	[ -d "$CLEAN/$d" ] && [ "$(cat "$CLEAN/$d.base" 2>/dev/null)" = "$(base_id)" ] || return 1
-	if command -v rsync >/dev/null; then
-		# only what the phone's run changed: a few hundred files of its 4000
-		mkdir -p "$dev" && rsync -aHAX --delete "$CLEAN/$d/" "$dev/"
+	if command -v rsync >/dev/null && [ -d "$dev" ] && [ -e "$CLEAN/$d.restored" ]; then
+		# only what the phone's run changed (a few hundred files of its 4000): rsync copies what differs in size or time,
+		# and what was written since it was last put back is removed first, so a file changed at the same size and
+		# given back its time is copied too
+		find "$dev" -cnewer "$CLEAN/$d.restored" ! -type d -delete &&
+			rsync -aHAX --delete "$CLEAN/$d/" "$dev/" || return 1
 	else
-		rm -rf "$dev" && cp -a --reflink=auto "$CLEAN/$d" "$dev"
+		rm -rf "$dev" && cp -a --reflink=auto "$CLEAN/$d" "$dev" || return 1
 	fi
+	mark_restored "$d"
 }
 # Phone $1, made as a copy of the base phone (prepared first, once)
 clone_phone() {
@@ -109,9 +126,12 @@ clone_phone() {
 			{ echo "pool.sh: preparing the base phone failed; see $HELD/$base.setup.log" >&2; exit 1; }
 	fi
 	if [ ! -d "$DATA/var/device-a64-$d" ]; then
-		"$HERE/phone.sh" stop "$base" >/dev/null 2>&1 || true
-		(cd "$DATA" && "$x" x86sim clone "$base" "$d" >/dev/null) ||
-			{ echo "pool.sh: cloning $base to $d failed" >&2; exit 1; }
+		# one copy at a time: x86Sim refuses to clone the base phone while another clone of it runs (two releases)
+		(
+			flock 9
+			"$HERE/phone.sh" stop "$base" >/dev/null 2>&1 || true
+			cd "$DATA" && "$x" x86sim clone "$base" "$d" >/dev/null
+		) 9>"$HELD/$base.lock" || { echo "pool.sh: cloning $base to $d failed" >&2; exit 1; }
 		made=1
 	fi
 	# what setup-vm.sh records about a prepared phone
