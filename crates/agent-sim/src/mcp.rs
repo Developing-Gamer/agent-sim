@@ -389,7 +389,7 @@ fn then_snapshot(
         }
     }
     let mut out = done;
-    if let Some(s) = settled.filter(|s| !s.quiet) {
+    if let Some(s) = settled.filter(|s| s.seen && !s.quiet) {
         out.push_str(&format!(
             "\n(the screen was still changing after {:.1} s: an animation or a video; snapshot again to see it later)",
             s.waited.as_secs_f64()

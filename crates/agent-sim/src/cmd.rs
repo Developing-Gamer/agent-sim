@@ -352,6 +352,9 @@ pub fn wait_still(dev: &Device, timeout: Duration) -> Result<String> {
             ..crate::ring::Settle::ACTION
         },
     );
+    if !s.seen {
+        bail!("the phone is not drawing (no frames to read): is it running?");
+    }
     Ok(if s.quiet {
         match s.first_move {
             Some(m) => format!(

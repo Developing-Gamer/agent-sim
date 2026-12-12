@@ -81,6 +81,8 @@ pub struct Settled {
     pub waited: Duration,
     /// When it first moved, after the settle began (None: it had moved already, or never did).
     pub first_move: Option<Duration>,
+    /// Whether a frame was read at all (false: the phone is not drawing, so nothing is known of its screen).
+    pub seen: bool,
 }
 
 /// Whether two grids of the same frame size differ in more than `MOVED` of their pixels.
@@ -98,6 +100,16 @@ fn moved(a: &[u32], b: &[u32]) -> bool {
         })
     };
     let n = a.iter().zip(b).filter(|(p, q)| differs(**p, **q)).count();
+    n as f64 > MOVED * a.len() as f64
+}
+
+/// Whether more than `MOVED` of two grids differ at all: a fade, frame to frame, changes too little for `moved`.
+fn drifted(a: &[u32], b: &[u32]) -> bool {
+    let n = a
+        .iter()
+        .zip(b)
+        .filter(|(p, q)| (**p ^ **q) & 0x00ff_ffff != 0)
+        .count();
     n as f64 > MOVED * a.len() as f64
 }
 
@@ -331,13 +343,19 @@ impl Ring {
 
     /// Waits for the screen to settle after an action: until it has not moved for `quiet` (or, when it has not moved
     /// at all, for `react`), never before `min` and never after `cap`. "Moved" means more than `MOVED` of the grid
-    /// changed, so a blinking cursor, the status bar's clock or a spinner does not keep it waiting.
+    /// changed, so a blinking cursor, the status bar's clock or a spinner does not keep it waiting. A fade, which
+    /// changes too little from one frame to the next, moves it once it has changed enough from where it was, and keeps
+    /// it waiting while each frame still differs from the last.
     pub fn settle(&mut self, before: Option<&[u32]>, w: Settle) -> Settled {
         let start = Instant::now();
         let mut prev = self.sample();
         let mut changed = matches!((before, &prev), (Some(b), Some((_, p))) if moved(b, p));
         let mut last_move = changed.then_some(start);
         let mut first_move = None;
+        // the screen as it was when it last moved, to add up changes too small to see from frame to frame
+        let mut anchor = before
+            .map(<[u32]>::to_vec)
+            .or_else(|| prev.as_ref().map(|(_, g)| g.clone()));
         loop {
             let now = start.elapsed();
             if now >= w.cap {
@@ -346,6 +364,7 @@ impl Ring {
                     quiet: false,
                     waited: now,
                     first_move,
+                    seen: prev.is_some(),
                 };
             }
             let still = last_move.map_or(now, |t| t.elapsed());
@@ -358,26 +377,33 @@ impl Ring {
             if left.is_zero() {
                 return Settled {
                     changed,
-                    quiet: true,
+                    // nothing read: not known to be still
+                    quiet: prev.is_some(),
                     waited: now,
                     first_move,
+                    seen: prev.is_some(),
                 };
             }
             let seen = prev.as_ref().map_or_else(|| self.seq(), |(s, _)| *s);
             self.wait(seen, left.min(w.cap - now).max(Duration::from_millis(1)));
             let cur = self.sample();
             if let (Some((s0, a)), Some((s1, b))) = (&prev, &cur) {
-                if s0 != s1 && moved(a, b) {
+                if s0 != s1 && (moved(a, b) || anchor.as_deref().is_some_and(|g| moved(g, b))) {
                     if !changed {
                         first_move = Some(start.elapsed());
                     }
                     changed = true;
+                    last_move = Some(Instant::now());
+                    anchor = Some(b.clone());
+                } else if s0 != s1 && changed && drifted(a, b) {
+                    // still fading after it moved
                     last_move = Some(Instant::now());
                 }
             } else if prev.is_none() && cur.is_some() {
                 // the first frame of a phone that just started drawing
                 changed = true;
                 last_move = Some(Instant::now());
+                anchor = cur.as_ref().map(|(_, g)| g.clone());
             }
             if cur.is_some() {
                 prev = cur;
@@ -574,6 +600,39 @@ mod tests {
         assert!(s.quiet && s.changed);
         assert!(s.waited >= Duration::from_millis(500), "{:?}", s.waited);
         assert!(s.waited < Duration::from_millis(1200), "{:?}", s.waited);
+    }
+
+    #[test]
+    fn a_slow_fade_is_waited_out() {
+        let mut fake = Fake::new("fade");
+        let mut ring = Ring::new(&fake.path);
+        let before = ring.mark();
+        // 3 levels every 20 ms for 800 ms: no frame is far from the last, but the screen goes from black to grey
+        let t = std::thread::spawn(move || {
+            for i in 1..=40u8 {
+                std::thread::sleep(Duration::from_millis(20));
+                fake.publish(3 * i, 0);
+            }
+            fake
+        });
+        let s = ring.settle(
+            before.as_deref(),
+            Settle {
+                react: Duration::from_millis(400),
+                ..QUICK
+            },
+        );
+        let _fake = t.join().unwrap();
+        assert!(s.quiet && s.changed, "{s:?}");
+        assert!(s.waited >= Duration::from_millis(800), "{:?}", s.waited);
+    }
+
+    #[test]
+    fn no_frames_is_not_a_still_screen() {
+        let mut ring = Ring::new(&std::env::temp_dir().join("agent-sim-ring-none"));
+        let before = ring.mark();
+        let s = ring.settle(before.as_deref(), QUICK);
+        assert!(!s.quiet && !s.seen);
     }
 
     #[test]
