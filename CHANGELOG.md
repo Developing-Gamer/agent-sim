@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- x86Sim fixes (`patches/x86sim`, built by setup): x86Sim 0.13.1's translator on 0.8.1 (faster translated code, a
+  thread dying while suspended no longer hangs, more instructions), 14 of x86Sim's later darlingserver fixes (a call
+  or thread that throws ends its process instead of the whole phone, kqueue races, a dying thread's suspend), and a
+  boot race in x86Sim's boot script. Run `agent-sim setup` again to build them; the pre-translated image is rebuilt
+  for the new translator.
 - `press unlock` (CLI and MCP) wakes and opens a locked phone: Home, then a swipe up from the bottom edge (0.5-0.6 s);
   on an unlocked phone it says so.
 - `env --language` on a running phone waits for SpringBoard to restart for the new language (about 15 s on the test
