@@ -449,6 +449,68 @@ fn then_snapshot(
 
 /// Runs `steps` in order with one snapshot at the end. Every step is checked against the tools' schemas first, so a
 /// typo does not leave the phone half way through.
+/// Whether `v` fits the JSON schema `p` (type, enum, bounds, items): a batch checks its steps with it before any runs.
+fn fits(p: &Value, v: &Value) -> std::result::Result<(), String> {
+    let ty = p["type"].as_str().unwrap_or("");
+    let ok = match ty {
+        "string" => v.is_string(),
+        "number" => v.is_number(),
+        "integer" => v.as_f64().is_some_and(|f| f.fract() == 0.0),
+        "boolean" => v.is_boolean(),
+        "array" => v.is_array(),
+        "object" => v.is_object(),
+        _ => true,
+    };
+    if !ok {
+        return Err(format!(
+            "must be a{} {ty} (got {v})",
+            if ty == "integer" || ty == "array" || ty == "object" {
+                "n"
+            } else {
+                ""
+            }
+        ));
+    }
+    if let Some(choices) = p["enum"].as_array() {
+        if !choices.contains(v) {
+            return Err(format!(
+                "must be one of {} (got {v})",
+                Value::Array(choices.clone())
+            ));
+        }
+    }
+    if let Some(f) = v.as_f64() {
+        if p["minimum"].as_f64().is_some_and(|m| f < m)
+            || p["maximum"].as_f64().is_some_and(|m| f > m)
+        {
+            return Err(format!("is out of range (got {v})"));
+        }
+    }
+    if let Some(items) = v.as_array() {
+        if p["minItems"]
+            .as_u64()
+            .is_some_and(|m| (items.len() as u64) < m)
+            || p["maxItems"]
+                .as_u64()
+                .is_some_and(|m| (items.len() as u64) > m)
+        {
+            return Err(format!(
+                "has the wrong number of items (got {})",
+                items.len()
+            ));
+        }
+        for item in items {
+            fits(&p["items"], item).map_err(|e| format!("item {e}"))?;
+        }
+    }
+    if let (Some(o), Some(extra)) = (v.as_object(), p.get("additionalProperties")) {
+        for item in o.values() {
+            fits(extra, item).map_err(|e| format!("value {e}"))?;
+        }
+    }
+    Ok(())
+}
+
 fn batch(sess: &mut Session, dev_name: &str, args: &Value) -> Result<Value> {
     let steps = args
         .get("steps")
@@ -484,6 +546,13 @@ fn batch(sess: &mut Session, dev_name: &str, args: &Value) -> Result<Value> {
         {
             if !obj.contains_key(req) {
                 bail!("step {n} ({name}): missing argument {req}");
+            }
+        }
+        if let Some(props) = schema["inputSchema"]["properties"].as_object() {
+            for (k, v) in obj.iter() {
+                if let Some(p) = props.get(k) {
+                    fits(p, v).map_err(|e| anyhow::anyhow!("step {n} ({name}): {k} {e}"))?;
+                }
             }
         }
         obj.entry("device")
@@ -962,6 +1031,16 @@ mod tests {
         assert!(e.contains("step 2") && e.contains("tapp"), "{e}");
         let e = err(json!([{"tool": "tap", "args": {}}]));
         assert!(e.contains("missing argument target"), "{e}");
+        let e = err(
+            json!([{"tool": "press", "args": {"button": "home"}}, {"tool": "type", "args": {"text": 42}}]),
+        );
+        assert!(e.contains("step 2 (type): text must be a string"), "{e}");
+        let e = err(json!([{"tool": "scroll", "args": {"direction": "sideways"}}]));
+        assert!(e.contains("direction must be one of"), "{e}");
+        let e = err(json!([{"tool": "screenshot", "args": {"region": [1, 2, 3]}}]));
+        assert!(e.contains("region has the wrong number"), "{e}");
+        let e = err(json!([{"tool": "press", "args": {"button": "home", "ms": "long"}}]));
+        assert!(e.contains("ms must be an integer"), "{e}");
         let e = err(json!([{"tool": "batch", "args": {"steps": []}}]));
         assert!(e.contains("cannot hold a batch"), "{e}");
         assert!(batch(&mut sess, "nophone", &json!({"steps": []})).is_err());

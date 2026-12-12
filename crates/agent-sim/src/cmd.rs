@@ -629,6 +629,14 @@ fn type_keys(dev: &Device, text: &str) -> Result<()> {
 /// Types into the field that has focus. The app inserts the text as the software keyboard does, which every field
 /// takes (web fields lost most hardware key events), and sends `\n` as a HID Return key so single-line fields submit;
 /// with no field in focus, or `keys`, it goes as key presses.
+/// "1 character", "9 characters".
+fn characters(text: &str) -> String {
+    match text.chars().count() {
+        1 => "1 character".into(),
+        n => format!("{n} characters"),
+    }
+}
+
 pub fn type_text(dev: &Device, text: &str, keys: bool) -> Result<String> {
     if !keys {
         let steps = type_steps(text);
@@ -654,15 +662,12 @@ pub fn type_text(dev: &Device, text: &str, keys: bool) -> Result<String> {
                 }
             }
             if !fallback {
-                return Ok(format!("typed {} characters", text.chars().count()));
+                return Ok(format!("typed {}", characters(text)));
             }
         }
     }
     type_keys(dev, text)?;
-    Ok(format!(
-        "typed {} characters as key presses",
-        text.chars().count()
-    ))
+    Ok(format!("typed {} as key presses", characters(text)))
 }
 
 /// Asks the app in front to insert `text` into its focused field; false when it has none (or does not answer).
@@ -684,10 +689,7 @@ pub fn fill(dev: &Device, target: &[String], text: &str, replace: bool) -> Resul
     )?;
     if let Some(a) = answer.as_deref().and_then(|a| a.strip_prefix("ok ")) {
         let class = a.split_whitespace().next().unwrap_or("field");
-        return Ok(format!(
-            "typed {} characters into {what} ({class})",
-            text.chars().count()
-        ));
+        return Ok(format!("typed {} into {what} ({class})", characters(text)));
     }
     // a web page's field, or a field the app does not answer for (SpringBoard's, an app that is busy): tap it, then
     // type; anything else is not a field

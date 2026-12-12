@@ -265,11 +265,12 @@ impl Hid {
     /// simhid sleeps on the first key command of a session for up to SIMHID_KB_TOUCH_GUARD_MS (1000 ms) after a touch
     /// lift or SIMHID_KB_FIRST_SETTLE_MS (800 ms) on first attach. Lines sent while it sleeps queue in the socket and
     /// then drain back-to-back in <1 ms, scrambling Shift, dropping trailing keys and making a held key a zero-length
-    /// press. A harmless Shift release goes first, and its settle is waited out.
+    /// press. A harmless release of F24, a key nothing holds, goes first (not of a modifier, which an earlier
+    /// `key shift --down` may be holding), and its settle is waited out.
     fn warm_keys(&mut self) -> Result<()> {
         const WARMUP_SETTLE: Duration = Duration::from_millis(1050);
         if !self.kb_warmed {
-            self.send("key up 225")?;
+            self.send("key up 115")?;
             std::thread::sleep(WARMUP_SETTLE);
             self.kb_warmed = true;
         }
