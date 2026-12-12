@@ -41,6 +41,8 @@ phones() {
 	{
 		for d in "$DATA"/var/device-a64-pool*; do [ -d "$d" ] && echo "${d##*/device-a64-}"; done
 		for r in "$HELD"/pool*.releasing; do [ -e "$r" ] && basename "$r" .releasing; done
+		# and one held whose directory is gone (a release that failed: status shows it broken, down clears it)
+		for h in "$HELD"/pool*.held; do [ -d "$h" ] && basename "$h" .held; done
 	} | sort -uV
 }
 # x86Sim's launcher, as phone.sh finds it
@@ -80,11 +82,16 @@ alive() { [ "$1" -gt 0 ] && [ -d "/proc/$1" ]; }
 
 # Give phone $1 back (held, so no one takes it meanwhile): made anew from the base phone and booted ($2 = keep: only
 # restarted), paused, then freed. In the background; `down` ends it through the .releasing file.
+# Returns 1 when another release of it is under way: claiming the release is an atomic mkdir, so an explicit release
+# and the reclaims of several takers and status calls never run two at once.
 release_phone() {
 	local d=$1 how=${2:-reset}
 	[ -e "$DATA/var/device-a64-base-pool/.agent-sim-granted" ] || how=keep # phones made by setup-vm.sh one by one
+	mkdir "$HELD/$d.held/releasing" 2>/dev/null || return 1
 	rm -f "$HELD/$d.held/lease"
 	(
+		# its own pid, for `down` to end it (written here: a release that fails at once is done before $! is read)
+		echo "$BASHPID" >"$HELD/$d.releasing"
 		echo "$(date -Is) releasing $d ($how)"
 		if [ "$how" = reset ]; then
 			"$HERE/phone.sh" stop "$d" >/dev/null 2>&1 || true
@@ -94,15 +101,15 @@ release_phone() {
 		if ! { [ -d "$DATA/var/device-a64-$d" ] || (clone_phone "$d"); } ||
 			! { "$HERE/phone.sh" start "$d" && TIMEOUT=900 "$HERE/phone.sh" wait "$d"; }; then
 			echo "$(date -Is) $d: could not be made anew or booted" | tee "$HELD/$d.held/broken"
+			rmdir "$HELD/$d.held/releasing"
 			rm -f "$HELD/$d.releasing"
 			exit 1
 		fi
 		pause "$d"
 		rm -f "$HELD/$d.releasing"
-		rmdir "$HELD/$d.held"
+		rm -rf "$HELD/$d.held"
 		echo "$(date -Is) $d is free"
 	) >>"$HELD/$d.release.log" 2>&1 </dev/null &
-	echo $! >"$HELD/$d.releasing"
 	disown
 }
 
@@ -113,8 +120,8 @@ reclaim() {
 		[ -f "$HELD/$d.held/lease" ] || continue
 		read -r pid end _ <"$HELD/$d.held/lease" || continue
 		if { [ "$pid" -gt 0 ] && ! alive "$pid"; } || { [ "$end" -gt 0 ] && [ "$(now)" -ge "$end" ]; }; then
-			echo "pool.sh: $d: its hold ended ($([ "$pid" -gt 0 ] && ! alive "$pid" && echo "process $pid exited" || echo "lease ran out")); releasing it" >&2
-			release_phone "$d"
+			release_phone "$d" &&
+				echo "pool.sh: $d: its hold ended ($([ "$pid" -gt 0 ] && ! alive "$pid" && echo "process $pid exited" || echo "lease ran out")); releasing it" >&2
 		fi
 	done
 }
@@ -213,8 +220,8 @@ renew)
 release)
 	d=${2:?usage: pool.sh release NAME [--keep]}
 	[ -d "$HELD/$d.held" ] || { echo "pool.sh: $d is not held" >&2; exit 1; }
-	[ -e "$HELD/$d.releasing" ] && { echo "pool.sh: $d is being released already" >&2; exit 1; }
-	release_phone "$d" "$([ "${3:-}" = --keep ] && echo keep || echo reset)"
+	release_phone "$d" "$([ "${3:-}" = --keep ] && echo keep || echo reset)" ||
+		{ echo "pool.sh: $d is being released already" >&2; exit 1; }
 	;;
 status)
 	reclaim
@@ -242,8 +249,7 @@ down)
 		if pid=$(cat "$HELD/$d.releasing" 2>/dev/null); then pkill -P "$pid" 2>/dev/null; kill "$pid" 2>/dev/null; fi
 		rm -f "$HELD/$d.releasing"
 		"$HERE/phone.sh" stop "$d" 2>/dev/null || true
-		rm -f "$HELD/$d.held/lease" "$HELD/$d.held/broken"
-		rmdir "$HELD/$d.held" 2>/dev/null || true
+		rm -rf "$HELD/$d.held"
 	done
 	;;
 *)
