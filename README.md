@@ -65,8 +65,9 @@ An agent on another machine (your laptop) runs the same server over SSH; MCP's s
 claude mcp add agent-sim -- ssh my-linux-vm agent-sim mcp
 ```
 
-The tools are `snapshot`, `tap`, `type`, `scroll`, `swipe`, `press`, `launch`, `terminate`, `install`,
-`uninstall`, `apps`, `open_url`, `wait_for`, `screenshot` and `boot`. Actions answer with the screen that follows
+The tools are `snapshot`, `tap`, `type`, `key`, `scroll`, `swipe`, `press`, `launch`, `terminate`, `install`,
+`uninstall`, `apps`, `open_url`, `wait`, `wait_for`, `screenshot`, `boot` and `batch`, which runs several steps in one
+call and answers with one snapshot at the end. Actions answer with the screen that follows
 once it stops moving (read from the frames, not a fixed sleep), so an agent sees the result of each step without
 asking again, and a step that changed nothing says so in one line. `screenshot` is a JPEG at one pixel per screen
 point, so a point in the image is a point `tap` takes. For agents that work in a shell,
@@ -81,11 +82,13 @@ agent-sim launch com.example.myapp
 agent-sim snapshot                 # the screen as text, one element per line (--json for frames, ids, states)
 agent-sim tap @e4                  # an element from the last snapshot; or: tap "Sign in"; or: tap 201 320
 agent-sim type "hello@example.com"
+agent-sim type "hello@example.com" --into "Email" --replace   # straight into a field, no tap or key presses
+agent-sim key return               # one key by name or character; --down / --up hold it (cmd, shift)
 agent-sim scroll down
 agent-sim wait "Welcome" --timeout 20
 agent-sim screenshot -o screen.png  # or -o screen.jpg --scale 1 (one pixel per point), --region X,Y,W,H
 agent-sim wait                     # no text: until the screen stops moving
-agent-sim press home
+agent-sim press home               # --ms 800 holds it
 agent-sim open https://example.com
 ```
 

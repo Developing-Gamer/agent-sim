@@ -16,6 +16,15 @@
   SwiftUI `Toggle`) is tapped on its switch, which toggles it, where its middle is its label, which does not; other
   elements use the activation point the app gives (Apple's `accessibilityActivationPoint`), else their middle.
 - A tap is never sent as a system edge gesture, even on an element at the screen's edge.
+- `type --into FIELD` (MCP `type` with `into`) puts text straight into a field through the app's own text input
+  (`insertText:` on the field under that point), so it does not wait on the keyboard and takes any language; `--replace`
+  replaces what the field holds. A field named by text is preferred over a button of the same name. A web page's field
+  is tapped and typed into, and anything that is not a field is an error instead of a tap somewhere else.
+- `agent-sim key NAME` and MCP `key` press one key by name (`return`, `tab`, `escape`, an arrow, `cmd`) or character,
+  or hold it down and let it go; `press --ms` holds a button (MCP `press` with `ms`).
+- MCP `wait` waits for the screen to stop moving (up to `seconds`), and MCP `batch` runs several steps in one call,
+  checking every step before the first runs and answering with one snapshot at the end (a launch, a URL and a wait:
+  one call instead of three).
 
 ## 0.2.1
 

@@ -667,6 +667,77 @@ pub fn type_text(dev: &Device, text: &str, keys: bool) -> Result<String> {
 
 /// Asks the app in front to insert `text` into its focused field; false when it has none (or does not answer).
 fn insert_text(dev: &Device, text: &str) -> Result<bool> {
+    Ok(ask_front_app(dev, &format!("insert\n{text}"))?.as_deref() == Some("ok"))
+}
+
+/// Types `text` into the field `target` names (`@e3`, text, or `x y`), focusing it in the app itself: no tap, no wait
+/// for the focus to arrive. `replace` replaces what the field holds. A web page's field, or one the app does not
+/// answer for, is tapped and typed into as before.
+pub fn fill(dev: &Device, target: &[String], text: &str, replace: bool) -> Result<String> {
+    let (x, y, what, role, _) = match target {
+        [t] if !t.starts_with('@') => field_named(dev, t)?,
+        _ => point_role(dev, target)?,
+    };
+    let answer = ask_front_app(
+        dev,
+        &format!("fill\n{x:.1} {y:.1} {}\n{text}", u8::from(replace)),
+    )?;
+    if let Some(a) = answer.as_deref().and_then(|a| a.strip_prefix("ok ")) {
+        let class = a.split_whitespace().next().unwrap_or("field");
+        return Ok(format!(
+            "typed {} characters into {what} ({class})",
+            text.chars().count()
+        ));
+    }
+    // a web page's field, or a field the app does not answer for (SpringBoard's, an app that is busy): tap it, then
+    // type; anything else is not a field
+    let web = answer.as_deref() == Some("web");
+    if !web && role != "textfield" {
+        bail!(
+            "{what} is not a text field ({}); give the field itself",
+            answer.as_deref().unwrap_or("the app did not answer")
+        );
+    }
+    let (u, v) = upright_to_panel(Screen::of(dev)?, x, y, &input_orientation(dev));
+    let mut h = hid(dev);
+    h.touch_edge("down", u, v, "none")?;
+    std::thread::sleep(Duration::from_millis(80));
+    h.touch("up", u, v)?;
+    // focus reaches a web field a moment after the tap; typing before it lands elsewhere
+    std::thread::sleep(Duration::from_millis(1200));
+    if replace {
+        // select what the field holds (⌘A), so the text replaces it
+        h.key(crate::input::KEY_COMMAND, true)?;
+        h.key(4, true)?;
+        std::thread::sleep(Duration::from_millis(40));
+        h.key(4, false)?;
+        h.key(crate::input::KEY_COMMAND, false)?;
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    let typed = type_text(dev, text, false)?;
+    Ok(format!("tapped {what}, {typed}"))
+}
+
+/// The text field `text` names, as point_role answers; any element it names when no field does (a container the app
+/// fills from, a web field read without its role). The screen may still be changing: look again for a moment.
+fn field_named(dev: &Device, text: &str) -> Result<(f64, f64, String, String, Option<String>)> {
+    let start = Instant::now();
+    loop {
+        let s = ax::snapshot(dev)?;
+        if let Some(e) = ax::find_field(&s, text).or_else(|| ax::find(&s, text)) {
+            let (x, y) = e.tap_point();
+            return Ok((x, y, describe(e), e.role.clone(), s.orientation));
+        }
+        if start.elapsed() > Duration::from_secs(3) {
+            bail!("nothing on screen matches \"{text}\"");
+        }
+        std::thread::sleep(Duration::from_millis(400));
+    }
+}
+
+/// Sends `req` to the hook in the app in front and returns its answer; None when no app is in front (the home screen,
+/// the lock screen) or it does not answer within 3 s.
+fn ask_front_app(dev: &Device, req: &str) -> Result<Option<String>> {
     springboard(dev, "front")?;
     let dir = phone::data_dir(dev).join("tmp/agent-sim");
     let front: serde_json::Value =
@@ -676,7 +747,7 @@ fn insert_text(dev: &Device, text: &str) -> Result<bool> {
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
     {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(pid) = front
         .get("hosted_pid")
@@ -684,45 +755,112 @@ fn insert_text(dev: &Device, text: &str) -> Result<bool> {
         .filter(|p| *p > 0)
         .or_else(|| front.get("pid").and_then(|p| p.as_u64()).filter(|p| *p > 0))
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let pid = pid as u32;
     let Some(&linux) = phone::processes(dev, |inner, _| inner == pid)?.first() else {
-        return Ok(false);
+        return Ok(None);
     };
     let answer = dir.join(format!("answer-{pid}.txt"));
     let _ = std::fs::remove_file(&answer);
-    std::fs::write(
-        dir.join(format!("cmd-{pid}.txt")),
-        format!("insert\n{text}"),
-    )?;
+    std::fs::write(dir.join(format!("cmd-{pid}.txt")), req)?;
     if phone::ask_hook(&dir, linux, pid).is_err() {
-        return Ok(false);
+        return Ok(None);
     }
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(3) {
         if let Ok(a) = std::fs::read_to_string(&answer) {
-            return Ok(a == "ok");
+            return Ok(Some(a));
         }
         std::thread::sleep(Duration::from_millis(20));
     }
     let _ = std::fs::remove_file(dir.join(format!("cmd-{pid}.txt")));
-    Ok(false)
+    Ok(None)
 }
 
-pub fn press(dev: &Device, button: &str) -> Result<String> {
+pub fn press(dev: &Device, button: &str, ms: u64) -> Result<String> {
     match button {
         "home" | "lock" | "volup" | "voldown" => {
             let mut h = hid(dev);
             h.button(button, true)?;
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(ms.clamp(20, 30_000)));
             h.button(button, false)?;
         }
         _ => {
             phone::x86sim_ok(dev, &["button", button])?;
         }
     }
-    Ok(format!("pressed {button}"))
+    Ok(if ms >= 500 {
+        format!("held {button} for {ms} ms")
+    } else {
+        format!("pressed {button}")
+    })
+}
+
+/// A tap target as words: `x y` as two numbers, anything else as one piece of text or a reference.
+pub fn target_words(t: &str) -> Vec<String> {
+    let w: Vec<String> = t.split_whitespace().map(str::to_string).collect();
+    if w.len() == 2 && w.iter().all(|p| p.parse::<f64>().is_ok()) {
+        w
+    } else {
+        vec![t.trim().to_string()]
+    }
+}
+
+pub enum KeyAction {
+    Press(u64),
+    Down,
+    Up,
+}
+
+/// The HID usage (keyboard page) of a key name or a character.
+pub fn key_usage_named(name: &str) -> Option<u8> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "return" | "enter" => 0x28,
+        "escape" | "esc" => 0x29,
+        "backspace" | "delete" => 0x2a,
+        "tab" => 0x2b,
+        "space" => 0x2c,
+        "right" => 0x4f,
+        "left" => 0x50,
+        "down" => 0x51,
+        "up" => 0x52,
+        "control" | "ctrl" => 224,
+        "shift" => 225,
+        "option" | "alt" => 226,
+        "command" | "cmd" => 227,
+        _ => {
+            let mut c = name.chars();
+            let (Some(ch), None) = (c.next(), c.next()) else {
+                return None;
+            };
+            return crate::input::key_usage(ch.to_ascii_lowercase()).map(|(u, _)| u);
+        }
+    })
+}
+
+/// Presses, holds or releases one hardware keyboard key.
+pub fn key(dev: &Device, name: &str, action: KeyAction) -> Result<String> {
+    let usage = key_usage_named(name).with_context(|| {
+        format!("no key {name:?}: a character, or return, escape, backspace, tab, space, up, down, left, right, shift, control, option, command")
+    })?;
+    let mut h = hid(dev);
+    match action {
+        KeyAction::Down => {
+            h.key(usage, true)?;
+            Ok(format!("{name} down"))
+        }
+        KeyAction::Up => {
+            h.key(usage, false)?;
+            Ok(format!("{name} up"))
+        }
+        KeyAction::Press(ms) => {
+            h.key(usage, true)?;
+            std::thread::sleep(Duration::from_millis(ms.clamp(20, 30_000)));
+            h.key(usage, false)?;
+            Ok(format!("pressed {name}"))
+        }
+    }
 }
 
 fn launch_args(
@@ -1894,7 +2032,40 @@ mod tests {
         upright_bounds, upright_to_panel, validate_key_text, validate_pinch, validate_privacy,
         validate_push_payload,
     };
+    use super::{key_usage_named, parse_region, target_words};
     use std::time::Duration;
+
+    #[test]
+    fn keys_by_name_and_character() {
+        assert_eq!(key_usage_named("Return"), Some(0x28));
+        assert_eq!(key_usage_named("left"), Some(0x50));
+        assert_eq!(key_usage_named("cmd"), Some(227));
+        assert_eq!(key_usage_named("A"), Some(4));
+        assert_eq!(key_usage_named(" "), Some(0x2c));
+        assert_eq!(key_usage_named("nope"), None);
+    }
+
+    #[test]
+    fn targets_split_into_points_only_when_they_are_two_numbers() {
+        assert_eq!(target_words("201 320"), vec!["201", "320"]);
+        assert_eq!(target_words("@e3"), vec!["@e3"]);
+        assert_eq!(target_words("Sign in"), vec!["Sign in"]);
+    }
+
+    #[test]
+    fn regions_are_four_numbers_with_a_size() {
+        assert_eq!(
+            parse_region("10,20,30,40").unwrap(),
+            [10.0, 20.0, 30.0, 40.0]
+        );
+        assert_eq!(
+            parse_region("10 20 30 40").unwrap(),
+            [10.0, 20.0, 30.0, 40.0]
+        );
+        assert!(parse_region("10,20,0,40").is_err());
+        assert!(parse_region("10,20,30").is_err());
+        assert!(parse_region("a,b,c,d").is_err());
+    }
 
     #[test]
     fn launch_args_forwards_logs_env_and_app_args() {

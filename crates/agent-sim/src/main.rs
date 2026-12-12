@@ -129,8 +129,14 @@ enum Command {
     Type {
         text: String,
         /// Send key presses instead of inserting the text (for apps that watch keystrokes).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "into")]
         keys: bool,
+        /// The field to type into (@e3, its text, or "x y"): the app focuses it itself, with no tap.
+        #[arg(long)]
+        into: Option<String>,
+        /// Replace what the field holds (with --into).
+        #[arg(long, requires = "into")]
+        replace: bool,
     },
     /// Scroll the content: down shows what is below.
     Scroll {
@@ -169,7 +175,24 @@ enum Command {
         direction: String,
     },
     /// Press a button: home, lock, volup, voldown, siri, action...
-    Press { button: String },
+    Press {
+        button: String,
+        /// How long to hold it (home, lock, volup, voldown), in ms.
+        #[arg(long, default_value_t = 100)]
+        ms: u64,
+    },
+    /// Press a hardware keyboard key: a character, or return, escape, backspace, tab, space, up, down, left, right,
+    /// shift, control, option, command; `--down` / `--up` for one half (to hold keys across commands).
+    Key {
+        name: String,
+        #[arg(long, conflicts_with = "up")]
+        down: bool,
+        #[arg(long)]
+        up: bool,
+        /// How long to hold it, in ms.
+        #[arg(long, default_value_t = 60)]
+        ms: u64,
+    },
     /// Install an app: an .ipa (device builds are converted for the simulator), a simulator .app, an archive holding
     /// one (.tar.gz, .zip, as EAS Build and CI artifacts come), or an http(s) URL of any of these.
     Install { path: PathBuf },
@@ -754,15 +777,34 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Tap { target, hold_ms } => say(cmd::tap(&dev()?, &target, hold_ms)),
-        Command::Type { text, keys } => {
-            say(cmd::type_text(&dev()?, &text.replace("\\n", "\n"), keys))
+        Command::Type {
+            text,
+            keys,
+            into,
+            replace,
+        } => {
+            let text = text.replace("\\n", "\n");
+            match into {
+                Some(t) => say(cmd::fill(&dev()?, &cmd::target_words(&t), &text, replace)),
+                None => say(cmd::type_text(&dev()?, &text, keys)),
+            }
         }
         Command::Scroll { direction, amount } => say(cmd::scroll(&dev()?, &direction, amount)),
         Command::Swipe { x1, y1, x2, y2, ms } => say(cmd::swipe(&dev()?, (x1, y1), (x2, y2), ms)),
         Command::Pinch { cx, cy, r1, r2, ms } => say(cmd::pinch(&dev()?, cx, cy, r1, r2, ms)),
         Command::Orientation { name } => say(cmd::set_orientation(&dev()?, name.as_deref())),
         Command::Rotate { direction } => say(cmd::rotate_device(&dev()?, &direction)),
-        Command::Press { button } => say(cmd::press(&dev()?, &button)),
+        Command::Press { button, ms } => say(cmd::press(&dev()?, &button, ms)),
+        Command::Key { name, down, up, ms } => {
+            let action = if down {
+                cmd::KeyAction::Down
+            } else if up {
+                cmd::KeyAction::Up
+            } else {
+                cmd::KeyAction::Press(ms)
+            };
+            say(cmd::key(&dev()?, &name, action))
+        }
         Command::Install { path } => say(cmd::install(&dev()?, &path)),
         Command::Uninstall { bundle_id } => say(cmd::uninstall(&dev()?, &bundle_id)),
         Command::Launch {

@@ -556,6 +556,58 @@ static id app_windows(id app) {
 	return count(arr) ? arr : wins;
 }
 
+// An app: "fill\n<x> <y> <replace>\n<text>": the text field at x, y (screen points) takes focus and the text, with no
+// tap and no wait for focus to arrive: the view hit there, or the nearest view above it that takes text input, is made
+// first responder, its text selected first with replace 1, and the text inserted as the keyboard inserts it. The
+// answer: "ok <class> <x> <y> <w> <h>" (the field's screen frame, to check it is the one meant), "web" (a web page's
+// field: WebKit's content view takes the focus, not the page's input) or "no-field".
+static void fill(char *req, const char *answer) {
+	double x = 0, y = 0;
+	int replace = 0;
+	char *text = strchr(req, '\n');
+	if (!text || sscanf(req, "%lf %lf %d", &x, &y, &replace) < 2) {
+		write_file(answer, "unknown", 7);
+		return;
+	}
+	text++;
+	id app = SEND(id, (id)objc_getClass("UIApplication"), "sharedApplication")((id)objc_getClass("UIApplication"), SEL_("sharedApplication"));
+	id wins = app_windows(app), field = nil;
+	typedef struct { double x, y; } P;
+	// the topmost window first: later windows of app_windows are not ordered, so take the highest level that hits
+	double best = -1e9;
+	for (unsigned long i = 0, m = count(wins); i < m; i++) {
+		id win = at(wins, i);
+		if (getb(win, "isHidden") || getd(win, "alpha") < 0.01 || is_aux_system_window(win)) continue;
+		double level = getd(win, "windowLevel");
+		if (level < best) continue;
+		P p = SEND(P, win, "convertPoint:fromWindow:", P, id)(win, SEL_("convertPoint:fromWindow:"), (P){x, y}, nil);
+		id v = SEND(id, win, "hitTest:withEvent:", P, id)(win, SEL_("hitTest:withEvent:"), p, nil);
+		for (id u = v; u; u = get(u, "superview")) {
+			if (responds(u, "insertText:") && responds(u, "beginningOfDocument")) {
+				field = u;
+				best = level;
+				break;
+			}
+		}
+	}
+	if (!field) {
+		write_file(answer, "no-field", 8);
+		return;
+	}
+	if (strstr(object_getClassName(field), "WKContentView")) {
+		write_file(answer, "web", 3);
+		return;
+	}
+	if (!getb(field, "isFirstResponder")) SEND(bool, field, "becomeFirstResponder")(field, SEL_("becomeFirstResponder"));
+	if (replace && responds(field, "selectAll:")) SEND(void, field, "selectAll:", id)(field, SEL_("selectAll:"), nil);
+	if (*text) SEND(void, field, "insertText:", id)(field, SEL_("insertText:"), nsstring(text));
+	else if (replace && responds(field, "deleteBackward")) SEND(void, field, "deleteBackward")(field, SEL_("deleteBackward"));
+	Rect f = frame_of(field);
+	char out[256];
+	int n = snprintf(out, sizeof out, "ok %s %.1f %.1f %.1f %.1f", object_getClassName(field), f.x, f.y, f.w, f.h);
+	write_file(answer, out, n);
+}
+
 // An app: text for the field that has focus, in cmd-<pid>.txt ("insert\n<text>"), inserted as the software
 // keyboard inserts it (UIKeyInput insertText:). Key events from the hardware keyboard reached native fields but
 // lost most characters in web fields. The answer (ok, or no-field) goes to answer-<pid>.txt.
@@ -570,6 +622,10 @@ static bool app_request(void) {
 	unlink(path);
 	req[n] = 0;
 	snprintf(name, sizeof name, "answer-%d.txt", getpid());
+	if (!strncmp(req, "fill\n", 5)) {
+		fill(req + 5, name);
+		return true;
+	}
 	if (strncmp(req, "insert\n", 7)) {
 		write_file(name, "unknown", 7);
 		return true;

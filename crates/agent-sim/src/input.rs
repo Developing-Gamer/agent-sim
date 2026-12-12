@@ -6,6 +6,8 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+/// The Command key's HID usage.
+pub const KEY_COMMAND: u8 = 227;
 /// A touch shorter than this does not register as a tap in iOS; a click's press and release arrive together.
 const MIN_TAP: Duration = Duration::from_millis(80);
 /// Touches that begin this close to an edge are system gestures (home indicator, Control Center), as in
@@ -252,23 +254,40 @@ impl Hid {
         ))
     }
 
+    /// One key (a HID usage on the keyboard page) going down or up.
+    pub fn key(&mut self, usage: u8, down: bool) -> Result<()> {
+        if down {
+            self.warm_keys()?;
+        }
+        self.send(&format!("key {} {usage}", if down { "down" } else { "up" }))
+    }
+
+    /// simhid sleeps on the first key command of a session for up to SIMHID_KB_TOUCH_GUARD_MS (1000 ms) after a touch
+    /// lift or SIMHID_KB_FIRST_SETTLE_MS (800 ms) on first attach. Lines sent while it sleeps queue in the socket and
+    /// then drain back-to-back in <1 ms, scrambling Shift, dropping trailing keys and making a held key a zero-length
+    /// press. A harmless Shift release goes first, and its settle is waited out.
+    fn warm_keys(&mut self) -> Result<()> {
+        const WARMUP_SETTLE: Duration = Duration::from_millis(1050);
+        if !self.kb_warmed {
+            self.send("key up 225")?;
+            std::thread::sleep(WARMUP_SETTLE);
+            self.kb_warmed = true;
+        }
+        Ok(())
+    }
+
     /// Types `s` key by key. Keys pressed back to back were dropped (a web field kept one character of
     /// seventeen, a search field five of nine): each key is held and followed by a pause, as a fast typist's are.
     pub fn text(&mut self, s: &str) -> Result<()> {
         const HOLD: Duration = Duration::from_millis(25);
         const GAP: Duration = Duration::from_millis(40);
-        // simhid sleeps on the first key command of a session for up to SIMHID_KB_TOUCH_GUARD_MS (1000 ms)
-        // after a touch lift or SIMHID_KB_FIRST_SETTLE_MS (800 ms) on first attach. Lines sent while it
-        // sleeps queue in the socket and then drain back-to-back in <1 ms, scrambling Shift and dropping
-        // trailing keys. Warm up with a harmless Shift release and wait for simhid's settle to finish first.
-        const WARMUP_SETTLE: Duration = Duration::from_millis(1050);
         let keys: Vec<(u8, bool)> = s.chars().filter_map(key_usage).collect();
         if keys.is_empty() {
             return Ok(());
         }
-        if !self.kb_warmed && (keys.len() > 1 || keys[0].1) {
-            self.send("key up 225")?;
-            std::thread::sleep(WARMUP_SETTLE);
+        // one plain key (a Return) goes at once; more, or a shifted one, wait out simhid's settle first
+        if keys.len() > 1 || keys[0].1 {
+            self.warm_keys()?;
         }
         self.kb_warmed = true;
         for (usage, shift) in keys {

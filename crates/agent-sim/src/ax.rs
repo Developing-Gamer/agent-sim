@@ -657,6 +657,25 @@ pub fn resolve_with_orientation(dev: &Device, r: &str) -> Result<(Element, Optio
     Ok((el, orient))
 }
 
+/// The text field `text` names (its label, value or id equals it, else contains it), if there is one.
+pub fn find_field<'a>(s: &'a Snapshot, text: &str) -> Option<&'a Element> {
+    let fold = |v: &str| v.nfc().collect::<String>().to_lowercase();
+    let t = fold(text);
+    let fields = s.elements.iter().filter(|e| e.role == "textfield");
+    let names = |e: &&'a Element| -> Vec<String> {
+        [&e.label, &e.value, &e.id]
+            .into_iter()
+            .flatten()
+            .map(|v| fold(v))
+            .collect()
+    };
+    fields.clone().find(|e| names(e).contains(&t)).or_else(|| {
+        fields
+            .clone()
+            .find(|e| names(e).iter().any(|v| v.contains(&t)))
+    })
+}
+
 /// The element `text` names: one whose label, value or id equals it (ignoring case), else one that contains it.
 /// Among equally good matches, something to act on (a button, link or field) wins over text and headings.
 pub fn find<'a>(s: &'a Snapshot, text: &str) -> Option<&'a Element> {
@@ -755,6 +774,40 @@ mod tests {
         };
         assert_eq!(find(&s, "sign in").unwrap().reference, "e2");
         assert_eq!(find(&s, "continue").unwrap().reference, "e3");
+    }
+
+    #[test]
+    fn fields_are_found_before_buttons_of_the_same_name() {
+        let el = |r: &str, role: &str, label: &str| Element {
+            reference: r.into(),
+            role: role.into(),
+            label: Some(label.into()),
+            value: None,
+            hint: None,
+            id: None,
+            states: vec![],
+            frame: [0.0; 4],
+            point: None,
+            owner: "x".into(),
+        };
+        let s = Snapshot {
+            app: None,
+            locked: false,
+            notification_center: false,
+            modal: None,
+            modal_not_answering: false,
+            app_not_answering: false,
+            orientation: None,
+            elements: vec![
+                el("e1", "button", "Search"),
+                el("e2", "textfield", "Search settings"),
+                el("e3", "textfield", "Name"),
+            ],
+        };
+        assert_eq!(find(&s, "search").unwrap().reference, "e1");
+        assert_eq!(find_field(&s, "search").unwrap().reference, "e2");
+        assert_eq!(find_field(&s, "name").unwrap().reference, "e3");
+        assert!(find_field(&s, "email").is_none());
     }
 
     #[test]

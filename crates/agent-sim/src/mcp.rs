@@ -55,12 +55,41 @@ fn tools() -> Value {
         ),
         tool(
             "type",
-            "Type text into the focused text field (tap the field first). \\n presses Return.",
+            "Type text. With into (a field: @e3, its text, or \"x y\"), the app focuses that field itself and takes the text, no tap needed; without it, the text goes to the field that has focus. \\n presses Return.",
             json!({
                 "text": {"type": "string"},
+                "into": {"type": "string", "description": "The field to type into"},
+                "replace": {"type": "boolean", "description": "With into: replace what the field holds"},
                 "keys": {"type": "boolean", "description": "Send hardware key events instead of inserting directly via UIKeyInput (ASCII only)"}
             }),
             &["text"]
+        ),
+        tool(
+            "key",
+            "Press a hardware keyboard key (a character, or return, escape, backspace, tab, space, up, down, left, right, shift, control, option, command), or only push it down or let it up (action down/up) to hold keys across calls, as games need.",
+            json!({
+                "name": {"type": "string"},
+                "action": {"type": "string", "enum": ["press", "down", "up"], "description": "Default press"},
+                "ms": {"type": "integer", "description": "How long a press holds the key, default 60"}
+            }),
+            &["name"]
+        ),
+        tool(
+            "wait",
+            "Wait, then read the screen: until it stops moving (an animation, a page loading), at most seconds (default 5); with still=false, exactly seconds.",
+            json!({
+                "seconds": {"type": "number"},
+                "still": {"type": "boolean", "description": "Default true"}
+            }),
+            &[]
+        ),
+        tool(
+            "batch",
+            "Run several tools in one call, in order, and read the screen once at the end. Each step waits for the screen to settle before the next. Every step is checked before any runs; the batch stops at the first step that fails, and says which. Use it for steps whose outcome you are sure of (fill a form, then submit).",
+            json!({
+                "steps": {"type": "array", "items": {"type": "object", "properties": {"tool": {"type": "string"}, "args": {"type": "object"}}, "required": ["tool"]}, "description": "[{\"tool\": \"type\", \"args\": {\"into\": \"Email\", \"text\": \"me@example.com\"}}, {\"tool\": \"tap\", \"args\": {\"target\": \"Sign in\"}}]"}
+            }),
+            &["steps"]
         ),
         tool(
             "scroll",
@@ -101,7 +130,7 @@ fn tools() -> Value {
         tool(
             "press",
             "Press a hardware button: home, lock, volup, voldown, siri, action.",
-            json!({"button": {"type": "string"}}),
+            json!({"button": {"type": "string"}, "ms": {"type": "integer", "description": "How long to hold home, lock or a volume button (default 100)"}}),
             &["button"]
         ),
         tool(
@@ -324,6 +353,8 @@ fn b64(data: &[u8]) -> String {
 #[derive(Default)]
 pub struct Session {
     shown: HashMap<PathBuf, String>,
+    /// Inside a batch: actions settle but do not read the screen (the batch reads it once at the end).
+    quiet: bool,
 }
 
 impl Session {
@@ -377,6 +408,16 @@ fn then_snapshot(
     done: String,
     settled: Option<Settled>,
 ) -> Result<Value> {
+    if sess.quiet {
+        let mut out = done;
+        if let Some(s) = settled.filter(|s| s.seen && !s.quiet) {
+            out.push_str(&format!(
+                " (still changing after {:.1} s)",
+                s.waited.as_secs_f64()
+            ));
+        }
+        return Ok(json!([{"type": "text", "text": out}]));
+    }
     // an app that is still starting does not answer yet: ask it again for a moment
     let mut snap = ax::snapshot(dev);
     for _ in 0..4 {
@@ -406,6 +447,89 @@ fn then_snapshot(
     Ok(json!([{"type": "text", "text": format!("{out}\n\n{snap}")}]))
 }
 
+/// Runs `steps` in order with one snapshot at the end. Every step is checked against the tools' schemas first, so a
+/// typo does not leave the phone half way through.
+fn batch(sess: &mut Session, dev_name: &str, args: &Value) -> Result<Value> {
+    let steps = args
+        .get("steps")
+        .and_then(Value::as_array)
+        .context("steps must be an array of {tool, args}")?;
+    if steps.is_empty() {
+        bail!("steps is empty");
+    }
+    let list = tools();
+    let mut plan = Vec::with_capacity(steps.len());
+    for (i, step) in steps.iter().enumerate() {
+        let n = i + 1;
+        let name = step
+            .get("tool")
+            .and_then(Value::as_str)
+            .with_context(|| format!("step {n} has no tool"))?;
+        if name == "batch" {
+            bail!("step {n}: a batch cannot hold a batch");
+        }
+        let schema = list
+            .as_array()
+            .and_then(|a| a.iter().find(|t| t["name"] == name))
+            .with_context(|| format!("step {n}: no tool {name:?}"))?;
+        let mut a = step.get("args").cloned().unwrap_or_else(|| json!({}));
+        let obj = a
+            .as_object_mut()
+            .with_context(|| format!("step {n} ({name}): args must be an object"))?;
+        for req in schema["inputSchema"]["required"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if !obj.contains_key(req) {
+                bail!("step {n} ({name}): missing argument {req}");
+            }
+        }
+        obj.entry("device")
+            .or_insert_with(|| Value::String(dev_name.to_string()));
+        plan.push((name, a));
+    }
+    sess.quiet = true;
+    let mut lines = Vec::new();
+    let mut images = Vec::new();
+    let mut failed = None;
+    for (i, (name, a)) in plan.iter().enumerate() {
+        match call(sess, dev_name, name, a) {
+            Ok(content) => {
+                for c in content.as_array().into_iter().flatten() {
+                    match c.get("text").and_then(Value::as_str) {
+                        Some(t) => lines.push(format!("{}. {name}: {t}", i + 1)),
+                        None => images.push(c.clone()),
+                    }
+                }
+            }
+            Err(e) => {
+                failed = Some(format!(
+                    "{}. {name} failed: {e:#} (the {} steps after it did not run)",
+                    i + 1,
+                    plan.len() - i - 1
+                ));
+                break;
+            }
+        }
+    }
+    sess.quiet = false;
+    let ok = failed.is_none();
+    lines.extend(failed);
+    let dev = Device::find(dev_name)?;
+    let mut content = then_snapshot(sess, &dev, lines.join("\n"), None)?;
+    if let Some(arr) = content.as_array_mut() {
+        arr.extend(images);
+    }
+    if ok {
+        Ok(content)
+    } else {
+        // the steps that ran and the screen they left, as the error
+        bail!("{}", content[0]["text"].as_str().unwrap_or_default())
+    }
+}
+
 /// A region given as [x, y, width, height].
 fn region(args: &Value) -> Result<Option<[f64; 4]>> {
     let Some(v) = args.get("region") else {
@@ -431,6 +555,9 @@ fn call(sess: &mut Session, default_device: &str, name: &str, args: &Value) -> R
         .and_then(Value::as_str)
         .unwrap_or(default_device)
         .to_string();
+    if name == "batch" {
+        return batch(sess, &dev_name, args);
+    }
     if name == "boot" {
         cmd::up(&dev_name)?;
         let dev = Device::find(&dev_name)?;
@@ -494,9 +621,54 @@ fn call(sess: &mut Session, default_device: &str, name: &str, args: &Value) -> R
         "type" => {
             let keys = args.get("keys").and_then(Value::as_bool).unwrap_or(false);
             let t = s(args, "text")?.replace("\\n", "\n");
-            act(sess, &dev, Settle::ACTION, || {
-                cmd::type_text(&dev, &t, keys)
-            })
+            match args.get("into").and_then(Value::as_str) {
+                Some(into) => {
+                    let replace = args
+                        .get("replace")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    act(sess, &dev, Settle::ACTION, || {
+                        cmd::fill(&dev, &cmd::target_words(into), &t, replace)
+                    })
+                }
+                None => act(sess, &dev, Settle::ACTION, || {
+                    cmd::type_text(&dev, &t, keys)
+                }),
+            }
+        }
+        "key" => {
+            let name = s(args, "name")?;
+            let action = match args.get("action").and_then(Value::as_str) {
+                None | Some("press") => {
+                    cmd::KeyAction::Press(args.get("ms").and_then(Value::as_u64).unwrap_or(60))
+                }
+                Some("down") => cmd::KeyAction::Down,
+                Some("up") => cmd::KeyAction::Up,
+                Some(other) => bail!("action must be press, down or up (got {other:?})"),
+            };
+            act(sess, &dev, Settle::ACTION, || cmd::key(&dev, name, action))
+        }
+        "wait" => {
+            let secs = args
+                .get("seconds")
+                .and_then(Value::as_f64)
+                .unwrap_or(5.0)
+                .clamp(0.0, 600.0);
+            if args.get("still").and_then(Value::as_bool).unwrap_or(true) {
+                let settled = Ring::new(&dev.ring_path()?).settle(
+                    None,
+                    Settle {
+                        quiet: Duration::from_millis(400),
+                        cap: Duration::from_secs_f64(secs),
+                        ..Settle::ACTION
+                    },
+                );
+                let done = format!("waited {:.1} s", settled.waited.as_secs_f64());
+                then_snapshot(sess, &dev, done, Some(settled))
+            } else {
+                std::thread::sleep(Duration::from_secs_f64(secs));
+                then_snapshot(sess, &dev, format!("waited {secs:.1} s"), None)
+            }
         }
         "scroll" => {
             let amount = args.get("amount").and_then(Value::as_f64).unwrap_or(1.0);
@@ -539,7 +711,8 @@ fn call(sess: &mut Session, default_device: &str, name: &str, args: &Value) -> R
         }
         "press" => {
             let button = s(args, "button")?;
-            act(sess, &dev, Settle::BUTTON, || cmd::press(&dev, button))
+            let ms = args.get("ms").and_then(Value::as_u64).unwrap_or(100);
+            act(sess, &dev, Settle::BUTTON, || cmd::press(&dev, button, ms))
         }
         "launch" => {
             let logs = args.get("logs").and_then(Value::as_bool).unwrap_or(false);
@@ -772,6 +945,30 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_is_checked_before_any_step_runs() {
+        let mut sess = Session::default();
+        let err = |steps: Value| {
+            format!(
+                "{:#}",
+                batch(
+                    &mut Session::default(),
+                    "nophone",
+                    &json!({ "steps": steps })
+                )
+                .unwrap_err()
+            )
+        };
+        let e = err(json!([{"tool": "press", "args": {"button": "home"}}, {"tool": "tapp"}]));
+        assert!(e.contains("step 2") && e.contains("tapp"), "{e}");
+        let e = err(json!([{"tool": "tap", "args": {}}]));
+        assert!(e.contains("missing argument target"), "{e}");
+        let e = err(json!([{"tool": "batch", "args": {"steps": []}}]));
+        assert!(e.contains("cannot hold a batch"), "{e}");
+        assert!(batch(&mut sess, "nophone", &json!({"steps": []})).is_err());
+        assert!(!sess.quiet);
+    }
+
+    #[test]
     fn every_tool_has_a_schema() {
         let list = tools();
         let arr = list.as_array().unwrap();
@@ -809,6 +1006,9 @@ mod tests {
             "privacy",
             "push",
             "boot",
+            "key",
+            "wait",
+            "batch",
         ] {
             assert!(names.contains(&want), "missing MCP tool {want}");
         }
