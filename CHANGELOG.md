@@ -4,9 +4,12 @@
 
 - Pool: `take --wait SECS` waits its turn for a phone (first come, first served); `--pid PID` and `--lease SECS` (with
   `renew`) end a hold when its holder exits or stops renewing, so a crashed agent does not keep its phone. `release`
-  makes the phone anew from the pool's base phone (a clean phone for the next taker; `--keep` only restarts it). A
-  phone nobody holds is paused with the kernel's cgroup freezer (no CPU, against about a tenth of a core idle) and wakes
-  in milliseconds when taken or named by any command; `phone.sh freeze|thaw` do it for any phone.
+  puts the phone back as it was made from the pool's base phone, a clean phone for the next taker in about 20 s: each
+  phone is kept as it is after its first boot (`pool-clean` in x86Sim's data folder, 1.2 GB a phone;
+  `AGENT_SIM_POOL_KEEP_CLEAN=0` keeps none), so a release copies back only the files the last run changed (rsync, 1-2 s)
+  and boots it as a restart, where a new copy of the base phone took 15 s and its first boot a minute. `--keep` only
+  restarts it. A phone nobody holds is paused with the kernel's cgroup freezer (no CPU, against about a tenth of a core
+  idle) and wakes in milliseconds when taken or named by any command; `phone.sh freeze|thaw` do it for any phone.
 - x86Sim fixes (`patches/x86sim`, built by setup): x86Sim 0.13.1's translator on 0.8.1 (faster translated code, a
   thread dying while suspended no longer hangs, more instructions), 14 of x86Sim's later darlingserver fixes (a call
   or thread that throws ends its process instead of the whole phone, kqueue races, a dying thread's suspend), and a
