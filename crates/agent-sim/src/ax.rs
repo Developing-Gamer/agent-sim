@@ -28,6 +28,9 @@ pub struct Element {
     pub states: Vec<String>,
     /// x, y, width, height in screen points
     pub frame: [f64; 4],
+    /// where a tap activates it, when that is not its middle (a row's switch, Apple's activation point)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point: Option<[f64; 2]>,
     /// the process the element belongs to (the app's executable, or SpringBoard)
     pub owner: String,
 }
@@ -38,6 +41,26 @@ impl Element {
             self.frame[0] + self.frame[2] / 2.0,
             self.frame[1] + self.frame[3] / 2.0,
         )
+    }
+
+    /// Where to tap it: its activation point, else its middle.
+    pub fn tap_point(&self) -> (f64, f64) {
+        self.point.map_or_else(|| self.center(), |[x, y]| (x, y))
+    }
+}
+
+/// Where a tap toggles a row that holds a switch: the one switch inside its frame (not the element itself), else
+/// the activation point the app gave.
+fn activation(frame: [f64; 4], point: Option<[f64; 2]>, switches: &[[f64; 4]]) -> Option<[f64; 2]> {
+    let inside = |s: &[f64; 4]| {
+        let (cx, cy) = (s[0] + s[2] / 2.0, s[1] + s[3] / 2.0);
+        cx > frame[0] && cx < frame[0] + frame[2] && cy > frame[1] && cy < frame[1] + frame[3]
+    };
+    let same = |s: &[f64; 4]| (0..4).all(|i| (s[i] - frame[i]).abs() < 2.0);
+    let mut hits = switches.iter().filter(|s| inside(s) && !same(s));
+    match (hits.next(), hits.next()) {
+        (Some(s), None) => Some([s[0] + s[2] / 2.0, s[1] + s[3] / 2.0]),
+        _ => point,
     }
 }
 
@@ -85,6 +108,9 @@ struct RawWindow {
     class: String,
     level: f64,
     elements: Vec<RawElement>,
+    /// the switches drawn in the window (screen frames)
+    #[serde(default)]
+    switches: Vec<[f64; 4]>,
 }
 #[derive(Deserialize, Clone)]
 struct RawElement {
@@ -94,6 +120,8 @@ struct RawElement {
     id: Option<String>,
     traits: Vec<String>,
     frame: [f64; 4],
+    #[serde(default)]
+    point: Option<[f64; 2]>,
 }
 #[derive(Deserialize)]
 struct Front {
@@ -289,6 +317,7 @@ fn read_web(
                     class: "WebPage".into(),
                     level: 0.0,
                     elements,
+                    switches: Vec::new(),
                 });
             }
             false
@@ -516,6 +545,7 @@ pub fn snapshot(dev: &Device) -> Result<Snapshot> {
                 id: e.id.clone().filter(|s| !s.is_empty()),
                 states,
                 frame: e.frame,
+                point: activation(e.frame, e.point, &w.switches),
                 owner: owner.to_string(),
             });
         }
@@ -595,7 +625,7 @@ pub fn format(s: &Snapshot) -> String {
     };
     let mut out = format!("{header}\n");
     for e in &s.elements {
-        let (x, y) = e.center();
+        let (x, y) = e.tap_point();
         out.push_str(&format!("@{} {}", e.reference, e.role));
         if let Some(l) = &e.label {
             out.push_str(&format!(" {}", quote(l)));
@@ -678,6 +708,24 @@ mod tests {
     }
 
     #[test]
+    fn a_row_with_a_switch_is_tapped_on_its_switch() {
+        let row = [0.0, 100.0, 402.0, 52.0];
+        let switch = [330.0, 110.0, 51.0, 31.0];
+        assert_eq!(activation(row, None, &[switch]), Some([355.5, 125.5]));
+        // the switch itself, as its own element, keeps its middle
+        assert_eq!(activation(switch, None, &[switch]), None);
+        // two switches in one frame (a whole table): no guess, the app's point
+        let other = [330.0, 160.0, 51.0, 31.0];
+        let table = [0.0, 0.0, 402.0, 400.0];
+        assert_eq!(
+            activation(table, Some([1.0, 2.0]), &[switch, other]),
+            Some([1.0, 2.0])
+        );
+        // a switch elsewhere: the app's point, or the middle
+        assert_eq!(activation([0.0, 300.0, 402.0, 52.0], None, &[switch]), None);
+    }
+
+    #[test]
     fn text_taps_prefer_controls() {
         let el = |r: &str, role: &str, label: &str| Element {
             reference: r.into(),
@@ -688,6 +736,7 @@ mod tests {
             id: None,
             states: vec![],
             frame: [0.0; 4],
+            point: None,
             owner: "x".into(),
         };
         let s = Snapshot {
@@ -728,6 +777,7 @@ mod tests {
                 id: None,
                 states: vec![],
                 frame: [0.0; 4],
+                point: None,
                 owner: "x".into(),
             }],
         };
@@ -842,6 +892,7 @@ mod tests {
                     id: None,
                     traits: vec!["button".into()],
                     frame: [150.0, 250.0, 100.0, 44.0],
+                    point: None,
                 },
                 RawElement {
                     label: Some("Bottom".into()),
@@ -850,8 +901,10 @@ mod tests {
                     id: None,
                     traits: vec!["button".into()],
                     frame: [150.0, 600.0, 100.0, 44.0],
+                    point: None,
                 },
             ],
+            switches: Vec::new(),
         };
         let landscape_win = RawWindow {
             class: "UIWindow".into(),
@@ -863,7 +916,9 @@ mod tests {
                 id: None,
                 traits: vec!["button".into()],
                 frame: [760.0, 10.0, 40.0, 44.0],
+                point: None,
             }],
+            switches: Vec::new(),
         };
         // Explicit interface orientation from hook wins over physical device orientation
         assert_eq!(

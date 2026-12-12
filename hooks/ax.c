@@ -27,8 +27,10 @@
 #include <dirent.h>
 #include <errno.h>
 #include <sys/stat.h>
+#include <math.h>
 
 typedef struct { double x, y, w, h; } Rect;
+typedef struct { double x, y; } Pt;
 #define SEL_(s) sel_registerName(s)
 #define SEND(r, o, s, ...) ((r (*)(id, SEL, ##__VA_ARGS__))objc_msgSend)
 
@@ -123,7 +125,44 @@ static void emit(id e) {
 	for (size_t i = 0; i < sizeof kTraits / sizeof *kTraits; i++)
 		if (traits & kTraits[i].bit) { if (k++) puts_(","); putstr(kTraits[i].name); }
 	if (kind(e, "UITextField") || kind(e, "UITextView")) { if (k++) puts_(","); putstr("text-field"); }
-	putf("],\"frame\":[%.1f,%.1f,%.1f,%.1f]}", f.x, f.y, f.w, f.h);
+	putf("],\"frame\":[%.1f,%.1f,%.1f,%.1f]", f.x, f.y, f.w, f.h);
+	// where VoiceOver (and a finger) activates it, when that is not the middle: a row's switch, a slider's thumb
+	if (responds(e, "accessibilityActivationPoint")) {
+		Pt p = SEND(Pt, e, "accessibilityActivationPoint")(e, SEL_("accessibilityActivationPoint"));
+		double cx = f.x + f.w / 2, cy = f.y + f.h / 2;
+		bool inside = p.x >= f.x && p.x <= f.x + f.w && p.y >= f.y && p.y <= f.y + f.h;
+		if (inside && (fabs(p.x - cx) > 1 || fabs(p.y - cy) > 1)) putf(",\"point\":[%.1f,%.1f]", p.x, p.y, 0, 0);
+	}
+	puts_("}");
+}
+
+// The switches on screen (UISwitch, which SwiftUI's Toggle draws too), as screen frames: a row that holds one is
+// toggled by its switch, not by its middle, which is its label.
+static int g_nswitches;
+static void switches(id v, int depth) {
+	if (!v || depth > 60 || g_nswitches >= 64) return;
+	if (getb(v, "isHidden") || getd(v, "alpha") < 0.01) return;
+	if (kind(v, "UISwitch")) {
+		Rect f = frame_of(v);
+		if (f.w > 0 && f.h > 0) putf(g_nswitches++ ? ",[%.1f,%.1f,%.1f,%.1f]" : "[%.1f,%.1f,%.1f,%.1f]", f.x, f.y, f.w, f.h);
+		return;
+	}
+	id subs = get(v, "subviews");
+	for (unsigned long i = 0, m = count(subs); i < m; i++) switches(at(subs, i), depth + 1);
+}
+
+// The view VoiceOver keeps its focus in (accessibilityViewIsModal: a sheet, an alert, a menu), the topmost visible
+// one: what is behind it cannot be reached, so it is not listed.
+static id find_modal(id v, int depth) {
+	if (!v || depth > 60) return nil;
+	if (getb(v, "isHidden") || getd(v, "alpha") < 0.01 || getb(v, "accessibilityElementsHidden")) return nil;
+	id found = getb(v, "accessibilityViewIsModal") && depth > 0 ? v : nil;
+	id subs = get(v, "subviews");
+	for (unsigned long i = 0, m = count(subs); i < m; i++) {  // later subviews are drawn over earlier ones
+		id inner = find_modal(at(subs, i), depth + 1);
+		if (inner) found = inner;
+	}
+	return found;
 }
 
 // the web views on screen (their content is in WebContent's answer)
@@ -601,8 +640,14 @@ static void dump(void *ctx) {
 		puts_("{\"class\":"); putstr(object_getClassName(win));
 		putf(",\"level\":%.0f,\"elements\":[", level, 0, 0, 0);
 		emitted = 0;
-		walk(win, 0);
-		puts_("]}");
+		id modal = find_modal(win, 0);
+		walk(modal ? modal : win, 0);
+		puts_("],\"switches\":[");
+		g_nswitches = 0;
+		switches(modal ? modal : win, 0);
+		puts_("]");
+		if (modal) puts_(",\"modal\":true");
+		puts_("}");
 	}
 	putf("],\"ms\":%.0f,\"visits\":%.0f,\"waited\":%.0f,\"webviews\":[", ms_now() - t0, g_visits, waited, 0);
 	for (int i = 0; i < g_nwebviews; i++)

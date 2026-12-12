@@ -347,17 +347,23 @@ pub fn wait_still(dev: &Device, timeout: Duration) -> Result<String> {
     let s = ring.settle(
         before.as_deref(),
         crate::ring::Settle {
-            react: Duration::from_millis(300),
             quiet: Duration::from_millis(400),
-            min: Duration::ZERO,
             cap: timeout,
+            ..crate::ring::Settle::ACTION
         },
     );
     Ok(if s.quiet {
-        format!(
-            "the screen is still (after {:.1} s)",
-            s.waited.as_secs_f64()
-        )
+        match s.first_move {
+            Some(m) => format!(
+                "the screen is still (it moved after {:.1} s, and stopped by {:.1} s)",
+                m.as_secs_f64(),
+                s.waited.as_secs_f64()
+            ),
+            None => format!(
+                "the screen is still (after {:.1} s)",
+                s.waited.as_secs_f64()
+            ),
+        }
     } else {
         bail!(
             "the screen was still changing after {:.0} s (an animation or a video?)",
@@ -405,7 +411,7 @@ fn point_role(
         )),
         [r] if r.starts_with('@') => {
             let (e, orient) = ax::resolve_with_orientation(dev, r)?;
-            let (x, y) = e.center();
+            let (x, y) = e.tap_point();
             Ok((x, y, describe(&e), e.role.clone(), orient))
         }
         [] => bail!("tap what? an element (@e3), a point (x y) or text"),
@@ -416,7 +422,7 @@ fn point_role(
             loop {
                 let s = ax::snapshot(dev)?;
                 if let Some(e) = ax::find(&s, &text) {
-                    let (x, y) = e.center();
+                    let (x, y) = e.tap_point();
                     return Ok((x, y, describe(e), e.role.clone(), s.orientation));
                 }
                 if start.elapsed() > Duration::from_secs(3) {
@@ -445,7 +451,8 @@ pub fn tap(dev: &Device, target: &[String], hold_ms: u64) -> Result<String> {
     let orient = orient.unwrap_or_else(|| input_orientation(dev));
     let (u, v) = upright_to_panel(scr, x, y, &orient);
     let mut h = hid(dev);
-    h.touch("down", u, v)?;
+    // a tap is never a system gesture, even on an element at the screen's edge (a tab bar, a bottom button)
+    h.touch_edge("down", u, v, "none")?;
     std::thread::sleep(Duration::from_millis(hold_ms.max(80)));
     h.touch("up", u, v)?;
     if role == "textfield" {

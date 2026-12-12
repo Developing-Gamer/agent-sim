@@ -351,9 +351,22 @@ fn act(
     action: impl FnOnce() -> Result<String>,
 ) -> Result<Value> {
     let mut ring = Ring::new(&dev.ring_path()?);
+    let debug = std::env::var_os("AGENT_SIM_DEBUG_SETTLE").is_some();
+    // when debugging, wait long for a first movement, to see how long apps take to answer
+    let how = if debug {
+        Settle {
+            react: Duration::from_secs(3),
+            ..how
+        }
+    } else {
+        how
+    };
     let before = ring.mark();
     let done = action()?;
     let settled = ring.settle(before.as_deref(), how);
+    if debug {
+        eprintln!("settle: {settled:?} ({done})");
+    }
     then_snapshot(sess, dev, done, Some(settled))
 }
 
@@ -526,7 +539,7 @@ fn call(sess: &mut Session, default_device: &str, name: &str, args: &Value) -> R
         }
         "press" => {
             let button = s(args, "button")?;
-            act(sess, &dev, Settle::ACTION, || cmd::press(&dev, button))
+            act(sess, &dev, Settle::BUTTON, || cmd::press(&dev, button))
         }
         "launch" => {
             let logs = args.get("logs").and_then(Value::as_bool).unwrap_or(false);

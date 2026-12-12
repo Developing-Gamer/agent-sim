@@ -116,6 +116,7 @@ impl Target {
                 id: s("identifier"),
                 states: vec![],
                 frame: [f("x"), f("y"), f("width"), f("height")],
+                point: None,
                 owner: v["appBundleId"].as_str().unwrap_or("").to_string(),
             });
         }

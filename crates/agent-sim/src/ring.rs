@@ -49,16 +49,22 @@ pub struct Settle {
 }
 
 impl Settle {
-    /// After a tap, a key, a scroll or a button.
+    /// After a tap, a key or a scroll. Measured on a 16-core VM, Settings took 190-450 ms to start moving after a
+    /// tap: a screen that has not moved after a second is taken as one the action did not change.
     pub const ACTION: Self = Self {
-        react: Duration::from_millis(500),
+        react: Duration::from_millis(1000),
         quiet: Duration::from_millis(250),
         min: Duration::ZERO,
-        cap: Duration::from_millis(2500),
+        cap: Duration::from_secs(3),
+    };
+    /// After a hardware button: SpringBoard took 490-545 ms to start going home.
+    pub const BUTTON: Self = Self {
+        react: Duration::from_millis(1200),
+        ..Self::ACTION
     };
     /// After an app was started (its launch animation is mostly over by then) or a URL opened (a page loads).
     pub const LOAD: Self = Self {
-        react: Duration::from_millis(800),
+        react: Duration::from_millis(1000),
         quiet: Duration::from_millis(400),
         min: Duration::ZERO,
         cap: Duration::from_secs(6),
@@ -73,6 +79,8 @@ pub struct Settled {
     /// It went still (false: it was still moving at the cap).
     pub quiet: bool,
     pub waited: Duration,
+    /// When it first moved, after the settle began (None: it had moved already, or never did).
+    pub first_move: Option<Duration>,
 }
 
 /// Whether two grids of the same frame size differ in more than `MOVED` of their pixels.
@@ -329,6 +337,7 @@ impl Ring {
         let mut prev = self.sample();
         let mut changed = matches!((before, &prev), (Some(b), Some((_, p))) if moved(b, p));
         let mut last_move = changed.then_some(start);
+        let mut first_move = None;
         loop {
             let now = start.elapsed();
             if now >= w.cap {
@@ -336,6 +345,7 @@ impl Ring {
                     changed,
                     quiet: false,
                     waited: now,
+                    first_move,
                 };
             }
             let still = last_move.map_or(now, |t| t.elapsed());
@@ -350,6 +360,7 @@ impl Ring {
                     changed,
                     quiet: true,
                     waited: now,
+                    first_move,
                 };
             }
             let seen = prev.as_ref().map_or_else(|| self.seq(), |(s, _)| *s);
@@ -357,6 +368,9 @@ impl Ring {
             let cur = self.sample();
             if let (Some((s0, a)), Some((s1, b))) = (&prev, &cur) {
                 if s0 != s1 && moved(a, b) {
+                    if !changed {
+                        first_move = Some(start.elapsed());
+                    }
                     changed = true;
                     last_move = Some(Instant::now());
                 }
