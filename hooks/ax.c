@@ -27,8 +27,10 @@
 #include <dirent.h>
 #include <errno.h>
 #include <sys/stat.h>
+#include <math.h>
 
 typedef struct { double x, y, w, h; } Rect;
+typedef struct { double x, y; } Pt;
 #define SEL_(s) sel_registerName(s)
 #define SEND(r, o, s, ...) ((r (*)(id, SEL, ##__VA_ARGS__))objc_msgSend)
 
@@ -123,7 +125,44 @@ static void emit(id e) {
 	for (size_t i = 0; i < sizeof kTraits / sizeof *kTraits; i++)
 		if (traits & kTraits[i].bit) { if (k++) puts_(","); putstr(kTraits[i].name); }
 	if (kind(e, "UITextField") || kind(e, "UITextView")) { if (k++) puts_(","); putstr("text-field"); }
-	putf("],\"frame\":[%.1f,%.1f,%.1f,%.1f]}", f.x, f.y, f.w, f.h);
+	putf("],\"frame\":[%.1f,%.1f,%.1f,%.1f]", f.x, f.y, f.w, f.h);
+	// where VoiceOver (and a finger) activates it, when that is not the middle: a row's switch, a slider's thumb
+	if (responds(e, "accessibilityActivationPoint")) {
+		Pt p = SEND(Pt, e, "accessibilityActivationPoint")(e, SEL_("accessibilityActivationPoint"));
+		double cx = f.x + f.w / 2, cy = f.y + f.h / 2;
+		bool inside = p.x >= f.x && p.x <= f.x + f.w && p.y >= f.y && p.y <= f.y + f.h;
+		if (inside && (fabs(p.x - cx) > 1 || fabs(p.y - cy) > 1)) putf(",\"point\":[%.1f,%.1f]", p.x, p.y, 0, 0);
+	}
+	puts_("}");
+}
+
+// The switches on screen (UISwitch, which SwiftUI's Toggle draws too), as screen frames: a row that holds one is
+// toggled by its switch, not by its middle, which is its label.
+static int g_nswitches;
+static void switches(id v, int depth) {
+	if (!v || depth > 60 || g_nswitches >= 64) return;
+	if (getb(v, "isHidden") || getd(v, "alpha") < 0.01) return;
+	if (kind(v, "UISwitch")) {
+		Rect f = frame_of(v);
+		if (f.w > 0 && f.h > 0) putf(g_nswitches++ ? ",[%.1f,%.1f,%.1f,%.1f]" : "[%.1f,%.1f,%.1f,%.1f]", f.x, f.y, f.w, f.h);
+		return;
+	}
+	id subs = get(v, "subviews");
+	for (unsigned long i = 0, m = count(subs); i < m; i++) switches(at(subs, i), depth + 1);
+}
+
+// The view VoiceOver keeps its focus in (accessibilityViewIsModal: a sheet, an alert, a menu), the topmost visible
+// one: what is behind it cannot be reached, so it is not listed.
+static id find_modal(id v, int depth) {
+	if (!v || depth > 60) return nil;
+	if (getb(v, "isHidden") || getd(v, "alpha") < 0.01 || getb(v, "accessibilityElementsHidden")) return nil;
+	id found = getb(v, "accessibilityViewIsModal") && depth > 0 ? v : nil;
+	id subs = get(v, "subviews");
+	for (unsigned long i = 0, m = count(subs); i < m; i++) {  // later subviews are drawn over earlier ones
+		id inner = find_modal(at(subs, i), depth + 1);
+		if (inner) found = inner;
+	}
+	return found;
 }
 
 // the web views on screen (their content is in WebContent's answer)
@@ -580,6 +619,58 @@ static id app_windows(id app) {
 	return count(arr) ? arr : wins;
 }
 
+// An app: "fill\n<x> <y> <replace>\n<text>": the text field at x, y (screen points) takes focus and the text, with no
+// tap and no wait for focus to arrive: the view hit there, or the nearest view above it that takes text input, is made
+// first responder, its text selected first with replace 1, and the text inserted as the keyboard inserts it. The
+// answer: "ok <class> <x> <y> <w> <h>" (the field's screen frame, to check it is the one meant), "web" (a web page's
+// field: WebKit's content view takes the focus, not the page's input) or "no-field".
+static void fill(char *req, const char *answer) {
+	double x = 0, y = 0;
+	int replace = 0;
+	char *text = strchr(req, '\n');
+	if (!text || sscanf(req, "%lf %lf %d", &x, &y, &replace) < 2) {
+		write_file(answer, "unknown", 7);
+		return;
+	}
+	text++;
+	id app = SEND(id, (id)objc_getClass("UIApplication"), "sharedApplication")((id)objc_getClass("UIApplication"), SEL_("sharedApplication"));
+	id wins = app_windows(app), field = nil;
+	typedef struct { double x, y; } P;
+	// the topmost window first: later windows of app_windows are not ordered, so take the highest level that hits
+	double best = -1e9;
+	for (unsigned long i = 0, m = count(wins); i < m; i++) {
+		id win = at(wins, i);
+		if (getb(win, "isHidden") || getd(win, "alpha") < 0.01 || is_aux_system_window(win)) continue;
+		double level = getd(win, "windowLevel");
+		if (level < best) continue;
+		P p = SEND(P, win, "convertPoint:fromWindow:", P, id)(win, SEL_("convertPoint:fromWindow:"), (P){x, y}, nil);
+		id v = SEND(id, win, "hitTest:withEvent:", P, id)(win, SEL_("hitTest:withEvent:"), p, nil);
+		for (id u = v; u; u = get(u, "superview")) {
+			if (responds(u, "insertText:") && responds(u, "beginningOfDocument")) {
+				field = u;
+				best = level;
+				break;
+			}
+		}
+	}
+	if (!field) {
+		write_file(answer, "no-field", 8);
+		return;
+	}
+	if (strstr(object_getClassName(field), "WKContentView")) {
+		write_file(answer, "web", 3);
+		return;
+	}
+	if (!getb(field, "isFirstResponder")) SEND(bool, field, "becomeFirstResponder")(field, SEL_("becomeFirstResponder"));
+	if (replace && responds(field, "selectAll:")) SEND(void, field, "selectAll:", id)(field, SEL_("selectAll:"), nil);
+	if (*text) SEND(void, field, "insertText:", id)(field, SEL_("insertText:"), nsstring(text));
+	else if (replace && responds(field, "deleteBackward")) SEND(void, field, "deleteBackward")(field, SEL_("deleteBackward"));
+	Rect f = frame_of(field);
+	char out[256];
+	int n = snprintf(out, sizeof out, "ok %s %.1f %.1f %.1f %.1f", object_getClassName(field), f.x, f.y, f.w, f.h);
+	write_file(answer, out, n);
+}
+
 // An app: text for the field that has focus, in cmd-<pid>.txt ("insert\n<text>"), inserted as the software
 // keyboard inserts it (UIKeyInput insertText:). Key events from the hardware keyboard reached native fields but
 // lost most characters in web fields. The answer (ok, or no-field) goes to answer-<pid>.txt.
@@ -594,6 +685,10 @@ static bool app_request(void) {
 	unlink(path);
 	req[n] = 0;
 	snprintf(name, sizeof name, "answer-%d.txt", getpid());
+	if (!strncmp(req, "fill\n", 5)) {
+		fill(req + 5, name);
+		return true;
+	}
 	if (strncmp(req, "insert\n", 7)) {
 		write_file(name, "unknown", 7);
 		return true;
@@ -667,8 +762,14 @@ static void dump(void *ctx) {
 		puts_("{\"class\":"); putstr(object_getClassName(win));
 		putf(",\"level\":%.0f,\"elements\":[", level, 0, 0, 0);
 		emitted = 0;
-		walk(win, 0);
-		puts_("]}");
+		id modal = find_modal(win, 0);
+		walk(modal ? modal : win, 0);
+		puts_("],\"switches\":[");
+		g_nswitches = 0;
+		switches(modal ? modal : win, 0);
+		puts_("]");
+		if (modal) puts_(",\"modal\":true");
+		puts_("}");
 	}
 	putf("],\"ms\":%.0f,\"visits\":%.0f,\"waited\":%.0f,\"webviews\":[", ms_now() - t0, g_visits, waited, 0);
 	for (int i = 0; i < g_nwebviews; i++)

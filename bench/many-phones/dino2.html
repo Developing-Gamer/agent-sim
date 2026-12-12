@@ -1,0 +1,73 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>dino</title>
+<style>
+  html,body{margin:0;height:100%;background:#f7f7f7;overflow:hidden;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;touch-action:manipulation}
+  #stage{position:fixed;left:0;right:0;top:46%;height:150px;overflow:hidden;contain:strict}
+  .l{position:absolute;left:0;top:0;will-change:transform;transform:translate3d(0,0,0)}
+  #ground{top:117px;width:100%;height:2px;background:#535353}
+  #dash{top:119px;width:200%;height:18px;
+    background:repeating-linear-gradient(90deg,transparent 0 31px,#535353 31px 37px,transparent 37px 83px,#535353 83px 87px,transparent 87px 140px,#535353 140px 150px,transparent 150px 211px);
+    -webkit-mask:repeating-linear-gradient(0deg,#000 0 2px,transparent 2px 7px);mask:repeating-linear-gradient(0deg,#000 0 2px,transparent 2px 7px)}
+  #dino{width:44px;height:47px}
+  #dino canvas{position:absolute;left:0;top:0}
+  #over{left:0;right:0;top:20px;text-align:center;font:700 22px -apple-system,Helvetica,sans-serif;color:#535353;display:none;width:100%}
+  #score{left:0;top:6px;width:100%;text-align:right;font:600 15px -apple-system,Helvetica,sans-serif;color:#535353;padding-right:12px;box-sizing:border-box}
+  .cactus div{position:absolute;background:#535353}
+</style></head>
+<body><div id="stage">
+  <div id="ground" class="l"></div><div id="dash" class="l"></div>
+  <div id="dino" class="l"><canvas id="d0" width="44" height="47"></canvas><canvas id="d1" width="44" height="47"></canvas></div>
+  <div id="score" class="l"></div><div id="over" class="l">G A M E &nbsp; O V E R</div>
+</div>
+<script>
+// Chrome-dino-style runner built from composited layers: sprites are drawn once and only transforms change per frame.
+const q = new URLSearchParams(location.search);
+const BASE = +(q.get('speed') || 300), MAXV = BASE * 1.6, FPS = +(q.get('fps') || 60);
+const stage = document.getElementById('stage'), W = stage.getBoundingClientRect().width;
+const GY = 117, DX = 36, DW = 44, DH = 47, G = 1500, V0 = -620;
+const $ = id => document.getElementById(id);
+const dino = $('dino'), dash = $('dash'), score = $('score'), over = $('over'), d0 = $('d0'), d1 = $('d1');
+const DARK = '#535353';
+function sprite(cv, f){ const c = cv.getContext('2d'); c.fillStyle = DARK; const b = 0;
+  c.fillRect(16,b,28,20); c.fillRect(26,b+20,8,6); c.fillRect(4,b+18,26,22); c.fillRect(0,b+22,8,10); c.fillRect(30,b+26,8,4);
+  c.fillRect(8,b+40,7,f?7:3); c.fillRect(20,b+40,7,f?3:7); c.clearRect(34,b+4,5,5); }
+sprite(d0, 0); sprite(d1, 1); d1.style.visibility = 'hidden';
+let y = 0, vy = 0, v, sc, hi = 0, dead, deadAt, dist, nextGap, obs = [], leg = 0, legT = 0, shown = '';
+function reset(){ for (const o of obs) o.el.remove(); obs = []; y = 0; vy = 0; v = BASE; sc = 0; dead = false; dist = 0; nextGap = 380; over.style.display = 'none'; }
+reset();
+function jump(){ if (dead) { if (performance.now() - deadAt > 400) reset(); return; } if (y === 0) vy = V0; }
+addEventListener('pointerdown', e => { e.preventDefault(); jump(); }, {passive:false});
+addEventListener('touchstart', e => { e.preventDefault(); jump(); }, {passive:false});
+function spawn(){
+  const n = 1 + (Math.random() < 0.3 ? 1 : 0), h = Math.round(34 + Math.random()*16), w = 16*n + 4;
+  const el = document.createElement('div'); el.className = 'l cactus'; el.style.width = w + 'px'; el.style.height = h + 'px';
+  let html = '';
+  for (let i = 0; i < n; i++){ const px = i*16;
+    html += `<div style="left:${px+5}px;top:0;width:7px;height:${h}px"></div><div style="left:${px}px;top:10px;width:5px;height:4px"></div><div style="left:${px}px;top:10px;width:3px;height:14px"></div><div style="left:${px+12}px;top:14px;width:5px;height:4px"></div><div style="left:${px+14}px;top:14px;width:3px;height:12px"></div>`; }
+  el.innerHTML = html; el.style.transform = `translate3d(${W+20}px,${GY-h}px,0)`; stage.appendChild(el);
+  obs.push({el, x: W+20, w, h}); nextGap = v * (0.95 + Math.random()*0.7);
+}
+let last = performance.now(), acc = 0, n = 0;
+function frame(now){
+  requestAnimationFrame(frame);
+  acc += now - last; last = now;
+  if (acc < 1000/FPS - 2) return;           // optional frame cap (?fps=30)
+  const dt = Math.min(acc/1000, 0.05); acc = 0;
+  if (!dead){
+    v = Math.min(MAXV, v + dt*3);
+    vy += G*dt; y = Math.min(0, y + vy*dt); if (y === 0) vy = 0;
+    dist += v*dt; sc += v*dt*0.025; nextGap -= v*dt;
+    if (nextGap <= 0) spawn();
+    for (const o of obs){ o.x -= v*dt; o.el.style.transform = `translate3d(${o.x}px,${GY-o.h}px,0)`; }
+    while (obs.length && obs[0].x + obs[0].w < -10) obs.shift().el.remove();
+    for (const o of obs) if (o.x < DX+DW-8 && o.x+o.w > DX+6 && y > -(o.h-8)) { dead = true; deadAt = now; hi = Math.max(hi, Math.floor(sc)); over.style.display = 'block'; }
+    dash.style.transform = `translate3d(${-(dist*0.9 % 211)}px,0,0)`;
+    legT += dt; if (legT > 0.11) { legT = 0; leg ^= 1; d0.style.visibility = leg ? 'hidden' : 'visible'; d1.style.visibility = leg ? 'visible' : 'hidden'; }
+  } else if (now - deadAt > 700) reset();
+  dino.style.transform = `translate3d(${DX}px,${GY-DH+y}px,0)`;
+  if ((n++ & 7) === 0) { const t = (hi ? 'HI ' + String(hi).padStart(5,'0') + '  ' : '') + String(Math.floor(sc)).padStart(5,'0'); if (t !== shown) { score.textContent = shown = t; } }
+}
+requestAnimationFrame(frame);
+</script></body></html>

@@ -57,15 +57,14 @@ number, or moves one the wrong way, does not merge.
    └─ remote     set up and drive a phone on any SSH-reachable Linux VM
      │
      ▼
- x86Sim (upstream, GPL-3.0-or-later; run as a separate program, never linked)
+ x86Sim (GPL-3.0-or-later; run as a separate program, never linked)
    Darling · dynarmic · metal2vulkan · Apple's iOS runtime (downloaded on the user's machine)
 ```
 
 - **Rust** for agent-sim: one static binary, fast startup for agent calls, safe concurrency for the streamer.
   Shipped through GitHub Releases, Homebrew, `cargo install` and an npm wrapper, as Vercel Labs' agent-browser is.
 - **License boundary.** agent-sim is Apache-2.0 and talks to x86Sim only through its command line, files and sockets.
-  Changes inside x86Sim are GPL and go upstream as pull requests. Until they land, they live in a public fork as a
-  patch series, and agent-sim pins the fork's release.
+  Changes inside x86Sim are GPL and live in patches/x86sim as a patch series applied to the pinned x86Sim release.
 
 ## Phases
 
@@ -101,7 +100,7 @@ Work through these in order, benchmarking after each:
 4. **CPU placement.** Pin the phone's busiest threads (SpringBoard, backboardd, the frontmost app, mtlvk) to
    dedicated cores, use huge pages for the translation cache, and measure kernels 6.11+.
 5. **Input latency.** Trace a touch from the socket to the published frame and remove the waits on that path.
-   Fixes inside x86Sim go upstream.
+   Fixes inside x86Sim go in patches/x86sim.
 6. **Saved phones.** Snapshot a booted phone and resume it, so a new session does not boot at all. Works as a
    VM memory snapshot on providers that have them: a running phone back in 19 s on Freestyle (docs/BENCHMARKS.md).
 7. **Hardware.** Run the suite on common cloud VM types (for example AMD EPYC Zen 3 and Zen 5) and recommend one.
@@ -172,7 +171,7 @@ refused (checked with a device-tagged build of a system app). The sample-app lis
    from Apple, never redistributed), and nominative use of Apple's names. No Apple logos or artwork.
 2. **History check.** Read the full commit history and every file for secrets, private hosts and personal data.
 3. **README** with a short demo video, install in one command, the benchmark table, credits and limitations.
-4. **Docs**: setup, CLI reference, MCP, viewer, troubleshooting, architecture, how to contribute upstream.
+4. **Docs**: setup, CLI reference, MCP, viewer, troubleshooting, architecture, how to contribute.
 5. **Releases**: signed Linux binaries, Homebrew tap, crates.io, npm wrapper, a changelog, semantic versions.
 6. **Community**: issue templates, a code of conduct, a security policy, labels for good first issues.
 7. **Launch**: make the repository public, publish 0.1.0, then announce with the benchmark numbers and the demo.
@@ -181,7 +180,7 @@ refused (checked with a device-tagged build of a system app). The sample-app lis
 
 | Risk | What we do |
 |---|---|
-| x86Sim changes or stops | pin releases; keep our fork's patch series small and upstreamed |
+| x86Sim changes or stops | pin releases; keep our patch series small and drop each patch a release makes unnecessary |
 | Apple's terms | never ship Apple software; the user downloads the runtime from Apple; get a legal read before 1.0 |
 | CPU rendering caps frame rate | fewer pixels, the Metal path, and GPU VMs as an option |
 | Accessibility tree not reachable | fall back to on-device OCR plus screenshots until it is |

@@ -1,0 +1,15 @@
+<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>jsbench</title></head>
+<body style="font:20px -apple-system"><div id="o">running</div><script>
+// A small mixed JS workload: numeric loop, objects/arrays, strings, sort, JSON; each timed, reported to the server.
+const t0 = performance.now();
+function T(name, f) { const a = performance.now(); f(); return [name, Math.round(performance.now() - a)]; }
+const r = [];
+r.push(T('loop', () => { let s = 0; for (let i = 0; i < 3e6; i++) s = (s + i * 7) % 1000003; window.x = s; }));
+r.push(T('objects', () => { const a = []; for (let i = 0; i < 2e5; i++) a.push({i, v: i * 1.5, s: 'k' + (i % 100)}); let s = 0; for (const o of a) s += o.v; window.y = s; }));
+r.push(T('strings', () => { let s = ''; for (let i = 0; i < 1e5; i++) s += String.fromCharCode(65 + i % 26); window.z = s.split('A').length; }));
+r.push(T('sort', () => { const a = Array.from({length: 2e5}, (_, i) => (i * 2654435761) % 1e6); a.sort((p, q) => p - q); window.w = a[5]; }));
+r.push(T('json', () => { const o = {list: Array.from({length: 2e4}, (_, i) => ({id: i, name: 'n' + i, tags: ['a', 'b']}))}; for (let k = 0; k < 5; k++) window.j = JSON.parse(JSON.stringify(o)).list.length; }));
+const total = Math.round(performance.now() - t0);
+document.getElementById('o').textContent = 'done ' + total + ' ms ' + JSON.stringify(r);
+fetch('/jsresult?tag=' + encodeURIComponent(new URLSearchParams(location.search).get('tag') || '') + '&total=' + total + '&' + r.map(([n, v]) => n + '=' + v).join('&')).catch(() => {});
+</script></body></html>

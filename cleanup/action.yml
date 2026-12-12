@@ -1,0 +1,42 @@
+name: agent-sim cleanup
+description: Collect what the phones show, upload the test artifacts and stop the phones. Run it with `if always()`.
+author: Developing-Gamer
+
+inputs:
+  artifacts:
+    description: >
+      The directory `agent-sim test --artifacts` wrote (failure screenshots, videos, logs, index.html). The phones'
+      screens and states at the end of the job are added under phones/.
+    default: agent-sim-artifacts
+  name:
+    description: The name of the uploaded artifact.
+    default: agent-sim-artifacts
+  retention-days:
+    description: How long GitHub keeps the upload.
+    default: "14"
+  collect:
+    description: Add each running phone's screenshot, UI snapshot and state under phones/.
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    # composite actions have no post step: this action is a step of its own, run with `if: always()`
+    - name: Collect from the phones
+      if: inputs.collect == 'true'
+      shell: bash
+      env:
+        ARTIFACTS: ${{ inputs.artifacts }}
+      run: '"$GITHUB_ACTION_PATH/../scripts/ci-action.sh" collect "$ARTIFACTS"'
+
+    - name: Upload
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ inputs.name }}
+        path: ${{ inputs.artifacts }}
+        retention-days: ${{ inputs.retention-days }}
+        if-no-files-found: ignore
+
+    - name: Stop the phones
+      shell: bash
+      run: '"$GITHUB_ACTION_PATH/../scripts/ci-action.sh" down'

@@ -6,14 +6,24 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+/// The Command key's HID usage.
+pub const KEY_COMMAND: u8 = 227;
 /// A touch shorter than this does not register as a tap in iOS; a click's press and release arrive together.
 const MIN_TAP: Duration = Duration::from_millis(80);
 /// Touches that begin this close to an edge are system gestures (home indicator, Control Center), as in
 /// Apple's Simulator.
 const EDGE: f64 = 0.04;
+/// How long a touch waits for phone.sh's watchdog to bring backboardd back (it restarts the whole phone, about a
+/// minute, when backboardd alone does not come back).
+const HEAL_WAIT: Duration = Duration::from_secs(180);
+/// How long the watchdog takes at most to notice that backboardd stopped serving the socket (three checks 5 s apart).
+const NOTICE_WAIT: Duration = Duration::from_secs(25);
 
 pub struct Hid {
     path: PathBuf,
+    /// phone.sh's watchdog for this phone: the file it keeps while it brings backboardd (which serves simhid)
+    /// back, and whether it runs.
+    watchdog: Option<(PathBuf, Box<dyn Fn() -> bool + Send>)>,
     sock: Option<UnixStream>,
     last_down: Instant,
     kb_warmed: bool,
@@ -84,19 +94,88 @@ impl Hid {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
+            watchdog: None,
             sock: None,
             last_down: Instant::now(),
             kb_warmed: false,
         }
     }
 
+    /// phone.sh's watchdog for the phone: the file it keeps while it restarts the phone's backboardd, and whether
+    /// it runs. A touch then waits for it instead of failing.
+    pub fn with_watchdog(
+        mut self,
+        marker: PathBuf,
+        running: impl Fn() -> bool + Send + 'static,
+    ) -> Self {
+        self.watchdog = Some((marker, Box::new(running)));
+        self
+    }
+
+    /// Whether the watchdog is bringing the phone back now (its file is there).
+    fn healing(&self) -> bool {
+        self.watchdog
+            .as_ref()
+            .is_some_and(|(marker, _)| marker.exists())
+    }
+
+    /// Whether to keep waiting for a socket that refuses connections: while the watchdog brings backboardd back (up
+    /// to HEAL_WAIT), and, when it runs, for the time it takes to notice that backboardd stopped (NOTICE_WAIT).
+    fn worth_waiting(&self, waited: Duration) -> bool {
+        let Some((_, running)) = &self.watchdog else {
+            return false;
+        };
+        waited < HEAL_WAIT && (self.healing() || (waited < NOTICE_WAIT && running()))
+    }
+
+    /// Connects to simhid, retrying for a second: a phone that has just booted can lack the socket for a moment.
+    /// While the watchdog brings the phone back it waits until that is done (the socket can answer before the phone
+    /// has finished starting again).
+    fn connect(&self) -> Result<UnixStream> {
+        let start = Instant::now();
+        let mut tries = 0;
+        let mut said = false;
+        let mut say = || {
+            if !said {
+                eprintln!(
+                    "agent-sim: the phone's touch input stopped; waiting for its watchdog to bring it back"
+                );
+                said = true;
+            }
+        };
+        loop {
+            if self.healing() && start.elapsed() < HEAL_WAIT {
+                say();
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            }
+            match UnixStream::connect(&self.path) {
+                Ok(s) => return Ok(s),
+                Err(_) if tries < 5 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                Err(_) if self.worth_waiting(start.elapsed()) => {
+                    say();
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "connecting to {} (the phone's touch input, served by backboardd; \
+                             `agent-sim up` restarts the phone)",
+                            self.path.display()
+                        )
+                    });
+                }
+            }
+        }
+    }
+
     fn send(&mut self, line: &str) -> Result<()> {
         for attempt in 0..2 {
             if self.sock.is_none() {
-                self.sock = Some(
-                    UnixStream::connect(&self.path)
-                        .with_context(|| format!("connecting to {}", self.path.display()))?,
-                );
+                self.sock = Some(self.connect()?);
             }
             let sock = self.sock.as_mut().unwrap();
             if sock.write_all(format!("{line}\n").as_bytes()).is_ok() {
@@ -132,6 +211,16 @@ impl Hid {
         }
     }
 
+    /// A touch going down at x, y as `edge` says (none, bottom, top, left, right) rather than as its position says.
+    pub fn touch_edge(&mut self, phase: &str, x: f64, y: f64, edge: &str) -> Result<()> {
+        if phase != "down" {
+            return self.touch(phase, x, y);
+        }
+        let (x, y) = (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0));
+        self.last_down = Instant::now();
+        self.send(&format!("touch down {x:.5} {y:.5} {edge}"))
+    }
+
     /// Two-finger touch (`phase` is down, move or up); coordinates are 0..1 on the physical panel.
     pub fn touch2(&mut self, phase: &str, p1: (f64, f64), p2: (f64, f64)) -> Result<()> {
         let (x1, y1) = (p1.0.clamp(0.0, 1.0), p1.1.clamp(0.0, 1.0));
@@ -165,23 +254,41 @@ impl Hid {
         ))
     }
 
+    /// One key (a HID usage on the keyboard page) going down or up.
+    pub fn key(&mut self, usage: u8, down: bool) -> Result<()> {
+        if down {
+            self.warm_keys()?;
+        }
+        self.send(&format!("key {} {usage}", if down { "down" } else { "up" }))
+    }
+
+    /// simhid sleeps on the first key command of a session for up to SIMHID_KB_TOUCH_GUARD_MS (1000 ms) after a touch
+    /// lift or SIMHID_KB_FIRST_SETTLE_MS (800 ms) on first attach. Lines sent while it sleeps queue in the socket and
+    /// then drain back-to-back in <1 ms, scrambling Shift, dropping trailing keys and making a held key a zero-length
+    /// press. A harmless release of F24, a key nothing holds, goes first (not of a modifier, which an earlier
+    /// `key shift --down` may be holding), and its settle is waited out.
+    fn warm_keys(&mut self) -> Result<()> {
+        const WARMUP_SETTLE: Duration = Duration::from_millis(1050);
+        if !self.kb_warmed {
+            self.send("key up 115")?;
+            std::thread::sleep(WARMUP_SETTLE);
+            self.kb_warmed = true;
+        }
+        Ok(())
+    }
+
     /// Types `s` key by key. Keys pressed back to back were dropped (a web field kept one character of
     /// seventeen, a search field five of nine): each key is held and followed by a pause, as a fast typist's are.
     pub fn text(&mut self, s: &str) -> Result<()> {
         const HOLD: Duration = Duration::from_millis(25);
         const GAP: Duration = Duration::from_millis(40);
-        // simhid sleeps on the first key command of a session for up to SIMHID_KB_TOUCH_GUARD_MS (1000 ms)
-        // after a touch lift or SIMHID_KB_FIRST_SETTLE_MS (800 ms) on first attach. Lines sent while it
-        // sleeps queue in the socket and then drain back-to-back in <1 ms, scrambling Shift and dropping
-        // trailing keys. Warm up with a harmless Shift release and wait for simhid's settle to finish first.
-        const WARMUP_SETTLE: Duration = Duration::from_millis(1050);
         let keys: Vec<(u8, bool)> = s.chars().filter_map(key_usage).collect();
         if keys.is_empty() {
             return Ok(());
         }
-        if !self.kb_warmed && (keys.len() > 1 || keys[0].1) {
-            self.send("key up 225")?;
-            std::thread::sleep(WARMUP_SETTLE);
+        // one plain key (a Return) goes at once; more, or a shifted one, wait out simhid's settle first
+        if keys.len() > 1 || keys[0].1 {
+            self.warm_keys()?;
         }
         self.kb_warmed = true;
         for (usage, shift) in keys {
@@ -206,6 +313,47 @@ impl Hid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("agent-sim-input-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn waits_for_the_watchdog_only_while_it_can_help() {
+        let d = scratch("wait");
+        let marker = d.join(".agent-sim-healing");
+        // no watchdog: a refused socket is an error at once
+        assert!(!Hid::new(d.join("simhid.sock")).worth_waiting(Duration::ZERO));
+        // a watchdog that runs: waited for as long as it takes to notice
+        let watched = Hid::new(d.join("simhid.sock")).with_watchdog(marker.clone(), || true);
+        assert!(watched.worth_waiting(Duration::from_secs(5)));
+        assert!(!watched.worth_waiting(NOTICE_WAIT));
+        // none running: nothing will bring the socket back
+        let unwatched = Hid::new(d.join("simhid.sock")).with_watchdog(marker.clone(), || false);
+        assert!(!unwatched.worth_waiting(Duration::ZERO));
+        // while it heals the phone, up to HEAL_WAIT whether or not it is still seen running
+        std::fs::write(&marker, "").unwrap();
+        assert!(unwatched.healing());
+        assert!(unwatched.worth_waiting(Duration::from_secs(100)));
+        assert!(!unwatched.worth_waiting(HEAL_WAIT));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_refused_socket_without_a_watchdog_fails_fast() {
+        let d = scratch("fast");
+        let t = Instant::now();
+        let e = Hid::new(d.join("simhid.sock"))
+            .with_watchdog(d.join(".agent-sim-healing"), || false)
+            .connect()
+            .unwrap_err();
+        assert!(t.elapsed() < Duration::from_secs(3));
+        assert!(format!("{e:#}").contains("agent-sim up"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn keys_match_hid_usages() {
