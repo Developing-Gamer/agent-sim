@@ -375,8 +375,8 @@ pub fn wait_still(dev: &Device, timeout: Duration) -> Result<String> {
     })
 }
 
-pub fn snapshot(dev: &Device, json: bool) -> Result<String> {
-    let s = ax::snapshot(dev)?;
+pub fn snapshot(dev: &Device, json: bool, no_occlusion: bool) -> Result<String> {
+    let s = ax::snapshot_with_options(dev, no_occlusion)?;
     Ok(if json {
         serde_json::to_string_pretty(&s)?
     } else {

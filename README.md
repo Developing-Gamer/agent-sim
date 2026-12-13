@@ -95,7 +95,8 @@ agent-sim open https://example.com
 `snapshot` reads the accessibility tree of the app in front, the web pages it shows, and SpringBoard, so system
 alerts, the home screen and the status bar are in it too. While a sheet or an alert is up, only it is listed (what is
 behind it cannot be tapped), and each element's point is where a tap activates it: a row with a switch is tapped on
-its switch. Out-of-process pickers (the photo picker) are read as
+its switch. Controls covered by an opaque view in front of them are left out too (`snapshot --no-occlusion`, or
+`AGENT_SIM_NO_OCCLUSION=1`, lists them). Out-of-process pickers (the photo picker) are read as
 `app <bundle> (modal PhotosPicker)`, and a locked phone reads `lock screen`. Every command takes `--device NAME`; `agent-sim --help`
 lists them all; `agent-sim doctor` says what is missing when a setup or a boot fails.
 

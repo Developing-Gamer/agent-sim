@@ -6,6 +6,9 @@
   listed nothing: its controls are read from that process and placed where the sheet is (`app X (modal
   SharingUIService)`); `tap Copy` works in it. A popover is listed (only the modal view behind it was), and the App
   Switcher is named `app switcher` instead of `home screen` or the app under it. From PR #33 by Nyasha D. Chiroro.
+- `snapshot` leaves out controls covered by an opaque view in front of them (an overlay that is not a modal sheet),
+  which it listed as if they could be tapped; `snapshot --no-occlusion`, MCP `no_occlusion: true` or
+  `AGENT_SIM_NO_OCCLUSION=1` lists them. From PR #38 by Nyasha D. Chiroro.
 
 ## 0.3.0
 

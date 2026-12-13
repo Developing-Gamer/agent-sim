@@ -33,7 +33,9 @@ fn tools() -> Value {
         tool(
             "snapshot",
             "Read the phone's screen: one line per accessibility element (role, label, value, id, center point) with a reference like @e3 that tap accepts. Covers the app in front, system alerts, the home screen and the status bar.",
-            json!({}),
+            json!({
+                "no_occlusion": {"type": "boolean", "description": "Include elements occluded by opaque sibling views"}
+            }),
             &[]
         ),
         tool(
@@ -645,7 +647,11 @@ fn call(sess: &mut Session, default_device: &str, name: &str, args: &Value) -> R
     let text = |t: String| Ok(json!([{"type": "text", "text": t}]));
     match name {
         "snapshot" => {
-            let snap = cmd::snapshot(&dev, false)?;
+            let no_occ = args
+                .get("no_occlusion")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let snap = cmd::snapshot(&dev, false, no_occ)?;
             sess.shown.insert(dev.dir.clone(), snap.clone());
             text(snap)
         }

@@ -78,6 +78,9 @@ enum Command {
         /// Everything as JSON (frames, ids, hints, states).
         #[arg(long)]
         json: bool,
+        /// Include elements occluded by opaque sibling views (disables opaque-sibling pruning).
+        #[arg(long)]
+        no_occlusion: bool,
     },
     /// Save the screen as a PNG (a JPEG when the file ends in .jpg), or compare it with a baseline (--compare): exit 1
     /// when more than --tolerance percent of the pixels differ.
@@ -727,7 +730,7 @@ fn main() -> Result<()> {
         )),
         Command::Down => cmd::down(&name),
         Command::Status => cmd::status(),
-        Command::Snapshot { json } => say(cmd::snapshot(&dev()?, json)),
+        Command::Snapshot { json, no_occlusion } => say(cmd::snapshot(&dev()?, json, no_occlusion)),
         Command::Screenshot {
             out,
             compare: None,

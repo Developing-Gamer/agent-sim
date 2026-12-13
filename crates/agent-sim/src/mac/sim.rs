@@ -238,7 +238,7 @@ pub fn phone_command(device: &str, command: &Command) -> Result<String> {
             std::fs::write(&out, t.screenshot_png()?)?;
             out.display().to_string()
         }
-        Command::Snapshot { json } => {
+        Command::Snapshot { json, .. } => {
             let s = t.snapshot()?;
             std::fs::write(t.state_file()?, serde_json::to_vec(&s)?)?;
             if *json {
