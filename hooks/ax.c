@@ -286,6 +286,20 @@ static void walk(id o, int depth) {
 	}
 }
 
+// What is drawn over the modal view, in its window: the views after it among its own siblings and its ancestors'
+// (a popover over the modal dimming view behind it, which is all find_modal finds).
+static void walk_above(id modal, id win) {
+	for (id v = modal; v && v != win;) {
+		id sup = get(v, "superview");
+		if (!sup) break;
+		id subs = get(sup, "subviews");
+		unsigned long m = count(subs), i = 0;
+		while (i < m && at(subs, i) != v) i++;
+		for (i++; i < m; i++) walk(at(subs, i), 1);
+		v = sup;
+	}
+}
+
 static char dir[1024];
 static void write_file(const char *name, const char *data, size_t n) {
 	char path[1200], tmp[1240];
@@ -764,6 +778,7 @@ static void dump(void *ctx) {
 		emitted = 0;
 		id modal = find_modal(win, 0);
 		walk(modal ? modal : win, 0);
+		if (modal) walk_above(modal, win);
 		puts_("],\"switches\":[");
 		g_nswitches = 0;
 		switches(modal ? modal : win, 0);

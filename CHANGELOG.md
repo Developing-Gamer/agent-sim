@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- `snapshot` lists a share sheet (`UIActivityViewController`), which runs in another process (SharingUIService) and
+  listed nothing: its controls are read from that process and placed where the sheet is (`app X (modal
+  SharingUIService)`); `tap Copy` works in it. A popover is listed (only the modal view behind it was), and the App
+  Switcher is named `app switcher` instead of `home screen` or the app under it. From PR #33 by Nyasha D. Chiroro.
+
 ## 0.3.0
 
 - A phone whose SpringBoard exited and was not started again (launchd_sim missed its exit once, as SpringBoard

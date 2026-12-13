@@ -124,6 +124,7 @@ impl Target {
             app: v["appBundleId"].as_str().map(str::to_string),
             locked: false,
             notification_center: false,
+            switcher: false,
             modal: None,
             modal_not_answering: false,
             app_not_answering: false,
