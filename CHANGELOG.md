@@ -12,7 +12,7 @@
 - Taps on a sheet from another process land: `snapshot` placed Save to Files (and other out-of-process sheets) as if
   it filled the screen from the top, 71 points above where it is, so `tap Cancel` missed; it is now placed where the
   app shows it. An app built for an older iOS (laid out on a 393 x 852 phone, zoomed up to a 402 x 874 screen) is read
-  in screen points: its points were 2-3% short, enough to miss a row near the bottom of the screen.
+  in screen points: its points were 2-3% short, enough to miss a row near the bottom of the screen (and `type --into` filled the field below the one named).
 
 ## 0.3.0
 

@@ -768,7 +768,7 @@ static id app_windows(id app) {
 	return count(arr) ? arr : wins;
 }
 
-// An app: "fill\n<x> <y> <replace>\n<text>": the text field at x, y (screen points) takes focus and the text, with no
+// An app: "fill\n<x> <y> <replace>\n<text>": the text field at x, y (the app's points) takes focus and the text, with no
 // tap and no wait for focus to arrive: the view hit there, or the nearest view above it that takes text input, is made
 // first responder, its text selected first with replace 1, and the text inserted as the keyboard inserts it. The
 // answer: "ok <class> <x> <y> <w> <h>" (the field's screen frame, to check it is the one meant), "web" (a web page's

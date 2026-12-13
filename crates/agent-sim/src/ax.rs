@@ -444,6 +444,23 @@ fn zoom(seen: Option<[f64; 4]>, screen: phone::Screen) -> Option<(f64, f64)> {
     Some((kx, ky))
 }
 
+/// A screen point (as `snapshot` gives it) in the front app's own points, which its hook hit-tests in: an app built
+/// for an older iOS lays out on an older phone's screen that the phone zooms up (see `zoom`). Read from the front app
+/// and its dump the last snapshot left; the point unchanged when there are none.
+pub fn to_app_points(dev: &Device, x: f64, y: f64) -> (f64, f64) {
+    let dir = phone::data_dir(dev).join("tmp/agent-sim");
+    let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
+    let k = (|| {
+        let front: Front = serde_json::from_str(&read("front.json")?).ok()?;
+        let app: RawDump = serde_json::from_str(&read(&format!("ax-{}.json", front.pid))?).ok()?;
+        zoom(app.screen, phone::Screen::of(dev).ok()?)
+    })();
+    match k {
+        Some((kx, ky)) => (x / kx, y / ky),
+        None => (x, y),
+    }
+}
+
 fn zoom_windows(windows: &mut [RawWindow], k: Option<(f64, f64)>) {
     let Some((kx, ky)) = k else { return };
     for w in windows {
