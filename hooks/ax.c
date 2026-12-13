@@ -28,8 +28,10 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <sys/stat.h>
+#include <math.h>
 
 typedef struct { double x, y, w, h; } Rect;
+typedef struct { double x, y; } Pt;
 #define SEL_(s) sel_registerName(s)
 #define SEND(r, o, s, ...) ((r (*)(id, SEL, ##__VA_ARGS__))objc_msgSend)
 
@@ -123,7 +125,44 @@ static void emit(id e, Rect f) {
 	for (size_t i = 0; i < sizeof kTraits / sizeof *kTraits; i++)
 		if (traits & kTraits[i].bit) { if (k++) puts_(","); putstr(kTraits[i].name); }
 	if (kind(e, "UITextField") || kind(e, "UITextView")) { if (k++) puts_(","); putstr("text-field"); }
-	putf("],\"frame\":[%.1f,%.1f,%.1f,%.1f]}", f.x, f.y, f.w, f.h);
+	putf("],\"frame\":[%.1f,%.1f,%.1f,%.1f]", f.x, f.y, f.w, f.h);
+	// where VoiceOver (and a finger) activates it, when that is not the middle: a row's switch, a slider's thumb
+	if (responds(e, "accessibilityActivationPoint")) {
+		Pt p = SEND(Pt, e, "accessibilityActivationPoint")(e, SEL_("accessibilityActivationPoint"));
+		double cx = f.x + f.w / 2, cy = f.y + f.h / 2;
+		bool inside = p.x >= f.x && p.x <= f.x + f.w && p.y >= f.y && p.y <= f.y + f.h;
+		if (inside && (fabs(p.x - cx) > 1 || fabs(p.y - cy) > 1)) putf(",\"point\":[%.1f,%.1f]", p.x, p.y, 0, 0);
+	}
+	puts_("}");
+}
+
+// The switches on screen (UISwitch, which SwiftUI's Toggle draws too), as screen frames: a row that holds one is
+// toggled by its switch, not by its middle, which is its label.
+static int g_nswitches;
+static void switches(id v, int depth) {
+	if (!v || depth > 60 || g_nswitches >= 64) return;
+	if (getb(v, "isHidden") || getd(v, "alpha") < 0.01) return;
+	if (kind(v, "UISwitch")) {
+		Rect f = frame_of(v);
+		if (f.w > 0 && f.h > 0) putf(g_nswitches++ ? ",[%.1f,%.1f,%.1f,%.1f]" : "[%.1f,%.1f,%.1f,%.1f]", f.x, f.y, f.w, f.h);
+		return;
+	}
+	id subs = get(v, "subviews");
+	for (unsigned long i = 0, m = count(subs); i < m; i++) switches(at(subs, i), depth + 1);
+}
+
+// The view VoiceOver keeps its focus in (accessibilityViewIsModal: a sheet, an alert, a menu), the topmost visible
+// one: what is behind it cannot be reached, so it is not listed.
+static id find_modal(id v, int depth) {
+	if (!v || depth > 60) return nil;
+	if (getb(v, "isHidden") || getd(v, "alpha") < 0.01 || getb(v, "accessibilityElementsHidden")) return nil;
+	id found = getb(v, "accessibilityViewIsModal") && depth > 0 ? v : nil;
+	id subs = get(v, "subviews");
+	for (unsigned long i = 0, m = count(subs); i < m; i++) {  // later subviews are drawn over earlier ones
+		id inner = find_modal(at(subs, i), depth + 1);
+		if (inner) found = inner;
+	}
+	return found;
 }
 
 // Per-window painter-order buffers: solid opaque UIViews painted in a later UIView.subviews sibling
@@ -215,6 +254,16 @@ static Rect g_webviews[16];
 static int g_webview_pids[16];
 static int g_nwebviews;
 
+// remote FBScenes hosted inside this app (such as UIActivityViewController's SharingUIService popover)
+typedef struct {
+	int pid;
+	char bundle[128];
+	Rect frame;
+} HostedScene;
+static HostedScene g_hosted[16];
+static int g_nhosted;
+static bool g_is_springboard;
+
 static long g_visits;  // objects walked in the current dump (reported with its time)
 static double g_sent;  // when the CLI asked (Unix ms, from req-<pid>), to report how long the request waited
 static double unix_ms(void) {
@@ -242,17 +291,67 @@ static double ms_now(void) {
 	return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
 }
 
+static bool is_visible(id o) {
+	if (!o) return false;
+	if (getb(o, "accessibilityElementsHidden")) return false;
+	if (kind(o, "UIView") && (getb(o, "isHidden") || getd(o, "alpha") < 0.01)) return false;
+	return true;
+}
+
+// VoiceOver's accessibilityViewIsModal hides sibling elements behind the modal container while keeping
+// siblings presented above it (for example a _UIPopoverView sitting above a modal _UIPopoverDimmingView).
+static unsigned long modal_start(id arr, unsigned long n) {
+	unsigned long start = 0;
+	for (unsigned long i = 0; i < n; i++) {
+		id c = at(arr, i);
+		if (!is_visible(c) || !getb(c, "accessibilityViewIsModal")) continue;
+		Rect f = frame_of(c);
+		if (f.w > 0 && f.h > 0) start = i;
+	}
+	return start;
+}
+
+static void record_hosted_scene(id o) {
+	if (g_nhosted >= 16) return;
+	Rect f = frame_of(o);
+	if (f.w <= 0 || f.h <= 0) return;
+	id presenter = get(o, "presenter");
+	id scene = presenter ? get(presenter, "scene") : nil;
+	if (!scene) return;
+	int pid = 0;
+	const char *bundle = NULL;
+	id cp = get(scene, "clientProcess");
+	if (cp) {
+		pid = geti(cp, "pid");
+		bundle = utf8(get(cp, "bundleIdentifier"));
+	}
+	if (pid <= 0) {
+		id ch = get(scene, "clientHandle");
+		id ph = ch ? get(ch, "processHandle") : nil;
+		if (ph) pid = geti(ph, "pid");
+		if (!bundle && ch) bundle = utf8(get(ch, "bundleIdentifier"));
+	}
+	if (pid <= 0 || pid == getpid()) return;
+	if (bundle && strstr(bundle, "InputUI")) return;
+	for (int i = 0; i < g_nhosted; i++)
+		if (g_hosted[i].pid == pid) return;
+	g_hosted[g_nhosted].pid = pid;
+	snprintf(g_hosted[g_nhosted].bundle, sizeof g_hosted[g_nhosted].bundle, "%s", bundle ? bundle : "");
+	g_hosted[g_nhosted].frame = f;
+	g_nhosted++;
+}
+
 static void walk(id o, int depth, double eff_alpha, Rect clip, bool has_zpos, Rect wf) {
 	if (!o || depth > 60 || g_nelems >= MAX_ELEMS) return;
 	g_visits++;
-	if (getb(o, "accessibilityElementsHidden")) return;
+	if (!is_visible(o)) return;
+	if (!g_is_springboard && g_nhosted < 16 && kind(o, "_UIScenePresentationView"))
+		record_hosted_scene(o);
 	double next_alpha = eff_alpha;
 	Rect next_clip = clip;
 	bool next_zpos = has_zpos;
 	if (kind(o, "UIView")) {
-		double a = getd(o, "alpha");
-		if (getb(o, "isHidden") || a < 0.01) return;
-		next_alpha *= a;
+		next_alpha *= getd(o, "alpha");
 		id layer = get(o, "layer");
 		double zp = layer ? getd(layer, "zPosition") : 0.0;
 		if (zp > 0.001 || zp < -0.001) next_zpos = true;
@@ -287,7 +386,8 @@ static void walk(id o, int depth, double eff_alpha, Rect clip, bool has_zpos, Re
 	}
 	id kids = get(o, "accessibilityElements");
 	if (kids && count(kids)) {
-		for (unsigned long i = 0, n = count(kids); i < n; i++)
+		unsigned long n = count(kids);
+		for (unsigned long i = modal_start(kids, n); i < n; i++)
 			walk(at(kids, i), depth + 1, next_alpha, next_clip, next_zpos, wf);
 		return;
 	}
@@ -300,13 +400,28 @@ static void walk(id o, int depth, double eff_alpha, Rect clip, bool has_zpos, Re
 	}
 	if (kind(o, "UIView")) {
 		id subs = get(o, "subviews");
+		unsigned long m = count(subs);
 		int sub_e0 = g_nelems;
-		for (unsigned long i = 0, m = count(subs); i < m; i++) {
+		for (unsigned long i = modal_start(subs, m); i < m; i++) {
 			int e_before = g_nelems, o_before = g_noccs;
 			walk(at(subs, i), depth + 1, next_alpha, next_clip, next_zpos, wf);
 			if (g_prune_occluded && g_noccs > o_before && e_before > sub_e0)
 				mark_occluded(sub_e0, e_before, o_before, g_noccs, wf);
 		}
+	}
+}
+
+// What is drawn over the modal view, in its window: the views after it among its own siblings and its ancestors'
+// (a popover over the modal dimming view behind it, which is all find_modal finds).
+static void walk_above(id modal, id win, Rect wf) {
+	for (id v = modal; v && v != win;) {
+		id sup = get(v, "superview");
+		if (!sup) break;
+		id subs = get(sup, "subviews");
+		unsigned long m = count(subs), i = 0;
+		while (i < m && at(subs, i) != v) i++;
+		for (i++; i < m; i++) walk(at(subs, i), 1, 1.0, wf, false, wf);
+		v = sup;
 	}
 }
 
@@ -653,6 +768,58 @@ static id app_windows(id app) {
 	return count(arr) ? arr : wins;
 }
 
+// An app: "fill\n<x> <y> <replace>\n<text>": the text field at x, y (screen points) takes focus and the text, with no
+// tap and no wait for focus to arrive: the view hit there, or the nearest view above it that takes text input, is made
+// first responder, its text selected first with replace 1, and the text inserted as the keyboard inserts it. The
+// answer: "ok <class> <x> <y> <w> <h>" (the field's screen frame, to check it is the one meant), "web" (a web page's
+// field: WebKit's content view takes the focus, not the page's input) or "no-field".
+static void fill(char *req, const char *answer) {
+	double x = 0, y = 0;
+	int replace = 0;
+	char *text = strchr(req, '\n');
+	if (!text || sscanf(req, "%lf %lf %d", &x, &y, &replace) < 2) {
+		write_file(answer, "unknown", 7);
+		return;
+	}
+	text++;
+	id app = SEND(id, (id)objc_getClass("UIApplication"), "sharedApplication")((id)objc_getClass("UIApplication"), SEL_("sharedApplication"));
+	id wins = app_windows(app), field = nil;
+	typedef struct { double x, y; } P;
+	// the topmost window first: later windows of app_windows are not ordered, so take the highest level that hits
+	double best = -1e9;
+	for (unsigned long i = 0, m = count(wins); i < m; i++) {
+		id win = at(wins, i);
+		if (getb(win, "isHidden") || getd(win, "alpha") < 0.01 || is_aux_system_window(win)) continue;
+		double level = getd(win, "windowLevel");
+		if (level < best) continue;
+		P p = SEND(P, win, "convertPoint:fromWindow:", P, id)(win, SEL_("convertPoint:fromWindow:"), (P){x, y}, nil);
+		id v = SEND(id, win, "hitTest:withEvent:", P, id)(win, SEL_("hitTest:withEvent:"), p, nil);
+		for (id u = v; u; u = get(u, "superview")) {
+			if (responds(u, "insertText:") && responds(u, "beginningOfDocument")) {
+				field = u;
+				best = level;
+				break;
+			}
+		}
+	}
+	if (!field) {
+		write_file(answer, "no-field", 8);
+		return;
+	}
+	if (strstr(object_getClassName(field), "WKContentView")) {
+		write_file(answer, "web", 3);
+		return;
+	}
+	if (!getb(field, "isFirstResponder")) SEND(bool, field, "becomeFirstResponder")(field, SEL_("becomeFirstResponder"));
+	if (replace && responds(field, "selectAll:")) SEND(void, field, "selectAll:", id)(field, SEL_("selectAll:"), nil);
+	if (*text) SEND(void, field, "insertText:", id)(field, SEL_("insertText:"), nsstring(text));
+	else if (replace && responds(field, "deleteBackward")) SEND(void, field, "deleteBackward")(field, SEL_("deleteBackward"));
+	Rect f = frame_of(field);
+	char out[256];
+	int n = snprintf(out, sizeof out, "ok %s %.1f %.1f %.1f %.1f", object_getClassName(field), f.x, f.y, f.w, f.h);
+	write_file(answer, out, n);
+}
+
 // An app: text for the field that has focus, in cmd-<pid>.txt ("insert\n<text>"), inserted as the software
 // keyboard inserts it (UIKeyInput insertText:). Key events from the hardware keyboard reached native fields but
 // lost most characters in web fields. The answer (ok, or no-field) goes to answer-<pid>.txt.
@@ -667,6 +834,10 @@ static bool app_request(void) {
 	unlink(path);
 	req[n] = 0;
 	snprintf(name, sizeof name, "answer-%d.txt", getpid());
+	if (!strncmp(req, "fill\n", 5)) {
+		fill(req + 5, name);
+		return true;
+	}
 	if (strncmp(req, "insert\n", 7)) {
 		write_file(name, "unknown", 7);
 		return true;
@@ -727,7 +898,9 @@ static void dump(void *ctx) {
 	int w = 0;
 	const char *orient = NULL;
 	bool sb = !strcmp(getprogname(), "SpringBoard");
+	g_is_springboard = sb;
 	g_nwebviews = 0;
+	g_nhosted = 0;
 	for (unsigned long i = 0, n = count(wins); i < n; i++) {
 		id win = at(wins, i);
 		if (getb(win, "isHidden") || getd(win, "alpha") < 0.01) continue;
@@ -745,12 +918,19 @@ static void dump(void *ctx) {
 		if (wf.w <= 0 || wf.h <= 0) wf = (Rect){0, 0, 10000, 10000};
 		g_win_ox = wf.x;
 		g_win_oy = wf.y;
-		walk(win, 0, 1.0, wf, false, wf);
+		id modal = find_modal(win, 0);
+		walk(modal ? modal : win, 0, 1.0, wf, false, wf);
+		if (modal) walk_above(modal, win, wf);
 		for (int e = 0; e < g_nelems; e++) {
 			if (g_elems[e].occluded) continue;
 			emit(g_elems[e].obj, g_elems[e].frame);
 		}
-		puts_("]}");
+		puts_("],\"switches\":[");
+		g_nswitches = 0;
+		switches(modal ? modal : win, 0);
+		puts_("]");
+		if (modal) puts_(",\"modal\":true");
+		puts_("}");
 	}
 	putf("],\"ms\":%.0f,\"visits\":%.0f,\"waited\":%.0f,\"webviews\":[", ms_now() - t0, g_visits, waited, 0);
 	for (int i = 0; i < g_nwebviews; i++)
@@ -771,6 +951,15 @@ static void dump(void *ctx) {
 		char t[32];
 		int n = snprintf(t, sizeof t, "%s%d", wp++ ? "," : "", wpid);
 		put(t, n);
+	}
+	puts_("],\"hosted_scenes\":[");
+	for (int i = 0; i < g_nhosted; i++) {
+		char t[64];
+		int n = snprintf(t, sizeof t, "%s{\"pid\":%d,\"bundle\":", i ? "," : "", g_hosted[i].pid);
+		put(t, n);
+		putstr(g_hosted[i].bundle);
+		putf(",\"frame\":[%.1f,%.1f,%.1f,%.1f]}", g_hosted[i].frame.x, g_hosted[i].frame.y,
+			g_hosted[i].frame.w, g_hosted[i].frame.h);
 	}
 	puts_("]");
 	if (orient) {

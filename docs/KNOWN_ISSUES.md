@@ -25,9 +25,19 @@ x86Sim are reported there with the evidence below.
 | `snapshot` is empty after a fresh setup: `home screen` with no elements, Settings shows only `app com.apple.Preferences`, `wait` times out (issue #8) | UIKit describes controls only while `ApplicationAccessibilityEnabled` and `AccessibilityEnabled` are 1. Setup writes them after the first boot; on one machine both read 0 afterwards, with `AXSDidResetD22Preferences` set, which points to a first-boot preferences migration that ran after the write (not seen on the VMs agent-sim is tested on) | `phone.sh wait` checks both keys after every boot and writes them back (about 1 s); a running phone takes the change at once. Reproduced by setting both to 0 and restarting the phone: before, every snapshot was empty; after, the boot turns them on again |
 | Stopping an app and starting it again at once: the new process dies during startup, and after a few in a row SpringBoard stops answering while `status` says running (issue #6) | Probably RunningBoard and FrontBoard still tearing the old process down when the launch arrives (the reporter's logs show the new process dying before `dyld_sim` finishes), with `x86sim launch --terminate-running-process` stopping and starting inside one command; not confirmed. `status` only looked for the SpringBoard and Darling processes, which a hung phone still has | `launch` waits out 1.5 s after `terminate` of the same app; `launch --logs` stops a running app itself and waits for its exit instead of using that flag. `status` asks SpringBoard and prints `hung` when it stays silent for 8 s, and `snapshot` and any x86Sim command that times out say the phone is hung and that `agent-sim up` restarts it. The startup deaths did not reproduce on an 8 vCPU Zen 3 VM (8 of 8 relaunches lived with and without the pause), so the pause follows the reporter's measurements (8 of 8 with it); a hung SpringBoard was simulated by stopping its process |
 | A document copied into On My iPhone with an accented or non-Latin name is listed in Files but does not open ("not found") | Foundation looks files up by their decomposed (NFD) name, as on HFS+; the Linux disk compares bytes, and Linux tools write composed (NFC) names | `files push` writes every name decomposed; `files ls` and `files rm` take names as typed |
-| `agent-sim clipboard` (read) timed out and left SpringBoard hung until the phone was restarted | The hook read `UIPasteboard.generalPasteboard.string` on SpringBoard's main queue; iOS's paste authorization needs that same queue. Seen on iOS 27.2 with x86Sim 0.5.3 even when agent-sim had set the text itself (the read hung SpringBoard each time) | Reading is not supported: `clipboard` without text says so at once and the hook answers `unsupported` without touching the pasteboard, so an older `agent-sim` cannot hang a phone with the new hook. `clipboard TEXT` still sets it |
+| On x86Sim 0.7.2 and later the phone never drew a frame ("shows no frame after 3 minutes", "Darling did not start"); the container's launchd sat idle and `darling shell` found no `shellspawn.sock` | Since 0.7.2 the boot creates `System/Library/LaunchDaemons` in the phone's Darling prefix (to make some of the container's own daemons start on demand). Under a umask of 0002, Ubuntu's default for a user with their own group and the umask of the test VM's systemd user session, that folder is group-writable, and Darling's launchd loads no system daemon from it, so nothing ever starts. The same folder, made 0755, boots in 85 s | `phone.sh` and `setup-vm.sh` run with umask 022, the phone's systemd unit gets `UMask=0022`, and `phone.sh` makes the system folders of a prefix created before this not group-writable |
+| On x86Sim 0.7.x with its pre-translated image, SpringBoard restarted over and over and no app came to the front; Safari, Maps, Photos, Files and the photo picker quit at once (`dynarmic: shared code cache full`) | x86Sim gives each process one code cache of at most 2000 MB and loads the shared pre-translated image (up to about 1736 MB) into it, leaving about 260 MB for code the process translates as it runs. With app accessibility on, which `snapshot` needs, apps translate more than that | `phone.sh` gives every app and ExtensionKit extension of the runtime and of the installed apps (by executable, in x86Sim's per-program environment) its own 2000 MB cache without the image (`X86SIM_A64_AOT=0`); daemons keep it. On the test VM: every app opens and nothing quits; idle memory 2.7 GB, against 2.1 GB with the image for everything (where Maps and Photos quit) and 3.7 GB with no image. `install` refreshes the list; `AGENT_SIM_JIT_LIVE=0` turns it off |
+| `agent-sim clipboard` (read) timed out and left SpringBoard hung until the phone was restarted | The hook read `UIPasteboard.generalPasteboard.string` on SpringBoard's main queue; iOS's paste authorization needs that same queue. Seen on iOS 27.2 with x86Sim 0.5.3 even when agent-sim had set the text itself (the read hung SpringBoard each time) | The hook answers `unsupported` without touching the pasteboard, so an older `agent-sim` cannot hang a phone with the new hook. `clipboard` reads it through x86Sim's `pbpaste` (0.6 and later) and, on older releases, says so at once; `clipboard TEXT` sets it through SpringBoard |
+| On a Boat VM that was stopped and resumed no phone starts ("shows no frame after 3 minutes"), and setup's pre-translation ends with `only 0 of 115 chunks finished` (`Failed to bind socket: Invalid cross-device link`, `Address already in use`) | While Boat fetches the files (8 to 12 minutes measured) the home is on FUSE (`ascii-lazyfs`), on which Linux mounts no overlay. Darling falls back to fuse-overlayfs, where its server cannot make its socket, and records that in the prefix, so the pre-translation failed afterwards too. The same with x86Sim's own darlingserver | `phone.sh` and `setup-vm.sh` wait for the files and make such a prefix anew (`scripts/prefix-fs.sh`). `~/.cache/x86sim`, with the pre-translated image, did not come back after a resume: run `agent-sim setup` again |
 
 ## Open
+
+### Running two x86Sim versions side by side
+
+x86Sim keeps its shared symlinks (`cli`, `host`, `darling-prefix`...) in its data directory pointing at the version that
+ran last, so two versions must not share one data directory (`X86SIM_DATA`, `X86SIM_CACHE`). A phone killed while Darling's
+system mode is setting up its overlay can leave a root-owned `fuse-overlayfs` in the phone's systemd unit, and the next
+start then fails with "already loaded"; `sudo pkill fuse-overlayfs` and `systemctl --user reset-failed` clear it.
 
 ### Lost dead-name notifications (root cause, in Darling)
 
@@ -54,11 +64,16 @@ itself is stuck; `agent-sim terminate com.apple.mobilesafari`, then `agent-sim o
 
 ### The phone can stop all at once (Darling's server exits)
 
-Seen twice in about six hours of heavy use: every app and service freezes and no new frame is drawn (the stream and
-`record` show a still picture, `snapshot` and `launch` time out). Darling's server process has exited, with no crash in
-the kernel log, no core and nothing in its own log (with `DSERVER_LOG_CATEGORIES=dtape`, which `phone.sh` now passes
-through, its last entries were RunningBoard resuming a process). `agent-sim status` reports the phone as crashed, and the
-commands that read the screen say so; `agent-sim up` brings it back in about 20 s. Cause not found yet.
+Every app and service freezes and no new frame is drawn (the stream and `record` show a still picture, `snapshot` and
+`launch` time out, the touch socket refuses connections); every process's x86Sim log ends in `native abort()` with no
+frames after it. Darling's server process has exited. One cause is found and fixed: with eight or more phones on 8
+cores it happened in most sessions, and two cores showed darlingserver freeing the microthread stack a signal's
+interrupt was still being handled on, then running on another thread's frames
+(`patches/x86sim/0004-darlingserver-keep-the-interrupt-handlers-stack.patch`; docs/BENCHMARKS.md). Before that it had
+been seen twice in about six hours of heavy use of one phone, with nothing in the server's log; whether that was the
+same cause is not known. When it happens anyway, the phone's watchdog (`phone.sh watch`) restarts the phone in about
+45 s, `agent-sim status` says it is recovering, and touches wait for it; with `AGENT_SIM_WATCH=0`, `agent-sim status`
+reports the phone as crashed and `agent-sim up` brings it back.
 
 ### Video does not play in Safari
 
@@ -80,7 +95,7 @@ problem. `snapshot` waits up to 10 s for the app (8 s for web content) rather th
 
 `x86sim aot update` sometimes stops with "constant pool conflict" on one library (seen on SpringBoard after training
 runs from several phones). The image already built stays in use, so the phone runs; that library's newly hot code is
-translated as it runs instead. setup-vm.sh carries on with a warning. An x86Sim issue, to report upstream.
+translated as it runs instead. setup-vm.sh carries on with a warning.
 
 ### Siri does not open
 

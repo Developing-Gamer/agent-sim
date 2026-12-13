@@ -38,11 +38,22 @@ pub fn status() -> Result<()> {
             .and_then(|m| m.get("SIMULATOR_MODEL_IDENTIFIER").cloned())
             .unwrap_or_default();
         let state = match phone::health(&dev) {
+            // a phone kept by `agent-sim snapshot-phone save`, never booted itself
+            phone::Health::Stopped if name.starts_with("snap-") => "saved (snapshot-phone)",
             phone::Health::Running => match phone::springboard_answers(&dev) {
                 Some(false) => "hung (SpringBoard does not answer; `agent-sim up` restarts it)",
+                _ if dev.healing_marker().exists() => {
+                    "recovering (its touch input stopped; the watchdog is bringing it back)"
+                }
+                _ if !phone::touch_answers(&dev) => {
+                    "touch input down (backboardd stopped; `agent-sim up` restarts it)"
+                }
                 _ => "running",
             },
             phone::Health::Stopped => "stopped",
+            phone::Health::Crashed if dev.healing_marker().exists() => {
+                "recovering (Darling's server exited; the watchdog is restarting the phone)"
+            }
             phone::Health::Crashed => {
                 "crashed (Darling's server exited; `agent-sim up` restarts it)"
             }
@@ -139,6 +150,30 @@ pub(crate) fn upright_bounds(scr: Screen, orientation: &str) -> (f64, f64) {
 
 /// The screen as a PNG, upright as the user sees it: turned with the phone, as Apple's Simulator turns its window.
 pub fn screenshot_png(dev: &Device) -> Result<Vec<u8>> {
+    Ok(screenshot_image(dev, Shot::default())?.bytes)
+}
+
+/// How to take a screenshot: full size as PNG by default.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Shot {
+    /// JPEG of this quality (1-100) instead of PNG.
+    pub jpeg: Option<u8>,
+    /// Image pixels per screen point (1: the image's coordinates are the points `tap` takes). At most the
+    /// framebuffer's own scale; None keeps it.
+    pub scale: Option<f64>,
+    /// Only this rectangle, as x, y, width, height in screen points.
+    pub region: Option<[f64; 4]>,
+}
+
+pub struct Image {
+    pub bytes: Vec<u8>,
+    pub mime: &'static str,
+    pub width: usize,
+    pub height: usize,
+}
+
+/// The screen, upright, as `shot` asks.
+pub fn screenshot_image(dev: &Device, shot: Shot) -> Result<Image> {
     let mut ring = Ring::new(&dev.ring_path()?);
     let frame = ring
         .latest()
@@ -148,14 +183,86 @@ pub fn screenshot_png(dev: &Device) -> Result<Vec<u8>> {
     for px in frame.bgra.chunks_exact(4) {
         rgb.extend_from_slice(&[px[2], px[1], px[0]]);
     }
-    let (rgb, w, h) = rotate(rgb, w, h, &current_orientation(dev));
-    let mut png_bytes = Vec::new();
-    let mut enc = png::Encoder::new(&mut png_bytes, w as u32, h as u32);
-    enc.set_color(png::ColorType::Rgb);
-    enc.set_depth(png::BitDepth::Eight);
-    enc.set_compression(png::Compression::Fast);
-    enc.write_header()?.write_image_data(&rgb)?;
-    Ok(png_bytes)
+    let orientation = current_orientation(dev);
+    let (mut rgb, mut w, mut h) = rotate(rgb, w, h, &orientation);
+    if shot.scale.is_some() || shot.region.is_some() {
+        // the framebuffer's pixels per point (2 on agent-sim's phones, which draw at 2x)
+        let (bw, _) = upright_bounds(Screen::of(dev)?, &orientation);
+        let fs = w as f64 / bw;
+        if let Some([x, y, rw, rh]) = shot.region {
+            let x0 = ((x * fs).round().max(0.0) as usize).min(w);
+            let y0 = ((y * fs).round().max(0.0) as usize).min(h);
+            let x1 = (((x + rw) * fs).round().max(0.0) as usize).min(w);
+            let y1 = (((y + rh) * fs).round().max(0.0) as usize).min(h);
+            if x1 <= x0 || y1 <= y0 {
+                bail!("the region {x},{y} {rw}x{rh} is outside the screen");
+            }
+            rgb = crop(&rgb, w, x0, y0, x1, y1);
+            (w, h) = (x1 - x0, y1 - y0);
+        }
+        if let Some(s) = shot.scale {
+            let k = (s / fs).clamp(0.05, 1.0);
+            let (ow, oh) = (
+                ((w as f64 * k).round() as usize).max(1),
+                ((h as f64 * k).round() as usize).max(1),
+            );
+            if (ow, oh) != (w, h) {
+                rgb = shrink(&rgb, w, h, ow, oh);
+                (w, h) = (ow, oh);
+            }
+        }
+    }
+    let (bytes, mime) = match shot.jpeg {
+        Some(q) => (crate::jpeg::encode_rgb(&rgb, w, h, q), "image/jpeg"),
+        None => {
+            let mut png_bytes = Vec::new();
+            let mut enc = png::Encoder::new(&mut png_bytes, w as u32, h as u32);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_compression(png::Compression::Fast);
+            enc.write_header()?.write_image_data(&rgb)?;
+            (png_bytes, "image/png")
+        }
+    };
+    Ok(Image {
+        bytes,
+        mime,
+        width: w,
+        height: h,
+    })
+}
+
+/// The rows y0..y1 and columns x0..x1 of an RGB image `w` pixels wide.
+fn crop(src: &[u8], w: usize, x0: usize, y0: usize, x1: usize, y1: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity((x1 - x0) * (y1 - y0) * 3);
+    for y in y0..y1 {
+        out.extend_from_slice(&src[(y * w + x0) * 3..(y * w + x1) * 3]);
+    }
+    out
+}
+
+/// An RGB image made smaller by averaging the source pixels each output pixel covers (text stays legible, where
+/// picking one pixel in N would break thin strokes).
+fn shrink(src: &[u8], w: usize, h: usize, ow: usize, oh: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ow * oh * 3);
+    for oy in 0..oh {
+        let (y0, y1) = (oy * h / oh, ((oy + 1) * h / oh).max(oy * h / oh + 1));
+        for ox in 0..ow {
+            let (x0, x1) = (ox * w / ow, ((ox + 1) * w / ow).max(ox * w / ow + 1));
+            let mut sum = [0u32; 3];
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let p = (y * w + x) * 3;
+                    for c in 0..3 {
+                        sum[c] += src[p + c] as u32;
+                    }
+                }
+            }
+            let n = ((y1 - y0) * (x1 - x0)) as u32;
+            out.extend(sum.map(|s| ((s + n / 2) / n) as u8));
+        }
+    }
+    out
 }
 
 /// Turns an RGB image so a landscape or upside-down screen reads upright.
@@ -194,11 +301,78 @@ fn rotate(src: Vec<u8>, w: usize, h: usize, orientation: &str) -> (Vec<u8>, usiz
     }
 }
 
-pub fn screenshot(dev: &Device, out: Option<PathBuf>) -> Result<String> {
+pub fn screenshot(
+    dev: &Device,
+    out: Option<PathBuf>,
+    scale: Option<f64>,
+    region: Option<[f64; 4]>,
+    quality: u8,
+) -> Result<String> {
     let out = out.unwrap_or_else(|| PathBuf::from("screenshot.png"));
-    std::fs::write(&out, screenshot_png(dev)?)
-        .with_context(|| format!("writing {}", out.display()))?;
-    Ok(out.display().to_string())
+    let jpeg = out
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"))
+        .then_some(quality.clamp(1, 100));
+    let img = screenshot_image(
+        dev,
+        Shot {
+            jpeg,
+            scale,
+            region,
+        },
+    )?;
+    std::fs::write(&out, img.bytes).with_context(|| format!("writing {}", out.display()))?;
+    Ok(format!("{} ({}x{})", out.display(), img.width, img.height))
+}
+
+/// `X,Y,W,H` in screen points.
+pub fn parse_region(s: &str) -> Result<[f64; 4]> {
+    let v: Vec<f64> = s
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|p| !p.is_empty())
+        .map(|p| p.parse::<f64>())
+        .collect::<Result<_, _>>()
+        .with_context(|| format!("a region is X,Y,W,H in screen points (got {s:?})"))?;
+    match v[..] {
+        [x, y, w, h] if w > 0.0 && h > 0.0 => Ok([x, y, w, h]),
+        _ => bail!("a region is X,Y,W,H in screen points, with W and H above 0 (got {s:?})"),
+    }
+}
+
+/// Waits until the screen stops changing, up to `timeout`.
+pub fn wait_still(dev: &Device, timeout: Duration) -> Result<String> {
+    let mut ring = Ring::new(&dev.ring_path()?);
+    let before = ring.mark();
+    let s = ring.settle(
+        before.as_deref(),
+        crate::ring::Settle {
+            quiet: Duration::from_millis(400),
+            cap: timeout,
+            ..crate::ring::Settle::ACTION
+        },
+    );
+    if !s.seen {
+        bail!("the phone is not drawing (no frames to read): is it running?");
+    }
+    Ok(if s.quiet {
+        match s.first_move {
+            Some(m) => format!(
+                "the screen is still (it moved after {:.1} s, and stopped by {:.1} s)",
+                m.as_secs_f64(),
+                s.waited.as_secs_f64()
+            ),
+            None => format!(
+                "the screen is still (after {:.1} s)",
+                s.waited.as_secs_f64()
+            ),
+        }
+    } else {
+        bail!(
+            "the screen was still changing after {:.0} s (an animation or a video?)",
+            timeout.as_secs_f64()
+        )
+    })
 }
 
 pub fn snapshot(dev: &Device, json: bool, no_occlusion: bool) -> Result<String> {
@@ -240,7 +414,7 @@ fn point_role(
         )),
         [r] if r.starts_with('@') => {
             let (e, orient) = ax::resolve_with_orientation(dev, r)?;
-            let (x, y) = e.center();
+            let (x, y) = e.tap_point();
             Ok((x, y, describe(&e), e.role.clone(), orient))
         }
         [] => bail!("tap what? an element (@e3), a point (x y) or text"),
@@ -251,7 +425,7 @@ fn point_role(
             loop {
                 let s = ax::snapshot(dev)?;
                 if let Some(e) = ax::find(&s, &text) {
-                    let (x, y) = e.center();
+                    let (x, y) = e.tap_point();
                     return Ok((x, y, describe(e), e.role.clone(), s.orientation));
                 }
                 if start.elapsed() > Duration::from_secs(3) {
@@ -271,7 +445,7 @@ fn describe(e: &ax::Element) -> String {
 }
 
 fn hid(dev: &Device) -> Hid {
-    Hid::new(dev.hid_socket())
+    phone::hid(dev)
 }
 
 pub fn tap(dev: &Device, target: &[String], hold_ms: u64) -> Result<String> {
@@ -280,7 +454,8 @@ pub fn tap(dev: &Device, target: &[String], hold_ms: u64) -> Result<String> {
     let orient = orient.unwrap_or_else(|| input_orientation(dev));
     let (u, v) = upright_to_panel(scr, x, y, &orient);
     let mut h = hid(dev);
-    h.touch("down", u, v)?;
+    // a tap is never a system gesture, even on an element at the screen's edge (a tab bar, a bottom button)
+    h.touch_edge("down", u, v, "none")?;
     std::thread::sleep(Duration::from_millis(hold_ms.max(80)));
     h.touch("up", u, v)?;
     if role == "textfield" {
@@ -407,6 +582,39 @@ fn scroll_segment(bounds: (f64, f64), dir: &str, amount: f64) -> Result<((f64, f
 
 /// Scrolls the content: `down` shows what is below (the finger moves up), as on a phone.
 /// Slows into the endpoint and holds briefly before lifting so the next tap is not eaten by scroll deceleration.
+/// Unlocks the phone (it has no passcode): Home wakes a dark screen, then a swipe up from the bottom edge opens it, as
+/// on a phone. Answers once the Lock Screen is gone.
+pub fn unlock(dev: &Device) -> Result<String> {
+    if !ax::snapshot(dev)?.locked {
+        return Ok("the phone is not locked".into());
+    }
+    press(dev, "home", 100)?;
+    std::thread::sleep(Duration::from_millis(400));
+    let scr = Screen::of(dev)?;
+    let orient = input_orientation(dev);
+    let (w, h) = upright_bounds(scr, &orient);
+    let start = Instant::now();
+    for _ in 0..3 {
+        // from the bottom edge (a system gesture there), a third of the screen up, quickly as a flick
+        drag_oriented(
+            dev,
+            (w / 2.0, h - 1.0),
+            (w / 2.0, h * 0.45),
+            180,
+            0,
+            &orient,
+        )?;
+        let until = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(150));
+            if !ax::snapshot(dev)?.locked {
+                return Ok(format!("unlocked ({:.1} s)", start.elapsed().as_secs_f64()));
+            }
+        }
+    }
+    bail!("the phone is still locked after three swipes up")
+}
+
 pub fn scroll(dev: &Device, dir: &str, amount: f64) -> Result<String> {
     let scr = Screen::of(dev)?;
     let orient = input_orientation(dev);
@@ -454,6 +662,14 @@ fn type_keys(dev: &Device, text: &str) -> Result<()> {
 /// Types into the field that has focus. The app inserts the text as the software keyboard does, which every field
 /// takes (web fields lost most hardware key events), and sends `\n` as a HID Return key so single-line fields submit;
 /// with no field in focus, or `keys`, it goes as key presses.
+/// "1 character", "9 characters".
+fn characters(text: &str) -> String {
+    match text.chars().count() {
+        1 => "1 character".into(),
+        n => format!("{n} characters"),
+    }
+}
+
 pub fn type_text(dev: &Device, text: &str, keys: bool) -> Result<String> {
     if !keys {
         let steps = type_steps(text);
@@ -479,19 +695,84 @@ pub fn type_text(dev: &Device, text: &str, keys: bool) -> Result<String> {
                 }
             }
             if !fallback {
-                return Ok(format!("typed {} characters", text.chars().count()));
+                return Ok(format!("typed {}", characters(text)));
             }
         }
     }
     type_keys(dev, text)?;
-    Ok(format!(
-        "typed {} characters as key presses",
-        text.chars().count()
-    ))
+    Ok(format!("typed {} as key presses", characters(text)))
 }
 
 /// Asks the app in front to insert `text` into its focused field; false when it has none (or does not answer).
 fn insert_text(dev: &Device, text: &str) -> Result<bool> {
+    Ok(ask_front_app(dev, &format!("insert\n{text}"))?.as_deref() == Some("ok"))
+}
+
+/// Types `text` into the field `target` names (`@e3`, text, or `x y`), focusing it in the app itself: no tap, no wait
+/// for the focus to arrive. `replace` replaces what the field holds. A web page's field, or one the app does not
+/// answer for, is tapped and typed into as before.
+pub fn fill(dev: &Device, target: &[String], text: &str, replace: bool) -> Result<String> {
+    let (x, y, what, role, _) = match target {
+        [t] if !t.starts_with('@') => field_named(dev, t)?,
+        _ => point_role(dev, target)?,
+    };
+    let answer = ask_front_app(
+        dev,
+        &format!("fill\n{x:.1} {y:.1} {}\n{text}", u8::from(replace)),
+    )?;
+    if let Some(a) = answer.as_deref().and_then(|a| a.strip_prefix("ok ")) {
+        let class = a.split_whitespace().next().unwrap_or("field");
+        return Ok(format!("typed {} into {what} ({class})", characters(text)));
+    }
+    // a web page's field, or a field the app does not answer for (SpringBoard's, an app that is busy): tap it, then
+    // type; anything else is not a field
+    let web = answer.as_deref() == Some("web");
+    if !web && role != "textfield" {
+        bail!(
+            "{what} is not a text field ({}); give the field itself",
+            answer.as_deref().unwrap_or("the app did not answer")
+        );
+    }
+    let (u, v) = upright_to_panel(Screen::of(dev)?, x, y, &input_orientation(dev));
+    let mut h = hid(dev);
+    h.touch_edge("down", u, v, "none")?;
+    std::thread::sleep(Duration::from_millis(80));
+    h.touch("up", u, v)?;
+    // focus reaches a web field a moment after the tap; typing before it lands elsewhere
+    std::thread::sleep(Duration::from_millis(1200));
+    if replace {
+        // select what the field holds (⌘A), so the text replaces it
+        h.key(crate::input::KEY_COMMAND, true)?;
+        h.key(4, true)?;
+        std::thread::sleep(Duration::from_millis(40));
+        h.key(4, false)?;
+        h.key(crate::input::KEY_COMMAND, false)?;
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    let typed = type_text(dev, text, false)?;
+    Ok(format!("tapped {what}, {typed}"))
+}
+
+/// The text field `text` names, as point_role answers; any element it names when no field does (a container the app
+/// fills from, a web field read without its role). The screen may still be changing: look again for a moment.
+fn field_named(dev: &Device, text: &str) -> Result<(f64, f64, String, String, Option<String>)> {
+    let start = Instant::now();
+    loop {
+        let s = ax::snapshot(dev)?;
+        if let Some(e) = ax::find_field(&s, text).or_else(|| ax::find(&s, text)) {
+            let (x, y) = e.tap_point();
+            return Ok((x, y, describe(e), e.role.clone(), s.orientation));
+        }
+        if start.elapsed() > Duration::from_secs(3) {
+            bail!("nothing on screen matches \"{text}\"");
+        }
+        std::thread::sleep(Duration::from_millis(400));
+    }
+}
+
+/// Sends `req` to the hook in the app in front and returns its answer; None when no app is in front (the home screen,
+/// the lock screen) or it does not answer within 3 s.
+fn ask_front_app(dev: &Device, req: &str) -> Result<Option<String>> {
     springboard(dev, "front")?;
     let dir = phone::data_dir(dev).join("tmp/agent-sim");
     let front: serde_json::Value =
@@ -501,7 +782,7 @@ fn insert_text(dev: &Device, text: &str) -> Result<bool> {
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
     {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(pid) = front
         .get("hosted_pid")
@@ -509,45 +790,113 @@ fn insert_text(dev: &Device, text: &str) -> Result<bool> {
         .filter(|p| *p > 0)
         .or_else(|| front.get("pid").and_then(|p| p.as_u64()).filter(|p| *p > 0))
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let pid = pid as u32;
     let Some(&linux) = phone::processes(dev, |inner, _| inner == pid)?.first() else {
-        return Ok(false);
+        return Ok(None);
     };
     let answer = dir.join(format!("answer-{pid}.txt"));
     let _ = std::fs::remove_file(&answer);
-    std::fs::write(
-        dir.join(format!("cmd-{pid}.txt")),
-        format!("insert\n{text}"),
-    )?;
+    std::fs::write(dir.join(format!("cmd-{pid}.txt")), req)?;
     if phone::ask_hook(&dir, linux, pid).is_err() {
-        return Ok(false);
+        return Ok(None);
     }
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(3) {
         if let Ok(a) = std::fs::read_to_string(&answer) {
-            return Ok(a == "ok");
+            return Ok(Some(a));
         }
         std::thread::sleep(Duration::from_millis(20));
     }
     let _ = std::fs::remove_file(dir.join(format!("cmd-{pid}.txt")));
-    Ok(false)
+    Ok(None)
 }
 
-pub fn press(dev: &Device, button: &str) -> Result<String> {
+pub fn press(dev: &Device, button: &str, ms: u64) -> Result<String> {
     match button {
+        "unlock" => return unlock(dev),
         "home" | "lock" | "volup" | "voldown" => {
             let mut h = hid(dev);
             h.button(button, true)?;
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(ms.clamp(20, 30_000)));
             h.button(button, false)?;
         }
         _ => {
             phone::x86sim_ok(dev, &["button", button])?;
         }
     }
-    Ok(format!("pressed {button}"))
+    Ok(if ms >= 500 {
+        format!("held {button} for {ms} ms")
+    } else {
+        format!("pressed {button}")
+    })
+}
+
+/// A tap target as words: `x y` as two numbers, anything else as one piece of text or a reference.
+pub fn target_words(t: &str) -> Vec<String> {
+    let w: Vec<String> = t.split_whitespace().map(str::to_string).collect();
+    if w.len() == 2 && w.iter().all(|p| p.parse::<f64>().is_ok()) {
+        w
+    } else {
+        vec![t.trim().to_string()]
+    }
+}
+
+pub enum KeyAction {
+    Press(u64),
+    Down,
+    Up,
+}
+
+/// The HID usage (keyboard page) of a key name or a character.
+pub fn key_usage_named(name: &str) -> Option<u8> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "return" | "enter" => 0x28,
+        "escape" | "esc" => 0x29,
+        "backspace" | "delete" => 0x2a,
+        "tab" => 0x2b,
+        "space" => 0x2c,
+        "right" => 0x4f,
+        "left" => 0x50,
+        "down" => 0x51,
+        "up" => 0x52,
+        "control" | "ctrl" => 224,
+        "shift" => 225,
+        "option" | "alt" => 226,
+        "command" | "cmd" => 227,
+        _ => {
+            let mut c = name.chars();
+            let (Some(ch), None) = (c.next(), c.next()) else {
+                return None;
+            };
+            return crate::input::key_usage(ch.to_ascii_lowercase()).map(|(u, _)| u);
+        }
+    })
+}
+
+/// Presses, holds or releases one hardware keyboard key.
+pub fn key(dev: &Device, name: &str, action: KeyAction) -> Result<String> {
+    let usage = key_usage_named(name).with_context(|| {
+        format!("no key {name:?}: a character, or return, escape, backspace, tab, space, up, down, left, right, shift, control, option, command")
+    })?;
+    let mut h = hid(dev);
+    match action {
+        KeyAction::Down => {
+            h.key(usage, true)?;
+            Ok(format!("{name} down"))
+        }
+        KeyAction::Up => {
+            h.key(usage, false)?;
+            Ok(format!("{name} up"))
+        }
+        KeyAction::Press(ms) => {
+            h.key(usage, true)?;
+            std::thread::sleep(Duration::from_millis(ms.clamp(20, 30_000)));
+            h.key(usage, false)?;
+            Ok(format!("pressed {name}"))
+        }
+    }
 }
 
 fn launch_args(
@@ -779,6 +1128,7 @@ pub fn apps(dev: &Device, all: bool) -> Result<String> {
 pub fn install(dev: &Device, path: &Path) -> Result<String> {
     let app = crate::ipa::prepare(path)?;
     phone::x86sim_ok(dev, &["install", &app.path.to_string_lossy()])?;
+    phone::refresh_penv(dev);
     Ok(format!("installed {}", app.bundle_id))
 }
 
@@ -791,7 +1141,16 @@ pub fn uninstall(dev: &Device, bundle: &str) -> Result<String> {
 pub fn wait(dev: &Device, text: &str, timeout: Duration, gone: bool) -> Result<String> {
     let start = Instant::now();
     loop {
-        let s = ax::snapshot(dev)?;
+        // a phone that is up but busy (SpringBoard still starting, or slow to answer) is asked again until the timeout;
+        // one that is not running fails at once
+        let s = match ax::snapshot(dev) {
+            Ok(s) => s,
+            Err(_) if phone::is_running(dev) && start.elapsed() <= timeout => {
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         let hit = ax::find(&s, text);
         match (hit, gone) {
             (Some(e), false) => return Ok(format!("found {}", describe(e))),
@@ -1186,9 +1545,8 @@ pub fn effects(name: &str, mode: &str) -> Result<String> {
     Ok(format!("effects {mode}"))
 }
 
-/// Sets the general pasteboard through SpringBoard. Reading arbitrary third-party clipboard content
-/// synchronously from SpringBoard's main queue deadlocks iOS's paste-permission flow, so reads return
-/// an explicit error instead of hanging the phone.
+/// The general pasteboard: set through SpringBoard, read through x86Sim's `pbpaste` (0.6 and later). Reading it from
+/// SpringBoard's main queue deadlocks iOS's paste-permission flow and hangs the phone, so that is never done.
 pub fn clipboard(dev: &Device, set: Option<&str>) -> Result<String> {
     match set {
         Some(t) => {
@@ -1198,10 +1556,134 @@ pub fn clipboard(dev: &Device, set: Option<&str>) -> Result<String> {
             }
             Ok("clipboard set".into())
         }
-        None => bail!(
-            "reading the clipboard is not supported yet (iOS paste authorization blocks SpringBoard's main thread; `agent-sim clipboard TEXT` still sets it)"
-        ),
+        None => match phone::x86sim_ok(dev, &["pbpaste"]) {
+            Ok(text) => Ok(text),
+            Err(e) if is_unknown_command(&format!("{e:#}")) => bail!(
+                "reading the clipboard needs x86Sim 0.6 or later (`agent-sim setup` installs a current release); \
+                 `agent-sim clipboard TEXT` still sets it"
+            ),
+            Err(e) => Err(e),
+        },
     }
+}
+
+/// What to test, as `x86sim test` takes it (x86Sim's docs/TESTING.md).
+#[derive(Default, Clone)]
+pub struct TestRun {
+    /// an .xctestrun from `xcodebuild build-for-testing`, its products next to it
+    pub xctestrun: Option<String>,
+    /// the app: hosts unit tests (its PlugIns/*.xctest), or is the app under test of a UI test runner
+    pub app: Option<String>,
+    /// a test bundle (.xctest): logic tests, or one of the app's
+    pub test_bundle: Option<String>,
+    /// an XCUITest runner (<Name>UITests-Runner.app); needs `app`
+    pub ui_test_runner: Option<String>,
+    /// a Swift package directory: its tests built here and run
+    pub spm: Option<String>,
+    pub only_testing: Vec<String>,
+    pub skip_testing: Vec<String>,
+    /// where to write a JUnit report too
+    pub junit: Option<String>,
+}
+
+/// The `x86sim test` command line for a run.
+pub fn test_args(t: &TestRun) -> Result<Vec<String>> {
+    if t.ui_test_runner.is_some() && t.app.is_none() {
+        bail!("a UI test runner needs the app it tests (--app)");
+    }
+    if t.xctestrun.is_none() && t.app.is_none() && t.test_bundle.is_none() && t.spm.is_none() {
+        bail!(
+            "nothing to test: give an .xctestrun, an app, a test bundle, a UI test runner with its app, or a Swift package"
+        );
+    }
+    let mut a = vec!["test".to_string()];
+    // x86Sim runs from its data directory: paths are made absolute here, from where agent-sim was started
+    let mut opt = |flag: &str, v: &Option<String>| {
+        if let Some(v) = v {
+            a.push(flag.into());
+            a.push(
+                std::path::absolute(v)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| v.clone()),
+            );
+        }
+    };
+    opt("--xctestrun", &t.xctestrun);
+    opt("--ui-test-runner", &t.ui_test_runner);
+    opt("--app", &t.app);
+    opt("--test-bundle", &t.test_bundle);
+    opt("--spm", &t.spm);
+    opt("--junit", &t.junit);
+    for o in &t.only_testing {
+        a.extend(["--only-testing".into(), o.clone()]);
+    }
+    for s in &t.skip_testing {
+        a.extend(["--skip-testing".into(), s.clone()]);
+    }
+    Ok(a)
+}
+
+const TEST_NEEDS: &str =
+    "running tests needs x86Sim 0.7 or later (`agent-sim setup` installs a current release)";
+
+/// Runs XCTest and XCUITest bundles on the phone with x86Sim's `x86sim test`, its output passed through as it comes.
+/// Returns x86Sim's exit status: 0 when every test passed, 1 when one failed, 2 when nothing could run.
+pub fn test_streamed(dev: &Device, args: &[String]) -> Result<i32> {
+    phone::is_running(dev)
+        .then_some(())
+        .ok_or_else(|| phone::not_running(dev))?;
+    let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut child = phone::x86sim_command(dev, &a)?
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("running x86sim test")?;
+    // stderr is read line by line so an x86Sim without `test` can be told apart; everything else goes through
+    let mut unknown = false;
+    if let Some(err) = child.stderr.take() {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
+            if is_unknown_command(&line) {
+                unknown = true;
+            }
+            eprintln!("{line}");
+        }
+    }
+    let code = child.wait()?.code().unwrap_or(2);
+    if unknown {
+        bail!("{TEST_NEEDS}");
+    }
+    Ok(code)
+}
+
+/// The same, with the output kept (for the MCP server): the status line, then the run's output (its tail when long).
+pub fn test_captured(dev: &Device, args: &[String]) -> Result<String> {
+    if !phone::is_running(dev) {
+        return Err(phone::not_running(dev));
+    }
+    let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = phone::x86sim_run(dev, &a)?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if is_unknown_command(&text) {
+        bail!("{TEST_NEEDS}");
+    }
+    let code = out.status.code().unwrap_or(2);
+    let status = match code {
+        0 => "every test passed",
+        1 => "a test failed",
+        _ => "nothing could run",
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let tail = lines[lines.len().saturating_sub(200)..].join("\n");
+    Ok(format!("x86sim test exit {code}: {status}\n{tail}"))
+}
+
+/// x86Sim's answer to a command an older release does not have.
+fn is_unknown_command(msg: &str) -> bool {
+    msg.contains("unknown command")
 }
 
 /// Overrides status bar items for clean screenshots, as `simctl status_bar override`; `clear` puts them back.
@@ -1520,16 +2002,106 @@ pub fn record(dev: &Device, out: &Path, secs: f64, fps: u32) -> Result<String> {
     Ok(format!("{} ({secs:.1} s at {fps} fps)", out.display()))
 }
 
+/// Frames (BGRA, `w`x`h`, oldest first) as an H.264 MP4 at `fps`, turned upright as `record` turns them.
+pub fn encode_mp4(
+    out: &Path,
+    w: usize,
+    h: usize,
+    fps: u32,
+    orientation: &str,
+    frames: &[&[u8]],
+) -> Result<()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    // H.264 in yuv420p wants even sides
+    let mut vf = String::from("scale=trunc(iw/2)*2:trunc(ih/2)*2");
+    if let Some(r) = record_vf(orientation) {
+        vf = format!("{r},{vf}");
+    }
+    let mut ff = Command::new("ffmpeg")
+        .args([
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "bgra",
+            "-s",
+        ])
+        .arg(format!("{w}x{h}"))
+        .args(["-r", &fps.max(1).to_string(), "-i", "-", "-vf", &vf])
+        .args([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(out)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("running ffmpeg (sudo apt install ffmpeg)")?;
+    let mut stdin = ff.stdin.take().unwrap();
+    for f in frames {
+        if f.len() == w * h * 4 {
+            stdin.write_all(f)?;
+        }
+    }
+    drop(stdin);
+    let o = ff.wait_with_output()?;
+    if !o.status.success() {
+        bail!("ffmpeg: {}", String::from_utf8_lossy(&o.stderr).trim());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        RELAUNCH_SETTLE, TypeStep, clipboard, drag_progress, launch_args, parse_lat_lon, record_vf,
-        rotate, scroll_segment, settle_left, type_steps, upright_bounds, upright_to_panel,
-        validate_key_text, validate_pinch, validate_privacy, validate_push_payload,
+        RELAUNCH_SETTLE, TestRun, TypeStep, drag_progress, is_unknown_command, launch_args,
+        parse_lat_lon, record_vf, rotate, scroll_segment, settle_left, test_args, type_steps,
+        upright_bounds, upright_to_panel, validate_key_text, validate_pinch, validate_privacy,
+        validate_push_payload,
     };
-    use crate::device::Device;
-    use std::path::PathBuf;
+    use super::{key_usage_named, parse_region, target_words};
     use std::time::Duration;
+
+    #[test]
+    fn keys_by_name_and_character() {
+        assert_eq!(key_usage_named("Return"), Some(0x28));
+        assert_eq!(key_usage_named("left"), Some(0x50));
+        assert_eq!(key_usage_named("cmd"), Some(227));
+        assert_eq!(key_usage_named("A"), Some(4));
+        assert_eq!(key_usage_named(" "), Some(0x2c));
+        assert_eq!(key_usage_named("nope"), None);
+    }
+
+    #[test]
+    fn targets_split_into_points_only_when_they_are_two_numbers() {
+        assert_eq!(target_words("201 320"), vec!["201", "320"]);
+        assert_eq!(target_words("@e3"), vec!["@e3"]);
+        assert_eq!(target_words("Sign in"), vec!["Sign in"]);
+    }
+
+    #[test]
+    fn regions_are_four_numbers_with_a_size() {
+        assert_eq!(
+            parse_region("10,20,30,40").unwrap(),
+            [10.0, 20.0, 30.0, 40.0]
+        );
+        assert_eq!(
+            parse_region("10 20 30 40").unwrap(),
+            [10.0, 20.0, 30.0, 40.0]
+        );
+        assert!(parse_region("10,20,0,40").is_err());
+        assert!(parse_region("10,20,30").is_err());
+        assert!(parse_region("a,b,c,d").is_err());
+    }
 
     #[test]
     fn launch_args_forwards_logs_env_and_app_args() {
@@ -1663,12 +2235,42 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_read_returns_error_without_signalling_springboard() {
-        let dev = Device {
-            dir: PathBuf::from("/nonexistent"),
+    fn test_runs_map_to_x86sim_test_arguments() {
+        let ui = TestRun {
+            ui_test_runner: Some("/b/R.app".into()),
+            app: Some("/b/A.app".into()),
+            only_testing: vec!["AUITests/LoginTests/testBadPassword".into()],
+            junit: Some("/tmp/junit.xml".into()),
+            ..Default::default()
         };
-        let err = clipboard(&dev, None).unwrap_err().to_string();
-        assert!(err.contains("not supported"), "unexpected error: {err}");
+        assert_eq!(
+            test_args(&ui).unwrap(),
+            [
+                "test",
+                "--ui-test-runner",
+                "/b/R.app",
+                "--app",
+                "/b/A.app",
+                "--junit",
+                "/tmp/junit.xml",
+                "--only-testing",
+                "AUITests/LoginTests/testBadPassword"
+            ]
+        );
+        let runner_alone = TestRun {
+            ui_test_runner: Some("/b/R.app".into()),
+            ..Default::default()
+        };
+        assert!(test_args(&runner_alone).is_err());
+        assert!(test_args(&TestRun::default()).is_err());
+    }
+
+    #[test]
+    fn an_older_x86sim_is_told_from_a_failing_one() {
+        assert!(is_unknown_command(
+            "x86sim pbpaste: x86sim: unknown command pbpaste"
+        ));
+        assert!(!is_unknown_command("x86sim pbpaste: no answer in 50 s"));
     }
 
     use crate::phone::Screen;

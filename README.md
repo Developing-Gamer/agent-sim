@@ -45,6 +45,7 @@ From a checkout instead: `cargo build --release`, then `scripts/setup-vm.sh` and
 
 `agent-sim setup --fidelity high --device hifi` adds a phone that looks exactly like Apple's simulator (3x, every
 blur and animation) for screenshots; the default draws at 2x with reduced effects and scrolls twice as fast.
+`--fidelity compact` draws at 1x for pools of many phones that animate at once (six at 27 fps on one 8-vCPU VM).
 
 ## Use it from an agent
 
@@ -64,9 +65,12 @@ An agent on another machine (your laptop) runs the same server over SSH; MCP's s
 claude mcp add agent-sim -- ssh my-linux-vm agent-sim mcp
 ```
 
-The tools are `snapshot`, `tap`, `type`, `scroll`, `swipe`, `press`, `launch`, `terminate`, `install`,
-`uninstall`, `apps`, `open_url`, `wait_for`, `screenshot` and `boot`. Actions answer with the screen that follows,
-so an agent sees the result of each step without asking again. For agents that work in a shell,
+The tools are `snapshot`, `tap`, `type`, `key`, `scroll`, `swipe`, `press`, `launch`, `terminate`, `install`,
+`uninstall`, `apps`, `open_url`, `wait`, `wait_for`, `screenshot`, `boot` and `batch`, which runs several steps in one
+call and answers with one snapshot at the end. Actions answer with the screen that follows
+once it stops moving (read from the frames, not a fixed sleep), so an agent sees the result of each step without
+asking again, and a step that changed nothing says so in one line. `screenshot` is a JPEG at one pixel per screen
+point, so a point in the image is a point `tap` takes. For agents that work in a shell,
 [skills/agent-sim/SKILL.md](skills/agent-sim/SKILL.md) teaches the command line.
 
 ## The command line
@@ -78,19 +82,25 @@ agent-sim launch com.example.myapp
 agent-sim snapshot                 # the screen as text, one element per line (--json for frames, ids, states)
 agent-sim tap @e4                  # an element from the last snapshot; or: tap "Sign in"; or: tap 201 320
 agent-sim type "hello@example.com"
+agent-sim type "hello@example.com" --into "Email" --replace   # straight into a field, no tap or key presses
+agent-sim key return               # one key by name or character; --down / --up hold it (cmd, shift)
 agent-sim scroll down
 agent-sim wait "Welcome" --timeout 20
-agent-sim screenshot -o screen.png
-agent-sim press home
+agent-sim screenshot -o screen.png  # or -o screen.jpg --scale 1 (one pixel per point), --region X,Y,W,H
+agent-sim wait                     # no text: until the screen stops moving
+agent-sim press home               # --ms 800 holds it
 agent-sim open https://example.com
 ```
 
 `snapshot` reads the accessibility tree of the app in front, the web pages it shows, and SpringBoard, so system
-alerts, the home screen and the status bar are in it too. Out-of-process pickers (the photo picker) are read as
+alerts, the home screen and the status bar are in it too. While a sheet or an alert is up, only it is listed (what is
+behind it cannot be tapped), and each element's point is where a tap activates it: a row with a switch is tapped on
+its switch. Controls covered by an opaque view in front of them are left out too (`snapshot --no-occlusion`, or
+`AGENT_SIM_NO_OCCLUSION=1`, lists them). Out-of-process pickers (the photo picker) are read as
 `app <bundle> (modal PhotosPicker)`, and a locked phone reads `lock screen`. Every command takes `--device NAME`; `agent-sim --help`
 lists them all; `agent-sim doctor` says what is missing when a setup or a boot fails.
 
-The simulator controls Apple's `simctl` has are here too: `appearance dark`, `status-bar --time 9:41`, `clipboard TEXT`,
+The simulator controls Apple's `simctl` has are here too: `appearance dark`, `status-bar --time 9:41`, `clipboard [TEXT]`,
 `rotate right`, `orientation landscapeLeft`, `pinch`, `record -o video.mp4`, `erase`, `logs`, plus x86Sim's `location`, `push`, `privacy` and `addmedia`.
 `files push Scores/ --to Library`, `files ls` and `files rm` put documents in the Files app's On My iPhone for apps
 to open.
@@ -116,15 +126,50 @@ private.
 
 ```sh
 agent-sim pool up 3                # prepare and boot pool1..pool3
-phone=$(agent-sim pool take)       # a booted phone nobody else holds
+phone=$(agent-sim pool take --wait 600 --pid $$)   # a booted phone nobody else holds, in turn; held while this shell runs
 agent-sim --device "$phone" snapshot
-agent-sim pool release "$phone"    # it restarts in the background for the next taker
+agent-sim pool release "$phone"    # put back as it was made, in the background, for the next taker
 ```
+
+`take --wait` queues takers first come, first served. A hold ends by itself when the `--pid` process exits or a `--lease
+SECS` runs out (`pool renew NAME` extends it), so an agent that crashes does not keep its phone. A released phone is put
+back as it was first made from the pool's base phone (what the last holder installed or changed is gone; `release
+--keep` only restarts it): each phone is kept as it is after its first boot, and a release copies back only the files
+the last run changed and restarts it, so the phone is free again in about 20 s. A phone nobody holds is paused, using no
+CPU (an idle one uses about a tenth of a core), and wakes in milliseconds when taken or when a command names it
+(`AGENT_SIM_POOL_PAUSE=0` keeps them running).
 
 Phones share memory through the kernel's KSM: three take 6.8 GB together instead of 8.7 GB. `pool up` turns KSM on
 with sudo (it asks on a terminal; without one it needs a cached sudo, or skips KSM and says so; `AGENT_SIM_KSM=0`
 leaves it off). On a cloud provider with VM memory snapshots, a booted phone can be saved and brought back running in
 about 20 seconds ([docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
+
+## In CI
+
+A UI suite split across several phones on one Linux machine, with a screenshot, a video and the screen's text for
+every failed test:
+
+```sh
+agent-sim pool up 3
+agent-sim test --xctestrun build/App.xctestrun --shards 3 --retry-failed 1 --artifacts out/ --junit out/junit.xml
+```
+
+Each shard runs on its own phone at once; a phone that dies or hangs is replaced and its shard run again; a test that
+passes on a retry is reported flaky; the JUnit file covers every shard; `out/index.html` shows each failure's
+screenshot and video. `agent-sim env` sets appearance, language, time zone, status bar and permissions in one go,
+`agent-sim snapshot-phone save|restore` brings a phone back to a saved state, and `agent-sim screenshot --compare
+baseline.png` fails on a visual change. For GitHub Actions:
+
+```yaml
+- uses: Developing-Gamer/agent-sim@main
+  with: { phones: 3 }
+- run: agent-sim test --xctestrun build/App.xctestrun --shards 3 --artifacts agent-sim-artifacts
+- uses: Developing-Gamer/agent-sim/cleanup@main
+  if: always()
+```
+
+[docs/CI.md](docs/CI.md) has the machine it needs, GitHub Actions, GitLab CI and CircleCI setups, and what has and
+has not been run end to end.
 
 ## What it can and cannot tell you
 
@@ -133,10 +178,27 @@ Pick the checks you need before putting agent-sim in CI:
 | Check | agent-sim today |
 |---|---|
 | Agent-driven or scripted UI checks (launch, tap, type, read the screen, record) | yes |
-| XCUITest suites | not yet |
+| XCTest and XCUITest suites | `agent-sim test` runs Xcode-built bundles (`--xctestrun`, `--ui-test-runner` with `--app`) through x86Sim 0.7, sharded over pooled phones with `--shards`; needs XCTest's frameworks from Xcode on the machine; not yet run end to end here |
+| Visual regressions | `agent-sim screenshot --compare baseline.png` (pixel diff, tolerance, masks) |
 | Real-device behavior (camera, push delivery, signing, FairPlay/DRM, device performance) | no: use a real device |
 
 [docs/PARITY.md](docs/PARITY.md) compares every feature with Apple's Simulator on a Mac.
+
+## A real Mac, when you need one
+
+`agent-sim mac` runs a real macOS 26 VM on the same Linux host, for Xcode, `xcodebuild` and Apple's own iOS
+Simulator next to the x86Sim phones. No GPU is needed (Reims vGPU's paravirtual Apple GPU runs Metal on Mesa's
+lavapipe, or on a GPU when there is one), the install from Apple's recovery image has no human steps, and each Mac
+is a copy-on-write clone of one installed disk. Inspired by [macbox](https://github.com/0xdaniell/macbox); see
+[docs/MAC.md](docs/MAC.md) for how it works, what was measured, every dependency's license, and Apple's licensing
+terms (macOS's license limits it to Apple hardware; agent-sim ships no Apple software or keys, and asks you to
+confirm Apple's licenses once).
+
+```sh
+agent-sim mac build && agent-sim mac install    # once: the host's tools, then macOS to a golden disk
+agent-sim mac create m1 && agent-sim mac -m m1 up
+agent-sim mac -m m1 ssh sw_vers
+```
 
 ## How it works
 
@@ -147,14 +209,16 @@ metal2vulkan. agent-sim builds the agent-facing product on top of it:
 - **A phone set up for speed:** a pre-translated runtime, the services apps need and none they do not, the screen
   drawn at 2x, and reduced transparency and motion. Scrolling runs at about 55 fps on a Zen 5 VM, and a touch
   reaches the screen in about 14 ms ([docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
-- **Fixes in x86Sim** ([patches/x86sim](patches/x86sim)): web workers in Safari, and apps with crash reporters
-  no longer crawl.
+- **Fixes in x86Sim** ([patches/x86sim](patches/x86sim)): a server crash that stopped phones when many ran at
+  once, a crash in apps that inspect the dynamic linker, and less work for every large Mach message.
 - **Hooks in the phone** ([hooks](hooks)): an accessibility reader for `snapshot`, and stale permission prompts
   dismissed as on a device.
 - **The agent interface:** the CLI, the MCP server, `.ipa` conversion, the phone pool and the browser stream.
 
 ## Documentation
 
+- [docs/MAC.md](docs/MAC.md): a real macOS VM for Xcode and Apple's Simulator, inspired by macbox
+- [docs/CI.md](docs/CI.md): sharded test runs, failure artifacts, the GitHub Action, GitLab CI and CircleCI
 - [docs/PARITY.md](docs/PARITY.md): feature by feature against Apple's Simulator on a Mac
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md): speed, memory, several phones, snapshots
 - [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md): what does not work yet and why
@@ -166,7 +230,7 @@ metal2vulkan. agent-sim builds the agent-facing product on top of it:
 agent-sim builds on [x86Sim](https://github.com/x86sim/x86sim), which runs Apple's simulator runtimes on Linux
 through [Darling](https://github.com/darlinghq/darling), [dynarmic](https://github.com/azahar-emu/dynarmic) and
 [metal2vulkan](https://github.com/steelbrain/metal2vulkan). Fixes agent-sim needs in x86Sim itself live in
-[patches/x86sim](patches/x86sim) until they are upstream.
+[patches/x86sim](patches/x86sim), each dropped once an x86Sim release no longer needs it.
 
 Apple's runtimes are downloaded from Apple onto your own machine by x86Sim's runtime downloader and are never part of
 this repository.
@@ -175,6 +239,12 @@ agent-sim is an independent project. It is not affiliated with, endorsed by or s
 Xcode are trademarks of Apple Inc. Apple's simulator runtimes come with Apple's own license terms; check that your use
 complies with them.
 
+`agent-sim mac` is inspired by [macbox](https://github.com/0xdaniell/macbox) by 0xdaniell and runs
+[Reims vGPU](https://github.com/steelbrain/reims-vgpu), its QEMU, [reims-util](https://github.com/steelbrain/reims-util)
+and [metal2vulkan](https://github.com/steelbrain/metal2vulkan) as separate programs (GPL-2.0-or-later OR
+LGPL-3.0-or-later), with [Tesseract](https://github.com/tesseract-ocr/tesseract) for OCR; docs/MAC.md lists them all.
+
 ## License
 
-[Apache-2.0](LICENSE), except the patches in `patches/x86sim`, which follow x86Sim's GPL-3.0-or-later.
+[Apache-2.0](LICENSE), except the patches in `patches/x86sim`, which follow x86Sim's GPL-3.0-or-later, and the patch
+in `patches/reims-qemu`, which follows QEMU's GPL-2.0-or-later.

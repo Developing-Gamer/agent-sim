@@ -135,6 +135,15 @@ pub fn signal(pid: u32, sig: i32) -> Result<()> {
     Ok(())
 }
 
+/// Ends a process group (a test run started with its own group) and everything in it.
+pub fn kill_group(pgid: u32) {
+    // SAFETY: kill(2) on a process group we started; a negative pid names the group. No memory is shared.
+    #[allow(unsafe_code)]
+    unsafe {
+        libc::kill(-(pgid as libc::pid_t), libc::SIGKILL);
+    }
+}
+
 /// agent-sim's home: `$AGENT_SIM_HOME`, else `~/.local/share/agent-sim`.
 pub fn home() -> Result<PathBuf> {
     if let Some(d) = std::env::var_os("AGENT_SIM_HOME") {
@@ -145,7 +154,7 @@ pub fn home() -> Result<PathBuf> {
 }
 
 /// The x86Sim release new setups install.
-const X86SIM_DEFAULT: &str = "0.5.3";
+const X86SIM_DEFAULT: &str = "0.8.1";
 
 /// x86Sim's launcher (the unpacked AppImage's AppRun): `$X86SIM_VERSION`'s, else the default release's, else the
 /// newest release installed. A machine set up before the default moved keeps working on what it has until
@@ -197,6 +206,13 @@ pub fn x86sim() -> Result<PathBuf> {
 
 /// Runs `x86sim ARGS...` against this phone.
 pub fn x86sim_run(dev: &Device, args: &[&str]) -> Result<Output> {
+    x86sim_command(dev, args)?
+        .output()
+        .context("running x86sim")
+}
+
+/// `x86sim ARGS...` against this phone, not yet started (to stream its output or wait on it).
+pub fn x86sim_command(dev: &Device, args: &[&str]) -> Result<Command> {
     let ring = dev.ring_path().ok();
     let mut cmd = Command::new(x86sim()?);
     cmd.arg("x86sim")
@@ -206,7 +222,22 @@ pub fn x86sim_run(dev: &Device, args: &[&str]) -> Result<Output> {
     if let Some(r) = ring {
         cmd.env("SIMFB_RING_LINUX", r);
     }
-    cmd.output().context("running x86sim")
+    if let Some(v) = app_aot(args) {
+        cmd.env("X86SIM_APP_AOT", v);
+    }
+    Ok(cmd)
+}
+
+/// x86Sim's `X86SIM_APP_AOT` for an install or uninstall: "0" unless installed apps use the shared pre-translated
+/// image. x86Sim translates an installed app ahead of time into that image and rebuilds the image after an uninstall
+/// (20 to 64 s an install, 14 to 16 s an uninstall, measured with a one-screen app), but phone.sh runs every installed
+/// app on its own code cache without the image (X86SIM_A64_AOT=0, docs/KNOWN_ISSUES.md), so that work was never used:
+/// without it an install takes 2 to 3 s and an uninstall half a second. With `AGENT_SIM_JIT_LIVE=0` apps use the image,
+/// and x86Sim's default stands; an `X86SIM_APP_AOT` set by the caller always does.
+fn app_aot(args: &[&str]) -> Option<&'static str> {
+    let installs = matches!(args.first(), Some(&"install" | &"uninstall"));
+    let live = std::env::var("AGENT_SIM_JIT_LIVE").map_or(true, |v| v != "0");
+    (installs && live && std::env::var_os("X86SIM_APP_AOT").is_none()).then_some("0")
 }
 
 /// Like x86sim_run, but fails with x86Sim's own message when it fails.
@@ -237,6 +268,63 @@ pub fn springboard_answers(dev: &Device) -> Option<bool> {
         std::thread::sleep(Duration::from_millis(25));
     }
     Some(false)
+}
+
+/// The phone's touch and key input, which waits for phone.sh's watchdog when backboardd has stopped serving it.
+pub fn hid(dev: &Device) -> crate::input::Hid {
+    let unit = format!("agent-sim-watch-{}", short_name(dev));
+    crate::input::Hid::new(dev.hid_socket()).with_watchdog(dev.healing_marker(), move || {
+        Command::new("systemctl")
+            .args(["--user", "is-active", "--quiet", &unit])
+            .status()
+            .is_ok_and(|s| s.success())
+    })
+}
+
+/// Whether the phone's touch socket (simhid, served by backboardd) takes a connection. The connect never blocks: a
+/// backboardd that stopped accepting but keeps its socket fills the accept queue, where a blocking connect would wait
+/// for good.
+pub fn touch_answers(dev: &Device) -> bool {
+    connects_now(&dev.hid_socket())
+}
+
+#[cfg(target_os = "linux")]
+fn connects_now(path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: a zeroed sockaddr_un is valid; the path is copied in bounds (checked) and NUL-terminated by the zeroing.
+    #[allow(unsafe_code)]
+    unsafe {
+        let mut addr: libc::sockaddr_un = std::mem::zeroed();
+        if bytes.len() >= addr.sun_path.len() {
+            return false;
+        }
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        for (d, s) in addr.sun_path.iter_mut().zip(bytes) {
+            *d = *s as libc::c_char;
+        }
+        let fd = libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        );
+        if fd < 0 {
+            return false;
+        }
+        // A full accept queue gives EAGAIN at once instead of waiting.
+        let ok = libc::connect(
+            fd,
+            &addr as *const libc::sockaddr_un as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+        ) == 0;
+        libc::close(fd);
+        ok
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn connects_now(path: &std::path::Path) -> bool {
+    std::os::unix::net::UnixStream::connect(path).is_ok()
 }
 
 /// What to do about a phone that does not answer.
@@ -305,6 +393,20 @@ pub fn scripts() -> Result<PathBuf> {
         return Ok(installed);
     }
     bail!("agent-sim's scripts are not found; set AGENT_SIM_SCRIPTS")
+}
+
+/// Rewrites the per-program environment x86Sim applies as each phone process starts (phone.sh penv), so an app
+/// installed after the phone booted gets its own code cache too. Best effort: quiet, and a failure only leaves the
+/// app on the shared one.
+pub fn refresh_penv(dev: &Device) {
+    if let Ok(dir) = scripts() {
+        let _ = Command::new(dir.join("phone.sh"))
+            .args(["penv", &short_name(dev)])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
 }
 
 /// Runs a script from agent-sim's scripts directory, passing its output through.
@@ -390,7 +492,15 @@ pub fn is_running(dev: &Device) -> bool {
 
 /// Why the phone cannot answer: stopped, or crashed (and how to get it back).
 pub fn not_running(dev: &Device) -> anyhow::Error {
+    let healing = dev.healing_marker().exists();
     match health(dev) {
+        // (a phone whose SpringBoard was not started again: its server runs, and the watchdog restarts it)
+        Health::Stopped if healing => anyhow::anyhow!(
+            "the phone's watchdog is restarting it (its home screen stopped); try again in a minute"
+        ),
+        Health::Crashed if healing => anyhow::anyhow!(
+            "the phone stopped (its Darling server exited) and its watchdog is restarting it; try again in a minute"
+        ),
         Health::Crashed => anyhow::anyhow!(
             "the phone stopped: its Darling server exited (a known x86Sim/Darling issue, docs/KNOWN_ISSUES.md); \
              `agent-sim up` restarts it"

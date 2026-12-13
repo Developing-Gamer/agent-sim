@@ -28,6 +28,9 @@ pub struct Element {
     pub states: Vec<String>,
     /// x, y, width, height in screen points
     pub frame: [f64; 4],
+    /// where a tap activates it, when that is not its middle (a row's switch, Apple's activation point)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point: Option<[f64; 2]>,
     /// the process the element belongs to (the app's executable, or SpringBoard)
     pub owner: String,
 }
@@ -39,11 +42,31 @@ impl Element {
             self.frame[1] + self.frame[3] / 2.0,
         )
     }
+
+    /// Where to tap it: its activation point, else its middle.
+    pub fn tap_point(&self) -> (f64, f64) {
+        self.point.map_or_else(|| self.center(), |[x, y]| (x, y))
+    }
+}
+
+/// Where a tap toggles a row that holds a switch: the one switch inside its frame (not the element itself), else
+/// the activation point the app gave.
+fn activation(frame: [f64; 4], point: Option<[f64; 2]>, switches: &[[f64; 4]]) -> Option<[f64; 2]> {
+    let inside = |s: &[f64; 4]| {
+        let (cx, cy) = (s[0] + s[2] / 2.0, s[1] + s[3] / 2.0);
+        cx > frame[0] && cx < frame[0] + frame[2] && cy > frame[1] && cy < frame[1] + frame[3]
+    };
+    let same = |s: &[f64; 4]| (0..4).all(|i| (s[i] - frame[i]).abs() < 2.0);
+    let mut hits = switches.iter().filter(|s| inside(s) && !same(s));
+    match (hits.next(), hits.next()) {
+        (Some(s), None) => Some([s[0] + s[2] / 2.0, s[1] + s[3] / 2.0]),
+        _ => point,
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Snapshot {
-    /// the app in front (bundle id), or None on the home screen / lock screen
+    /// the app in front (bundle id), or None on the home screen / lock screen / notification center / app switcher
     pub app: Option<String>,
     /// the device is on the Lock Screen (Cover Sheet UI locked): no app is in front
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -51,7 +74,10 @@ pub struct Snapshot {
     /// Notification Center (Cover Sheet pulled down while unlocked) covers the screen
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub notification_center: bool,
-    /// hosted modal UI presented over the app (for example ExtensionKit PhotosPicker), when active
+    /// the iOS App Switcher is open over the home screen or foreground app
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub switcher: bool,
+    /// hosted modal UI presented over the app (for example ExtensionKit PhotosPicker or Share Sheet), when active
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modal: Option<String>,
     /// the hosted modal did not answer (still starting, or busy)
@@ -66,6 +92,15 @@ pub struct Snapshot {
     pub elements: Vec<Element>,
 }
 
+#[derive(Deserialize, Clone)]
+struct HostedScene {
+    pid: u32,
+    #[serde(default)]
+    #[allow(dead_code)]
+    bundle: String,
+    frame: [f64; 4],
+}
+
 #[derive(Deserialize)]
 struct RawDump {
     process: String,
@@ -76,6 +111,9 @@ struct RawDump {
     /// guest PIDs of the WebContent processes backing the app's visible WKWebViews
     #[serde(default)]
     webview_pids: Vec<u32>,
+    /// remote scenes hosted inside the app's visible UI (for example UIActivityViewController / SharingUIService)
+    #[serde(default)]
+    hosted_scenes: Vec<HostedScene>,
     /// interface orientation reported by the process's UIWindowScene
     #[serde(default)]
     orientation: Option<String>,
@@ -85,6 +123,9 @@ struct RawWindow {
     class: String,
     level: f64,
     elements: Vec<RawElement>,
+    /// the switches drawn in the window (screen frames)
+    #[serde(default)]
+    switches: Vec<[f64; 4]>,
 }
 #[derive(Deserialize, Clone)]
 struct RawElement {
@@ -94,6 +135,8 @@ struct RawElement {
     id: Option<String>,
     traits: Vec<String>,
     frame: [f64; 4],
+    #[serde(default)]
+    point: Option<[f64; 2]>,
 }
 #[derive(Deserialize)]
 struct Front {
@@ -307,6 +350,7 @@ fn read_web(
                     class: "WebPage".into(),
                     level: 0.0,
                     elements,
+                    switches: Vec::new(),
                 });
             }
             false
@@ -319,6 +363,47 @@ fn read_web(
 fn on_screen(frame: [f64; 4], bounds: (f64, f64)) -> bool {
     let (cx, cy) = (frame[0] + frame[2] / 2.0, frame[1] + frame[3] / 2.0);
     cx >= 0.0 && cy >= 0.0 && cx <= bounds.0 && cy <= bounds.1
+}
+
+/// Translates scene-local element frames (for example SharingUIService inside a popover) into screen points
+/// using the host `_UIScenePresentationView`'s frame. Elements that already lie outside the scene's local
+/// bounds are left untouched.
+fn translate_scene_windows(windows: &mut [RawWindow], scene_frame: [f64; 4]) {
+    let [sx, sy, sw, sh] = scene_frame;
+    if sx.abs() <= 1.0 && sy.abs() <= 1.0 {
+        return;
+    }
+    let already_screen_coords = windows.iter().flat_map(|w| w.elements.iter()).any(|e| {
+        let (cx, cy) = (e.frame[0] + e.frame[2] / 2.0, e.frame[1] + e.frame[3] / 2.0);
+        cx > sw + 2.0 || cy > sh + 2.0
+    });
+    if already_screen_coords {
+        return;
+    }
+    for w in windows {
+        for e in &mut w.elements {
+            e.frame[0] += sx;
+            e.frame[1] += sy;
+            if let Some(p) = &mut e.point {
+                p[0] += sx;
+                p[1] += sy;
+            }
+        }
+        for f in &mut w.switches {
+            f[0] += sx;
+            f[1] += sy;
+        }
+    }
+}
+
+/// True when SpringBoard's App Switcher is showing app cards over the occluded Home Screen or foreground app.
+fn is_app_switcher(springboard: &RawDump) -> bool {
+    springboard.windows.iter().any(|w| {
+        w.class == "SBMainSwitcherWindow"
+            && w.elements
+                .iter()
+                .any(|e| e.id.as_deref().is_some_and(|i| i.starts_with("card:")))
+    })
 }
 
 /// Effective interface orientation for bounds checks and input mapping.
@@ -404,6 +489,13 @@ pub fn snapshot_with_options(dev: &Device, no_occlusion: bool) -> Result<Snapsho
     let front: Front = serde_json::from_str(&std::fs::read_to_string(dir.join("front.json"))?)?;
     let mut app_not_answering = false;
     let mut modal_not_answering = false;
+    // System overlay precedence (highest to lowest):
+    // 1. Lock Screen (`locked`)
+    // 2. Notification Center (`notification_center`)
+    // 3. App Switcher (`switcher`)
+    // 4. Hosted modal (`modal` / `scene_modals`) over the foreground app
+    // 5. Foreground app (`app`)
+    // 6. Home Screen
     let locked = front.locked;
     let notification_center = !locked
         && springboard
@@ -411,7 +503,8 @@ pub fn snapshot_with_options(dev: &Device, no_occlusion: bool) -> Result<Snapsho
             .iter()
             .any(|w| w.class.contains("CoverSheet") && !w.elements.is_empty());
     let cover_sheet = locked || notification_center;
-    let modal = if front.hosted_pid > 0 && !cover_sheet {
+    let switcher = !cover_sheet && is_app_switcher(&springboard);
+    let modal = if front.hosted_pid > 0 && !cover_sheet && !switcher {
         let p = front.hosted_pid;
         let pids = phone::processes(dev, |inner, _| inner == p)?;
         match pids.first() {
@@ -434,7 +527,7 @@ pub fn snapshot_with_options(dev: &Device, no_occlusion: bool) -> Result<Snapsho
         None
     };
 
-    let app = if cover_sheet || modal.is_some() || modal_not_answering {
+    let app = if cover_sheet || switcher || modal.is_some() || modal_not_answering {
         None
     } else {
         match (front.pid, &front.bundle) {
@@ -463,14 +556,40 @@ pub fn snapshot_with_options(dev: &Device, no_occlusion: bool) -> Result<Snapsho
         }
     };
 
+    // Remote FBScenes hosted inside the app's visible view hierarchy (for example third-party UIActivityViewController
+    // popovers hosted by SharingUIService, which do not appear in RunningBoard's UISceneHosting endowments).
+    let mut scene_modals: Vec<RawDump> = Vec::new();
+    if let Some(a) = &app {
+        for scene in a.hosted_scenes.iter().rev() {
+            let Ok(pids) = phone::processes(dev, |inner, _| inner == scene.pid) else {
+                continue;
+            };
+            let Some(&linux) = pids.first() else {
+                continue;
+            };
+            if let Ok(mut d) = dump(
+                &dir,
+                (linux, scene.pid),
+                &format!("ax-{}.json", scene.pid),
+                Duration::from_secs(3),
+                no_occlusion,
+            ) && d.windows.iter().any(|w| !w.elements.is_empty())
+            {
+                translate_scene_windows(&mut d.windows, scene.frame);
+                scene_modals.push(d);
+            }
+        }
+    }
+
     // web views: their content is in WebKit's WebContent processes, in points from the web view's content origin
     let web = match &app {
         Some(a) if !a.webviews.is_empty() => web_windows(dev, &dir, &a.webviews, &a.webview_pids),
         _ => Vec::new(),
     };
 
-    // reading order: system alerts (and the Cover Sheet when locked) over everything, hosted modal (when active),
-    // web content, the app, the home screen when unlocked with no app in front, the status bar
+    // reading order: system alerts (and the Cover Sheet when locked / Notification Center) over everything,
+    // hosted modal (when active), embedded remote scenes (such as Share Sheet), web content, the app,
+    // the app switcher or home screen when unlocked with no app in front, the status bar
     let mut parts: Vec<(&str, &RawWindow)> = Vec::new();
     let sb_windows = |pred: &dyn Fn(&RawWindow) -> bool| -> Vec<(&str, &RawWindow)> {
         let mut v: Vec<_> = springboard
@@ -492,6 +611,11 @@ pub fn snapshot_with_options(dev: &Device, no_occlusion: bool) -> Result<Snapsho
         v.sort_by(|x, y| y.1.level.total_cmp(&x.1.level));
         parts.extend(v);
     } else if !modal_not_answering {
+        for m in &scene_modals {
+            let mut v: Vec<_> = m.windows.iter().map(|w| (m.process.as_str(), w)).collect();
+            v.sort_by(|x, y| y.1.level.total_cmp(&x.1.level));
+            parts.extend(v);
+        }
         parts.extend(web.iter().map(|w| ("WebContent", w)));
         if let Some(a) = &app {
             let mut v: Vec<_> = a.windows.iter().map(|w| (a.process.as_str(), w)).collect();
@@ -499,14 +623,16 @@ pub fn snapshot_with_options(dev: &Device, no_occlusion: bool) -> Result<Snapsho
             parts.extend(v);
         } else if !app_not_answering {
             parts.extend(sb_windows(&|w| {
-                w.level <= 1000.0 && !w.class.contains("StatusBar")
+                w.level <= 1000.0
+                    && !w.class.contains("StatusBar")
+                    && (!switcher || !(w.class.contains("HomeScreen") || w.class.contains("Dock")))
             }));
         }
     }
     parts.extend(sb_windows(&|w| w.class.contains("StatusBar")));
 
     let screen = phone::Screen::of(dev)?;
-    let reported_orient = if locked {
+    let reported_orient = if cover_sheet || switcher {
         springboard.orientation.as_deref()
     } else {
         modal
@@ -547,21 +673,27 @@ pub fn snapshot_with_options(dev: &Device, no_occlusion: bool) -> Result<Snapsho
                 id: e.id.clone().filter(|s| !s.is_empty()),
                 states,
                 frame: e.frame,
+                point: activation(e.frame, e.point, &w.switches),
                 owner: owner.to_string(),
             });
         }
     }
-    let modal_name = modal.as_ref().map(|m| m.process.clone()).or_else(|| {
-        modal_not_answering
-            .then(|| front.hosted_scene.clone())
-            .flatten()
-    });
+    let modal_name = modal
+        .as_ref()
+        .or_else(|| scene_modals.first())
+        .map(|m| m.process.clone())
+        .or_else(|| {
+            modal_not_answering
+                .then(|| front.hosted_scene.clone())
+                .flatten()
+        });
     let snap = Snapshot {
         app: front.bundle.filter(|_| {
             app.is_some() || app_not_answering || modal.is_some() || modal_not_answering
         }),
         locked,
         notification_center,
+        switcher,
         modal: modal_name,
         modal_not_answering,
         app_not_answering,
@@ -600,11 +732,20 @@ fn quote(s: &str) -> String {
 }
 
 /// One line per element: `@e3 button "General"`, with its value, states and center point.
+///
+/// Header precedence (highest overlay first):
+/// 1. `lock screen` (`locked`)
+/// 2. `notification center` (`notification_center`)
+/// 3. `app switcher` (`switcher`)
+/// 4. `app <bundle> (modal ...)` / `app <bundle>`
+/// 5. `home screen`
 pub fn format(s: &Snapshot) -> String {
     let header = if s.locked {
         "lock screen".to_string()
     } else if s.notification_center {
         "notification center".to_string()
+    } else if s.switcher {
+        "app switcher".to_string()
     } else {
         match &s.app {
             Some(a) if s.modal_not_answering => format!(
@@ -626,7 +767,7 @@ pub fn format(s: &Snapshot) -> String {
     };
     let mut out = format!("{header}\n");
     for e in &s.elements {
-        let (x, y) = e.center();
+        let (x, y) = e.tap_point();
         out.push_str(&format!("@{} {}", e.reference, e.role));
         if let Some(l) = &e.label {
             out.push_str(&format!(" {}", quote(l)));
@@ -656,6 +797,25 @@ pub fn resolve_with_orientation(dev: &Device, r: &str) -> Result<(Element, Optio
         .find(|e| e.reference == want)
         .with_context(|| format!("no element {r} in the last snapshot"))?;
     Ok((el, orient))
+}
+
+/// The text field `text` names (its label, value or id equals it, else contains it), if there is one.
+pub fn find_field<'a>(s: &'a Snapshot, text: &str) -> Option<&'a Element> {
+    let fold = |v: &str| v.nfc().collect::<String>().to_lowercase();
+    let t = fold(text);
+    let fields = s.elements.iter().filter(|e| e.role == "textfield");
+    let names = |e: &&'a Element| -> Vec<String> {
+        [&e.label, &e.value, &e.id]
+            .into_iter()
+            .flatten()
+            .map(|v| fold(v))
+            .collect()
+    };
+    fields.clone().find(|e| names(e).contains(&t)).or_else(|| {
+        fields
+            .clone()
+            .find(|e| names(e).iter().any(|v| v.contains(&t)))
+    })
 }
 
 /// The element `text` names: one whose label, value or id equals it (ignoring case), else one that contains it.
@@ -709,6 +869,24 @@ mod tests {
     }
 
     #[test]
+    fn a_row_with_a_switch_is_tapped_on_its_switch() {
+        let row = [0.0, 100.0, 402.0, 52.0];
+        let switch = [330.0, 110.0, 51.0, 31.0];
+        assert_eq!(activation(row, None, &[switch]), Some([355.5, 125.5]));
+        // the switch itself, as its own element, keeps its middle
+        assert_eq!(activation(switch, None, &[switch]), None);
+        // two switches in one frame (a whole table): no guess, the app's point
+        let other = [330.0, 160.0, 51.0, 31.0];
+        let table = [0.0, 0.0, 402.0, 400.0];
+        assert_eq!(
+            activation(table, Some([1.0, 2.0]), &[switch, other]),
+            Some([1.0, 2.0])
+        );
+        // a switch elsewhere: the app's point, or the middle
+        assert_eq!(activation([0.0, 300.0, 402.0, 52.0], None, &[switch]), None);
+    }
+
+    #[test]
     fn text_taps_prefer_controls() {
         let el = |r: &str, role: &str, label: &str| Element {
             reference: r.into(),
@@ -719,12 +897,14 @@ mod tests {
             id: None,
             states: vec![],
             frame: [0.0; 4],
+            point: None,
             owner: "x".into(),
         };
         let s = Snapshot {
             app: None,
             locked: false,
             notification_center: false,
+            switcher: false,
             modal: None,
             modal_not_answering: false,
             app_not_answering: false,
@@ -740,12 +920,48 @@ mod tests {
     }
 
     #[test]
+    fn fields_are_found_before_buttons_of_the_same_name() {
+        let el = |r: &str, role: &str, label: &str| Element {
+            reference: r.into(),
+            role: role.into(),
+            label: Some(label.into()),
+            value: None,
+            hint: None,
+            id: None,
+            states: vec![],
+            frame: [0.0; 4],
+            point: None,
+            owner: "x".into(),
+        };
+        let s = Snapshot {
+            app: None,
+            locked: false,
+            notification_center: false,
+            switcher: false,
+            modal: None,
+            modal_not_answering: false,
+            app_not_answering: false,
+            orientation: None,
+            elements: vec![
+                el("e1", "button", "Search"),
+                el("e2", "textfield", "Search settings"),
+                el("e3", "textfield", "Name"),
+            ],
+        };
+        assert_eq!(find(&s, "search").unwrap().reference, "e1");
+        assert_eq!(find_field(&s, "search").unwrap().reference, "e2");
+        assert_eq!(find_field(&s, "name").unwrap().reference, "e3");
+        assert!(find_field(&s, "email").is_none());
+    }
+
+    #[test]
     fn text_matches_whatever_the_unicode_normalization() {
         let decomposed: String = "Απολυτίκιο Αγίου Γεωργίου, PDF document".nfd().collect();
         let s = Snapshot {
             app: None,
             locked: false,
             notification_center: false,
+            switcher: false,
             modal: None,
             modal_not_answering: false,
             app_not_answering: false,
@@ -759,6 +975,7 @@ mod tests {
                 id: None,
                 states: vec![],
                 frame: [0.0; 4],
+                point: None,
                 owner: "x".into(),
             }],
         };
@@ -774,6 +991,7 @@ mod tests {
             app: Some("com.example.app".into()),
             locked: false,
             notification_center: false,
+            switcher: false,
             modal: Some("PhotosPicker".into()),
             modal_not_answering: false,
             app_not_answering: false,
@@ -788,6 +1006,7 @@ mod tests {
             app: Some("com.example.app".into()),
             locked: false,
             notification_center: false,
+            switcher: false,
             modal: Some("PhotosPicker".into()),
             modal_not_answering: true,
             app_not_answering: false,
@@ -798,12 +1017,14 @@ mod tests {
     }
 
     #[test]
-    fn format_distinguishes_lock_screen_notification_center_and_home_screen() {
+    fn format_header_precedence() {
+        // Explicit precedence: lock screen > notification center > app switcher > app (modal) > app > home screen
         let mut s = Snapshot {
-            app: None,
+            app: Some("com.example.app".into()),
             locked: true,
-            notification_center: false,
-            modal: None,
+            notification_center: true,
+            switcher: true,
+            modal: Some("SharingUIService".into()),
             modal_not_answering: false,
             app_not_answering: false,
             orientation: None,
@@ -811,9 +1032,14 @@ mod tests {
         };
         assert_eq!(format(&s), "lock screen\n");
         s.locked = false;
-        s.notification_center = true;
         assert_eq!(format(&s), "notification center\n");
         s.notification_center = false;
+        assert_eq!(format(&s), "app switcher\n");
+        s.switcher = false;
+        assert_eq!(format(&s), "app com.example.app (modal SharingUIService)\n");
+        s.modal = None;
+        assert_eq!(format(&s), "app com.example.app\n");
+        s.app = None;
         assert_eq!(format(&s), "home screen\n");
     }
 
@@ -873,6 +1099,7 @@ mod tests {
                     id: None,
                     traits: vec!["button".into()],
                     frame: [150.0, 250.0, 100.0, 44.0],
+                    point: None,
                 },
                 RawElement {
                     label: Some("Bottom".into()),
@@ -881,8 +1108,10 @@ mod tests {
                     id: None,
                     traits: vec!["button".into()],
                     frame: [150.0, 600.0, 100.0, 44.0],
+                    point: None,
                 },
             ],
+            switches: Vec::new(),
         };
         let landscape_win = RawWindow {
             class: "UIWindow".into(),
@@ -894,7 +1123,9 @@ mod tests {
                 id: None,
                 traits: vec!["button".into()],
                 frame: [760.0, 10.0, 40.0, 44.0],
+                point: None,
             }],
+            switches: Vec::new(),
         };
         // Explicit interface orientation from hook wins over physical device orientation
         assert_eq!(
@@ -934,5 +1165,80 @@ mod tests {
             req_payload("1700000000000", true),
             "1700000000000 no-occlusion"
         );
+    }
+
+    #[test]
+    fn translate_scene_windows_offsets_popover_local_frames() {
+        let mut wins = vec![RawWindow {
+            class: "_UIHostedWindow".into(),
+            level: 0.0,
+            elements: vec![RawElement {
+                label: Some("Copy".into()),
+                value: None,
+                hint: None,
+                id: None,
+                traits: vec!["button".into()],
+                frame: [19.5, 229.5, 82.0, 134.5],
+                point: Some([60.0, 300.0]),
+            }],
+            switches: vec![[300.0, 10.0, 51.0, 31.0]],
+        }];
+        translate_scene_windows(&mut wins, [9.0, 501.0, 384.0, 364.0]);
+        assert_eq!(wins[0].elements[0].frame, [28.5, 730.5, 82.0, 134.5]);
+        assert_eq!(wins[0].elements[0].point, Some([69.0, 801.0]));
+        assert_eq!(wins[0].switches[0], [309.0, 511.0, 51.0, 31.0]);
+        // Running again on already screen-space coordinates must not double-offset
+        translate_scene_windows(&mut wins, [9.0, 501.0, 384.0, 364.0]);
+        assert_eq!(wins[0].elements[0].frame, [28.5, 730.5, 82.0, 134.5]);
+    }
+
+    #[test]
+    fn detects_app_switcher_from_main_switcher_cards() {
+        let dump: RawDump = serde_json::from_str(
+            r#"{
+                "process": "SpringBoard",
+                "windows": [
+                    {
+                        "class": "SBMainSwitcherWindow",
+                        "level": 5,
+                        "elements": [{"label": "Settings", "id": "card:com.apple.Preferences:scene", "traits": [], "frame": [60, 120, 280, 600]}]
+                    },
+                    {
+                        "class": "SBHomeScreenWindow",
+                        "level": -2,
+                        "elements": [{"label": "Safari", "traits": [], "frame": [20, 700, 60, 60]}]
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert!(is_app_switcher(&dump));
+        let home: RawDump = serde_json::from_str(
+            r#"{
+                "process": "SpringBoard",
+                "windows": [
+                    {"class": "SBMainSwitcherWindow", "level": 5, "elements": []},
+                    {"class": "SBHomeScreenWindow", "level": -2, "elements": [{"label": "Safari", "traits": [], "frame": [20, 700, 60, 60]}]}
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert!(!is_app_switcher(&home));
+    }
+
+    #[test]
+    fn raw_dump_deserializes_hosted_scenes() {
+        let dump: RawDump = serde_json::from_str(
+            r#"{
+                "process": "DemoApp",
+                "windows": [],
+                "hosted_scenes": [{"pid": 22984, "bundle": "com.apple.SharingUIService", "frame": [9.0, 501.0, 384.0, 364.0]}]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(dump.hosted_scenes.len(), 1);
+        assert_eq!(dump.hosted_scenes[0].pid, 22984);
+        assert_eq!(dump.hosted_scenes[0].bundle, "com.apple.SharingUIService");
+        assert_eq!(dump.hosted_scenes[0].frame, [9.0, 501.0, 384.0, 364.0]);
     }
 }
