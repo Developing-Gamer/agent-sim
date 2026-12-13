@@ -117,6 +117,9 @@ struct RawDump {
     /// interface orientation reported by the process's UIWindowScene
     #[serde(default)]
     orientation: Option<String>,
+    /// the screen as the process sees it: width, height (points), scale, nativeScale
+    #[serde(default)]
+    screen: Option<[f64; 4]>,
 }
 #[derive(Deserialize, Clone)]
 struct RawWindow {
@@ -365,6 +368,29 @@ fn on_screen(frame: [f64; 4], bounds: (f64, f64)) -> bool {
     cx >= 0.0 && cy >= 0.0 && cx <= bounds.0 && cy <= bounds.1
 }
 
+/// Where the app `host` shows the remote scene of process `client` (a sheet such as Save to Files sits below the
+/// top of the screen), from the app's `_UIScenePresentationView`s; None when the app does not answer or shows none.
+fn host_scene_frame(dev: &Device, dir: &Path, host: u32, client: u32) -> Option<[f64; 4]> {
+    if host == 0 {
+        return None;
+    }
+    let linux = *phone::processes(dev, |inner, _| inner == host)
+        .ok()?
+        .first()?;
+    let d = dump(
+        dir,
+        (linux, host),
+        &format!("ax-{host}.json"),
+        Duration::from_secs(2),
+        true,
+    )
+    .ok()?;
+    d.hosted_scenes
+        .iter()
+        .find(|s| s.pid == client)
+        .map(|s| s.frame)
+}
+
 /// Translates scene-local element frames (for example SharingUIService inside a popover) into screen points
 /// using the host `_UIScenePresentationView`'s frame. Elements that already lie outside the scene's local
 /// bounds are left untouched.
@@ -392,6 +418,43 @@ fn translate_scene_windows(windows: &mut [RawWindow], scene_frame: [f64; 4]) {
         for f in &mut w.switches {
             f[0] += sx;
             f[1] += sy;
+        }
+    }
+}
+
+/// From a process's points to the screen's: an app built for an older iOS sees an older phone's screen (393 x 852
+/// points) that the phone zooms up to its own (402 x 874); None when it sees the phone's own.
+fn zoom(seen: Option<[f64; 4]>, screen: phone::Screen) -> Option<(f64, f64)> {
+    let [w, h, ..] = seen?;
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    // the process reports its screen turned with its interface
+    let (sw, sh) = if (w > h) == (screen.width > screen.height) {
+        (screen.width, screen.height)
+    } else {
+        (screen.height, screen.width)
+    };
+    let (kx, ky) = (sw / w, sh / h);
+    let near_one = |k: f64| (k - 1.0).abs() < 0.005;
+    let sane = |k: f64| (0.5..=2.0).contains(&k);
+    if (near_one(kx) && near_one(ky)) || !sane(kx) || !sane(ky) {
+        return None;
+    }
+    Some((kx, ky))
+}
+
+fn zoom_windows(windows: &mut [RawWindow], k: Option<(f64, f64)>) {
+    let Some((kx, ky)) = k else { return };
+    for w in windows {
+        for e in &mut w.elements {
+            e.frame = [e.frame[0] * kx, e.frame[1] * ky, e.frame[2] * kx, e.frame[3] * ky];
+            if let Some(p) = &mut e.point {
+                *p = [p[0] * kx, p[1] * ky];
+            }
+        }
+        for f in &mut w.switches {
+            *f = [f[0] * kx, f[1] * ky, f[2] * kx, f[3] * ky];
         }
     }
 }
@@ -515,7 +578,13 @@ pub fn snapshot_with_options(dev: &Device, no_occlusion: bool) -> Result<Snapsho
                 Duration::from_secs(3),
                 no_occlusion,
             ) {
-                Ok(d) => Some(d),
+                Ok(mut d) => {
+                    // its frames are in its own scene's points: the app's view showing that scene says where it is
+                    if let Some(f) = host_scene_frame(dev, &dir, front.pid, p) {
+                        translate_scene_windows(&mut d.windows, f);
+                    }
+                    Some(d)
+                }
                 Err(_) => {
                     modal_not_answering = true;
                     None
@@ -582,10 +651,27 @@ pub fn snapshot_with_options(dev: &Device, no_occlusion: bool) -> Result<Snapsho
     }
 
     // web views: their content is in WebKit's WebContent processes, in points from the web view's content origin
-    let web = match &app {
+    let mut web = match &app {
         Some(a) if !a.webviews.is_empty() => web_windows(dev, &dir, &a.webviews, &a.webview_pids),
         _ => Vec::new(),
     };
+
+    // an app built for an older iOS lays out on an older phone's screen that the phone zooms up to its own: its
+    // points (and those of the scenes and web pages it shows) become screen points
+    let screen = phone::Screen::of(dev)?;
+    let mut modal = modal;
+    let mut app = app;
+    if let Some(m) = &mut modal {
+        zoom_windows(&mut m.windows, zoom(m.screen, screen));
+    }
+    for m in &mut scene_modals {
+        zoom_windows(&mut m.windows, zoom(m.screen, screen));
+    }
+    if let Some(a) = &mut app {
+        let k = zoom(a.screen, screen);
+        zoom_windows(&mut a.windows, k);
+        zoom_windows(&mut web, k);
+    }
 
     // reading order: system alerts (and the Cover Sheet when locked / Notification Center) over everything,
     // hosted modal (when active), embedded remote scenes (such as Share Sheet), web content, the app,
@@ -631,7 +717,6 @@ pub fn snapshot_with_options(dev: &Device, no_occlusion: bool) -> Result<Snapsho
     }
     parts.extend(sb_windows(&|w| w.class.contains("StatusBar")));
 
-    let screen = phone::Screen::of(dev)?;
     let reported_orient = if cover_sheet || switcher {
         springboard.orientation.as_deref()
     } else {
@@ -1190,6 +1275,43 @@ mod tests {
         // Running again on already screen-space coordinates must not double-offset
         translate_scene_windows(&mut wins, [9.0, 501.0, 384.0, 364.0]);
         assert_eq!(wins[0].elements[0].frame, [28.5, 730.5, 82.0, 134.5]);
+    }
+
+    #[test]
+    fn zoom_maps_an_older_phones_points_to_the_screen() {
+        let screen = phone::Screen {
+            width: 402.0,
+            height: 874.0,
+        };
+        // built for a 393 x 852 phone, zoomed up to a 402 x 874 one
+        let (kx, ky) = zoom(Some([393.0, 852.0, 2.0, 2.0]), screen).unwrap();
+        assert!((kx - 402.0 / 393.0).abs() < 1e-9 && (ky - 874.0 / 852.0).abs() < 1e-9);
+        // the same app turned to landscape reports its screen turned
+        let (kx, ky) = zoom(Some([852.0, 393.0, 2.0, 2.0]), screen).unwrap();
+        assert!((kx - 874.0 / 852.0).abs() < 1e-9 && (ky - 402.0 / 393.0).abs() < 1e-9);
+        // an app built for this phone, and an older hook that does not say
+        assert_eq!(zoom(Some([402.0, 874.0, 3.0, 3.0]), screen), None);
+        assert_eq!(zoom(Some([874.0, 402.0, 3.0, 3.0]), screen), None);
+        assert_eq!(zoom(None, screen), None);
+
+        let mut wins = vec![RawWindow {
+            class: "UIWindow".into(),
+            level: 0.0,
+            elements: vec![RawElement {
+                label: Some("Cancel".into()),
+                value: None,
+                hint: None,
+                id: None,
+                traits: vec!["button".into()],
+                frame: [196.5, 87.0, 43.0, 44.0],
+                point: Some([218.0, 109.0]),
+            }],
+            switches: vec![[300.0, 10.0, 51.0, 31.0]],
+        }];
+        zoom_windows(&mut wins, Some((2.0, 0.5)));
+        assert_eq!(wins[0].elements[0].frame, [393.0, 43.5, 86.0, 22.0]);
+        assert_eq!(wins[0].elements[0].point, Some([436.0, 54.5]));
+        assert_eq!(wins[0].switches[0], [600.0, 5.0, 102.0, 15.5]);
     }
 
     #[test]

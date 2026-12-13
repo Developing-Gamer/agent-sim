@@ -966,6 +966,19 @@ static void dump(void *ctx) {
 		puts_(",\"orientation\":");
 		putstr(orient);
 	}
+	// the screen as this process sees it: an app built for an older iOS runs at an older phone's size, zoomed up
+	// to the screen (393 x 852 points drawn on a 402 x 874 one), and nativeScale / scale is the zoom
+	if (!sb) {
+		Class sc = objc_getClass("UIScreen");
+		id scr = sc && responds((id)sc, "mainScreen") ? SEND(id, (id)sc, "mainScreen")((id)sc, SEL_("mainScreen")) : nil;
+		if (scr && responds(scr, "bounds") && responds(scr, "nativeScale")) {
+			Rect b = SEND(Rect, scr, "bounds")(scr, SEL_("bounds"));
+			char t[160];
+			int n = snprintf(t, sizeof t, ",\"screen\":[%.1f,%.1f,%.4f,%.4f]", b.w, b.h, getd(scr, "scale"),
+				getd(scr, "nativeScale"));
+			put(t, n);
+		}
+	}
 	puts_("}\n");
 	char name[64];
 	if (sb) snprintf(name, sizeof name, "ax-springboard.json");

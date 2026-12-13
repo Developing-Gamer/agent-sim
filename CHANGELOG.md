@@ -9,6 +9,10 @@
 - `snapshot` leaves out controls covered by an opaque view in front of them (an overlay that is not a modal sheet),
   which it listed as if they could be tapped; `snapshot --no-occlusion`, MCP `no_occlusion: true` or
   `AGENT_SIM_NO_OCCLUSION=1` lists them. From PR #38 by Nyasha D. Chiroro.
+- Taps on a sheet from another process land: `snapshot` placed Save to Files (and other out-of-process sheets) as if
+  it filled the screen from the top, 71 points above where it is, so `tap Cancel` missed; it is now placed where the
+  app shows it. An app built for an older iOS (laid out on a 393 x 852 phone, zoomed up to a 402 x 874 screen) is read
+  in screen points: its points were 2-3% short, enough to miss a row near the bottom of the screen.
 
 ## 0.3.0
 
