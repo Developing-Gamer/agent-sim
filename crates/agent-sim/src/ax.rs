@@ -366,6 +366,14 @@ fn translate_scene_windows(windows: &mut [RawWindow], scene_frame: [f64; 4]) {
         for e in &mut w.elements {
             e.frame[0] += sx;
             e.frame[1] += sy;
+            if let Some(p) = &mut e.point {
+                p[0] += sx;
+                p[1] += sy;
+            }
+        }
+        for f in &mut w.switches {
+            f[0] += sx;
+            f[1] += sy;
         }
     }
 }
@@ -1130,10 +1138,14 @@ mod tests {
                 id: None,
                 traits: vec!["button".into()],
                 frame: [19.5, 229.5, 82.0, 134.5],
+                point: Some([60.0, 300.0]),
             }],
+            switches: vec![[300.0, 10.0, 51.0, 31.0]],
         }];
         translate_scene_windows(&mut wins, [9.0, 501.0, 384.0, 364.0]);
         assert_eq!(wins[0].elements[0].frame, [28.5, 730.5, 82.0, 134.5]);
+        assert_eq!(wins[0].elements[0].point, Some([69.0, 801.0]));
+        assert_eq!(wins[0].switches[0], [309.0, 511.0, 51.0, 31.0]);
         // Running again on already screen-space coordinates must not double-offset
         translate_scene_windows(&mut wins, [9.0, 501.0, 384.0, 364.0]);
         assert_eq!(wins[0].elements[0].frame, [28.5, 730.5, 82.0, 134.5]);
