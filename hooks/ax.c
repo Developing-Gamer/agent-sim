@@ -768,7 +768,7 @@ static id app_windows(id app) {
 	return count(arr) ? arr : wins;
 }
 
-// An app: "fill\n<x> <y> <replace>\n<text>": the text field at x, y (screen points) takes focus and the text, with no
+// An app: "fill\n<x> <y> <replace>\n<text>": the text field at x, y (the app's points) takes focus and the text, with no
 // tap and no wait for focus to arrive: the view hit there, or the nearest view above it that takes text input, is made
 // first responder, its text selected first with replace 1, and the text inserted as the keyboard inserts it. The
 // answer: "ok <class> <x> <y> <w> <h>" (the field's screen frame, to check it is the one meant), "web" (a web page's
@@ -965,6 +965,19 @@ static void dump(void *ctx) {
 	if (orient) {
 		puts_(",\"orientation\":");
 		putstr(orient);
+	}
+	// the screen as this process sees it: an app built for an older iOS runs at an older phone's size, zoomed up
+	// to the screen (393 x 852 points drawn on a 402 x 874 one), and nativeScale / scale is the zoom
+	if (!sb) {
+		Class sc = objc_getClass("UIScreen");
+		id scr = sc && responds((id)sc, "mainScreen") ? SEND(id, (id)sc, "mainScreen")((id)sc, SEL_("mainScreen")) : nil;
+		if (scr && responds(scr, "bounds") && responds(scr, "nativeScale")) {
+			Rect b = SEND(Rect, scr, "bounds")(scr, SEL_("bounds"));
+			char t[160];
+			int n = snprintf(t, sizeof t, ",\"screen\":[%.1f,%.1f,%.4f,%.4f]", b.w, b.h, getd(scr, "scale"),
+				getd(scr, "nativeScale"));
+			put(t, n);
+		}
 	}
 	puts_("}\n");
 	char name[64];

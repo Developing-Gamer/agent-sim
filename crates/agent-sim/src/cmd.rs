@@ -716,9 +716,11 @@ pub fn fill(dev: &Device, target: &[String], text: &str, replace: bool) -> Resul
         [t] if !t.starts_with('@') => field_named(dev, t)?,
         _ => point_role(dev, target)?,
     };
+    // the app hit-tests in its own points (a zoomed app's differ from the screen's); the tap below uses the screen's
+    let (ax, ay) = crate::ax::to_app_points(dev, x, y);
     let answer = ask_front_app(
         dev,
-        &format!("fill\n{x:.1} {y:.1} {}\n{text}", u8::from(replace)),
+        &format!("fill\n{ax:.1} {ay:.1} {}\n{text}", u8::from(replace)),
     )?;
     if let Some(a) = answer.as_deref().and_then(|a| a.strip_prefix("ok ")) {
         let class = a.split_whitespace().next().unwrap_or("field");
