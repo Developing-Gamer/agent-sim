@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.1
 
 - `snapshot` lists a share sheet (`UIActivityViewController`), which runs in another process (SharingUIService) and
   listed nothing: its controls are read from that process and placed where the sheet is (`app X (modal
@@ -12,7 +12,11 @@
 - Taps on a sheet from another process land: `snapshot` placed Save to Files (and other out-of-process sheets) as if
   it filled the screen from the top, 71 points above where it is, so `tap Cancel` missed; it is now placed where the
   app shows it. An app built for an older iOS (laid out on a 393 x 852 phone, zoomed up to a 402 x 874 screen) is read
-  in screen points: its points were 2-3% short, enough to miss a row near the bottom of the screen (and `type --into` filled the field below the one named).
+  in screen points: its points were 2-3% short, enough to miss a row near the bottom of the screen (and `type --into`
+  filled the field below the one named).
+- A first boot on a slower host is no longer restarted halfway: x86Sim's boot watchdog restarted a phone with no frame
+  180 s into its boot, which a first boot without a GPU (about 500 s) always hit. It is off for agent-sim's phones
+  (`A64_BOOTWATCH=1` turns it back on); `wait` has a stall check of its own. From PR #60 by blkb12.
 
 ## 0.3.0
 
