@@ -448,7 +448,12 @@ fn zoom_windows(windows: &mut [RawWindow], k: Option<(f64, f64)>) {
     let Some((kx, ky)) = k else { return };
     for w in windows {
         for e in &mut w.elements {
-            e.frame = [e.frame[0] * kx, e.frame[1] * ky, e.frame[2] * kx, e.frame[3] * ky];
+            e.frame = [
+                e.frame[0] * kx,
+                e.frame[1] * ky,
+                e.frame[2] * kx,
+                e.frame[3] * ky,
+            ];
             if let Some(p) = &mut e.point {
                 *p = [p[0] * kx, p[1] * ky];
             }
