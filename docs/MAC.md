@@ -51,7 +51,7 @@ Every command takes `-m NAME` (or `$AGENT_SIM_MAC`; the default Mac is `mac`).
 | `checkpoint save\|load\|list\|delete NAME` | QEMU's savevm/loadvm memory snapshots, on a Mac made with `--checkpoints` (Reims's device blocks them) |
 | `provision` | Sets macOS up for agents (below); the install runs it |
 | `xcode PATH.xip` | Installs Xcode from a `.xip` you downloaded, accepts its license, runs its first launch, downloads the iOS runtime |
-| `sims pool [N] \| list \| down` | N simulators named `agent-sim 1..N` on the newest runtime, booted |
+| `sims pool [N] \| list \| down` | N simulators named `agent-sim 1..N` on the newest runtime, booted; installs agent-device on the Mac, at the version below, and Node for it |
 
 ## The phone commands on a Mac's Simulator
 
@@ -72,6 +72,13 @@ appearance, location, privacy, push, the status bar and the clipboard; `xcodebui
 and touches, whose snapshot becomes agent-sim's own (`@e` references, the same text format and JSON). The MCP server
 is the next step: its tools call the same per-command functions, so `mcp.rs` can route a `mac:` device the same way.
 None of this has run yet: it needs Xcode, which needs an Apple Account to download.
+
+agent-device's arguments change between its minor versions, so `sims pool` installs the one `mac/sim.rs` is written
+for, 0.22.10, and Node 24 from nodejs.org (checked against its SHA-256) where the Mac has none new enough. Every
+simulator has an agent-device session of its own, and every `snapshot` begins a new one, which attaches to the app on
+screen. On the Home Screen, under an alert, and where an app shows web content, agent-device has no app to attach to:
+the snapshot is then SpringBoard's own elements, and names `com.apple.springboard` as its app. A tap by coordinates
+goes to the app of the last snapshot, so take one after a tap that opened another app.
 
 ## How the install works, with no clicks
 
