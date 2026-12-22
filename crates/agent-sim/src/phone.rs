@@ -5,6 +5,7 @@ use crate::device::Device;
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::io::Write;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -298,23 +299,25 @@ pub fn hid(dev: &Device) -> crate::input::Hid {
     })
 }
 
-/// Whether the phone's touch socket (simhid, served by backboardd) takes a connection. The connect never blocks: a
-/// backboardd that stopped accepting but keeps its socket fills the accept queue, where a blocking connect would wait
-/// for good.
+/// Whether the phone's touch socket (simhid, served by backboardd) takes a connection.
 pub fn touch_answers(dev: &Device) -> bool {
-    connects_now(&dev.hid_socket())
+    connect_now(&dev.hid_socket()).is_ok()
 }
 
+/// Connects to a Unix socket without ever blocking: a backboardd that stopped accepting but keeps its socket fills the
+/// accept queue, where a blocking connect would wait for good.
 #[cfg(target_os = "linux")]
-fn connects_now(path: &std::path::Path) -> bool {
+fn connect_now(path: &Path) -> std::io::Result<UnixStream> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     let bytes = path.as_os_str().as_bytes();
-    // SAFETY: a zeroed sockaddr_un is valid; the path is copied in bounds (checked) and NUL-terminated by the zeroing.
+    // SAFETY: a zeroed sockaddr_un is valid; the path is copied in bounds (checked) and NUL-terminated by the zeroing;
+    // the descriptor is a socket this function just made and owns.
     #[allow(unsafe_code)]
     unsafe {
         let mut addr: libc::sockaddr_un = std::mem::zeroed();
         if bytes.len() >= addr.sun_path.len() {
-            return false;
+            return Err(std::io::ErrorKind::InvalidInput.into());
         }
         addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
         for (d, s) in addr.sun_path.iter_mut().zip(bytes) {
@@ -326,22 +329,64 @@ fn connects_now(path: &std::path::Path) -> bool {
             0,
         );
         if fd < 0 {
-            return false;
+            return Err(std::io::Error::last_os_error());
         }
+        let fd = OwnedFd::from_raw_fd(fd);
         // A full accept queue gives EAGAIN at once instead of waiting.
-        let ok = libc::connect(
-            fd,
+        if libc::connect(
+            fd.as_raw_fd(),
             &addr as *const libc::sockaddr_un as *const libc::sockaddr,
             std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
-        ) == 0;
-        libc::close(fd);
-        ok
+        ) != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(fd.into())
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-fn connects_now(path: &std::path::Path) -> bool {
-    std::os::unix::net::UnixStream::connect(path).is_ok()
+fn connect_now(path: &Path) -> std::io::Result<UnixStream> {
+    UnixStream::connect(path)
+}
+
+/// How long simhid gets to say how the phone is turned. It answers in a few milliseconds; a phone kept busy by a boot
+/// or by other phones takes longer.
+const ORIENTATION_WAIT: Duration = Duration::from_secs(2);
+
+/// Gives simhid an orientation command (`orientation` alone to ask, `orientation landscapeLeft`, `rotate left`) and
+/// returns how the phone is turned after it. simhid answers in a file, `orientation` in the phone's data directory,
+/// which it writes anew after each command (beside it, then renamed over it). What the file says without asking is
+/// not enough: a UI test turns the phone without telling simhid.
+pub fn orientation(dev: &Device, command: &str) -> Result<String> {
+    let file = data_dir(dev).join("orientation");
+    // each answer is a new file: its inode is never the one of the file it replaces
+    let stamp = || {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&file)
+            .ok()
+            .map(|m| (m.ino(), m.mtime(), m.mtime_nsec()))
+    };
+    let before = stamp();
+    let mut sock = connect_now(&dev.hid_socket()).with_context(|| {
+        format!(
+            "connecting to {} (the phone's touch input, served by backboardd)",
+            dev.hid_socket().display()
+        )
+    })?;
+    sock.write_all(format!("{command}\n").as_bytes())
+        .context("asking the phone's touch input how it is turned")?;
+    let start = Instant::now();
+    loop {
+        let now = stamp();
+        if now.is_some() && now != before {
+            return Ok(std::fs::read_to_string(&file)?.trim().to_string());
+        }
+        if start.elapsed() > ORIENTATION_WAIT {
+            bail!("the phone did not say how it is turned (is it busy or hung?)");
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// What to do about a phone that does not answer.
@@ -550,6 +595,8 @@ pub fn state_dir(dev: &Device) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixListener;
 
     /// An agent-sim home with these x86Sim releases unpacked in it.
     fn home_with(name: &str, releases: &[&str]) -> PathBuf {
@@ -595,5 +642,63 @@ mod tests {
         let home = home_with("x86sim-only-newer", &["0.18.0"]);
         assert!(find_x86sim(&home, None).is_err());
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    fn phone(name: &str) -> Device {
+        let dir =
+            std::env::temp_dir().join(format!("agent-sim-phone-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        Device { dir }
+    }
+
+    #[test]
+    fn orientation_is_what_simhid_answers_not_what_the_file_said_before() {
+        let dev = phone("orientation");
+        let data = data_dir(&dev);
+        let answer = |text: &str| {
+            std::fs::write(data.join("orientation.tmp"), text).unwrap();
+            std::fs::rename(data.join("orientation.tmp"), data.join("orientation")).unwrap();
+        };
+        // left by an earlier command: the phone has been turned since
+        answer("landscapeLeft\n");
+        let simhid = UnixListener::bind(data.join("simhid.sock")).unwrap();
+        std::thread::scope(|s| {
+            let served = s.spawn(|| {
+                (0..2)
+                    .map(|_| {
+                        let mut line = String::new();
+                        BufReader::new(simhid.accept().unwrap().0)
+                            .read_line(&mut line)
+                            .unwrap();
+                        std::thread::sleep(Duration::from_millis(20));
+                        answer(if line.starts_with("rotate") {
+                            "landscapeRight\n"
+                        } else {
+                            "portrait\n"
+                        });
+                        line
+                    })
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(orientation(&dev, "orientation").unwrap(), "portrait");
+            assert_eq!(orientation(&dev, "rotate right").unwrap(), "landscapeRight");
+            assert_eq!(served.join().unwrap(), ["orientation\n", "rotate right\n"]);
+        });
+        let _ = std::fs::remove_dir_all(&dev.dir);
+    }
+
+    #[test]
+    fn a_phone_that_is_off_says_so_at_once() {
+        let dev = phone("off");
+        let start = Instant::now();
+        assert!(orientation(&dev, "orientation").is_err());
+        assert!(!touch_answers(&dev));
+        // a socket nobody serves any more
+        drop(UnixListener::bind(data_dir(&dev).join("simhid.sock")).unwrap());
+        assert!(orientation(&dev, "orientation").is_err());
+        assert!(!touch_answers(&dev));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        let _ = std::fs::remove_dir_all(&dev.dir);
     }
 }

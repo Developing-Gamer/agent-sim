@@ -67,7 +67,7 @@ pub fn status() -> Result<()> {
     Ok(())
 }
 
-/// Valid device orientations accepted by `x86sim orientation` / `simhid`.
+/// Valid device orientations (as simhid names them).
 pub const ORIENTATIONS: &[&str] = &[
     "portrait",
     "portraitUpsideDown",
@@ -77,11 +77,20 @@ pub const ORIENTATIONS: &[&str] = &[
     "faceDown",
 ];
 
-/// How the phone is turned (x86Sim's orientation): portrait, landscapeLeft, landscapeRight, portraitUpsideDown.
+/// How the phone is turned (x86Sim's names): portrait, landscapeLeft, landscapeRight, portraitUpsideDown.
 pub(crate) fn current_orientation(dev: &Device) -> String {
-    phone::x86sim_ok(dev, &["orientation"])
-        .map(|o| o.trim().to_string())
-        .unwrap_or_else(|_| "portrait".into())
+    phone::orientation(dev, "orientation").unwrap_or_else(|_| "portrait".into())
+}
+
+/// Gives simhid an orientation command; a phone that is not running is named as the reason it failed.
+fn orientation_command(dev: &Device, command: &str) -> Result<String> {
+    phone::orientation(dev, command).map_err(|e| {
+        if phone::is_running(dev) {
+            e
+        } else {
+            phone::not_running(dev)
+        }
+    })
 }
 
 /// Gets or sets the phone's orientation (`portrait`, `portraitUpsideDown`, `landscapeLeft`,
@@ -96,16 +105,16 @@ pub fn set_orientation(dev: &Device, name: Option<&str>) -> Result<String> {
                 );
             }
             let action = last::begin(dev);
-            let out = phone::x86sim_ok(dev, &["orientation", n])?;
+            let out = orientation_command(dev, &format!("orientation {n}"))?;
             action.done(Kind::Touch);
             out
         }
-        None => phone::x86sim_ok(dev, &["orientation"])?,
+        None => orientation_command(dev, "orientation")?,
     };
     // a phone nobody has turned yet reports `unknown`; it is upright, as `screenshot` treats it
-    Ok(match out.trim() {
+    Ok(match out.as_str() {
         "unknown" | "" => "portrait".to_string(),
-        o => o.to_string(),
+        _ => out,
     })
 }
 
@@ -115,16 +124,9 @@ pub fn rotate_device(dev: &Device, direction: &str) -> Result<String> {
         bail!("rotate direction must be left or right (got {direction:?})");
     }
     let action = last::begin(dev);
-    phone::x86sim_ok(dev, &["rotate", direction])?;
+    let now = orientation_command(dev, &format!("rotate {direction}"))?;
     action.done(Kind::Touch);
-    let now = phone::x86sim_ok(dev, &["orientation"])
-        .map(|o| o.trim().to_string())
-        .unwrap_or_default();
-    if now.is_empty() {
-        Ok(format!("rotated {direction}"))
-    } else {
-        Ok(format!("rotated {direction} ({now})"))
-    }
+    Ok(format!("rotated {direction} ({now})"))
 }
 
 /// Maps upright screen points `(x, y)` into physical panel normalized `(0..1, 0..1)` coordinates
