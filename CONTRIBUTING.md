@@ -18,7 +18,9 @@ Running a phone needs an x86-64 Linux machine. See [docs/ROADMAP.md](docs/ROADMA
 
 - One logical change per pull request, with a description that says why.
 - Commit subjects in the imperative, under 72 characters ("Add touch latency benchmark", not "added stuff").
-- Performance changes include benchmark numbers from before and after, and the machine they ran on.
+- Performance changes include benchmark numbers from before and after, and the machine they ran on: `bench/run` for the
+  phone (boot, launches, scrolling, memory), `bench/latency --compare old=PATH --bin new=PATH` for the command line and
+  the MCP server (two builds taking turns on one phone).
 - Changes to x86Sim's own code go in [patches/x86sim](patches/x86sim), under x86Sim's license (GPL-3.0-or-later).
 
 ## License
