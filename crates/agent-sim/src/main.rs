@@ -7,6 +7,7 @@ mod encode_bench;
 mod files;
 mod input;
 mod ipa;
+mod job;
 mod jpeg;
 mod last;
 mod mac;

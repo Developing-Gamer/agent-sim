@@ -19,6 +19,25 @@ const HEAL_WAIT: Duration = Duration::from_secs(180);
 /// How long the watchdog takes at most to notice that backboardd stopped serving the socket (three checks 5 s apart).
 const NOTICE_WAIT: Duration = Duration::from_secs(25);
 
+/// The hardware buttons simhid presses.
+pub const BUTTONS: &[&str] = &[
+    "home",
+    "lock",
+    "power",
+    "side",
+    "volup",
+    "voldown",
+    "mute",
+    "siri",
+    "action",
+    "wallet",
+    "playpause",
+    "menu",
+    "select",
+    "back",
+    "tv",
+];
+
 pub struct Hid {
     path: PathBuf,
     /// phone.sh's watchdog for this phone: the file it keeps while it brings backboardd (which serves simhid)
@@ -243,9 +262,9 @@ impl Hid {
         }
     }
 
-    /// `name` is home, lock, volup or voldown.
+    /// `name` is one of BUTTONS (simhid only logs a name it does not know).
     pub fn button(&mut self, name: &str, down: bool) -> Result<()> {
-        if !matches!(name, "home" | "lock" | "volup" | "voldown") {
+        if !BUTTONS.contains(&name) {
             return Ok(());
         }
         self.send(&format!(

@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
 /// The phone's settings from its sim.env (screen size, scale, name...).
@@ -119,6 +119,16 @@ pub fn process_ids(dev: &Device, pick: impl Fn(u32, &str) -> bool) -> Result<Vec
         }
     }
     Ok(out)
+}
+
+/// How long to sleep before looking again for an answer that has not come after `waited`: most come within
+/// milliseconds, the late ones after a second or more.
+pub fn poll_pause(waited: Duration) -> Duration {
+    Duration::from_millis(match waited.as_millis() {
+        0..100 => 1,
+        100..1000 => 5,
+        _ => 20,
+    })
 }
 
 /// Asks a phone process to read a request from agent-sim's hook (SIGUSR2). `inner` is its pid inside the phone. Only
@@ -397,8 +407,8 @@ pub fn orientation(dev: &Device, command: &str) -> Result<String> {
 /// What to do about a phone that does not answer.
 pub const HUNG_FIX: &str = "`agent-sim up` restarts it (about 30 s)";
 
-/// An x86Sim command that timed out on a phone whose SpringBoard is silent too: say the phone is hung.
-fn hung_hint(dev: &Device, e: anyhow::Error) -> anyhow::Error {
+/// A request that timed out on a phone whose SpringBoard is silent too: say the phone is hung.
+pub fn hung_hint(dev: &Device, e: anyhow::Error) -> anyhow::Error {
     let msg = format!("{e:#}");
     if msg.contains("no answer in") && springboard_answers(dev) == Some(false) {
         return anyhow::anyhow!(
@@ -406,28 +416,6 @@ fn hung_hint(dev: &Device, e: anyhow::Error) -> anyhow::Error {
         );
     }
     e
-}
-
-/// Like x86sim_ok, piping `input` on stdin (used for JSON payloads without inheriting MCP stdio).
-pub fn x86sim_ok_stdin(dev: &Device, args: &[&str], input: &[u8]) -> Result<String> {
-    let ring = dev.ring_path().ok();
-    let mut cmd = Command::new(x86sim()?);
-    cmd.arg("x86sim")
-        .args(args)
-        .env("X86SIM_DEVICE", &dev.dir)
-        .current_dir(crate::device::data_dir()?)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(r) = ring {
-        cmd.env("SIMFB_RING_LINUX", r);
-    }
-    let mut child = cmd.spawn().context("running x86sim")?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(input).context("writing to x86sim stdin")?;
-    }
-    let out = child.wait_with_output().context("waiting for x86sim")?;
-    x86sim_check(args, out)
 }
 
 fn x86sim_check(args: &[&str], out: Output) -> Result<String> {
