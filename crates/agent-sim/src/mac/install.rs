@@ -115,11 +115,12 @@ fn say(s: &str) {
     println!("install: {s}");
 }
 
-/// reims-ctl: on PATH, else where cargo installs it.
+/// reims-ctl: the one scripts/mac-host.sh linked with its QEMU, else on PATH or where cargo installs it.
 pub fn reims_ctl() -> Option<PathBuf> {
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect())
-        .unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = vm::home().into_iter().collect();
+    if let Some(p) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&p));
+    }
     if let Some(c) = std::env::var_os("CARGO_HOME") {
         dirs.push(PathBuf::from(c).join("bin"));
     }

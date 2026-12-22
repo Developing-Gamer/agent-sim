@@ -21,7 +21,7 @@ On Ubuntu 24.04 with KVM (nested KVM on a cloud VM), 8 CPUs, 16 GB of memory and
 
 ```sh
 agent-sim mac doctor        # what the host has and lacks
-agent-sim mac build         # QEMU with Reims vGPU, reims-ctl, reims-util, tesseract (8.5 minutes here)
+agent-sim mac build         # Reims vGPU's release (its QEMU, reims-ctl, reims-util), tesseract (23 seconds here)
 agent-sim mac install       # macOS 26 from Apple's recovery image to a golden disk, no clicks (asks you once to
                             # confirm Apple's licenses; --accept-apple-licenses where nobody can type)
 agent-sim mac create m1     # a Mac: a copy-on-write overlay of the golden disk
@@ -36,7 +36,7 @@ Every command takes `-m NAME` (or `$AGENT_SIM_MAC`; the default Mac is `mac`).
 | Command | What it does |
 |---|---|
 | `doctor` | Checks the CPU (AVX2, SSE4.2), KVM, memory, disk, the Vulkan device (a GPU, or lavapipe), the kernel, `/dev/udmabuf`, the QEMU build, reims-ctl, tesseract, ssh, and whether a golden image exists |
-| `build [deps\|reims]` | Runs [scripts/mac-host.sh](../scripts/mac-host.sh): the Ubuntu packages, then Reims vGPU, its QEMU, reims-ctl and reims-util from their own repositories, at a pinned commit |
+| `build [deps\|reims\|source]` | Runs [scripts/mac-host.sh](../scripts/mac-host.sh): the Ubuntu packages, then Reims vGPU's own Linux release at a pinned version, checked against its SHA-256: its QEMU, reims-ctl and reims-util. `source` builds the same from their repositories, which a host with a glibc before 2.39, or `REIMS_REF`, does by itself |
 | `install` | The unattended install below; `--resume` picks up an install that stopped. It runs on QEMU's VMware SVGA (`--display reims` to install on Reims); Macs made from it run on Reims |
 | `create NAME [--checkpoints]` / `delete NAME` | A Mac from the golden image (overlays of the disk, the OpenCore image and OVMF's variables; its own SSH port and MAC address). `--checkpoints` makes one that can be checkpointed (below) |
 | `up` / `down` / `status` | Start (and wait for SSH), shut down (`shutdown -h` over SSH, else the power button, then power off), list |
@@ -129,12 +129,14 @@ command line uses a GPU where there is one.
 - **Linux 7.2.** Reims (its QEMU device and reims-ctl) refuses kernels before 7.2: before 7.2 a udmabuf over large
   folios has a malformed scatter table, and an AMD GPU's import of it binds the wrong pages of the guest's memory
   (Reims issue 185). That is a GPU's DMA import. Lavapipe does not import the dma-buf into a device; it maps guest
-  memory on the CPU. agent-sim patches Reims's QEMU at build time
-  ([patches/reims-qemu](../patches/reims-qemu/0001-kernel-floor-off-for-cpu-vulkan.patch), GPL-2.0-or-later like
-  QEMU) so the floor is skipped when `AGENT_SIM_MAC_KERNEL_FLOOR=off`, and sets that only when the host's Vulkan
-  device is a CPU one and the kernel is older than 7.2. Measured: Recovery, and macOS 26.7.3's desktop with Metal 3,
-  run on Ubuntu 24.04's 6.8 kernel with lavapipe, and Recovery on its 7.0 kernel with the Reims of 2026-12-22. With a
-  GPU on an older kernel, `doctor` warns and the floor stays.
+  memory on the CPU. So agent-sim skips the floor with `AGENT_SIM_MAC_KERNEL_FLOOR=off`, which it sets only when the
+  host's Vulkan device is a CPU one and the kernel is older than 7.2. The release's QEMU, which it leaves as it is,
+  learns the switch from a library loaded in front of it ([host-compat.c](../patches/reims-qemu/host-compat.c): the
+  kernel's version reads 7.2.0 then, and Ubuntu 24.04's GLib gains the one function the release misses), a QEMU built
+  from source from [a patch](../patches/reims-qemu/0001-kernel-floor-off-for-cpu-vulkan.patch); both are
+  GPL-2.0-or-later, like QEMU. Measured: Recovery, and macOS 26.7.3's desktop with Metal 3, run on Ubuntu 24.04's 6.8
+  kernel with lavapipe, and Recovery on its 7.0 kernel with the Reims of 2026-12-22. With a GPU on an older kernel,
+  `doctor` warns and the floor stays.
 - **`/dev/udmabuf`.** Reims maps the guest's IOSurfaces in place through udmabuf; without it, it takes a mapping per
   4 KiB page (or copies). The Boat VM has it (`root:kvm`); `mac-host.sh` adds the user to its group, and an ACL
   for the running session.
@@ -161,7 +163,9 @@ the Macs standing on them, as they are. `agent-sim mac golden list` shows the ge
 
 An agent-sim that names a newer Reims vGPU needs `agent-sim mac build` once more. The golden image and its Macs stay as
 they are, with the guest kexts of the Reims they were made with in their OpenCore image: Recovery boots with those on
-the QEMU of 2026-12-22 as it does with its own (below). A new `agent-sim mac install` takes the new ones.
+the QEMU of 2026-12-22 as it does with its own (below). A new `agent-sim mac install` takes the new ones. What an
+earlier build from source left in `src/reims-vgpu` in the Mac home (9 GB) is not used by the release and can be
+deleted.
 
 **Checkpoints (savevm/loadvm), measured.** QEMU refuses `savevm` on every Mac made the usual way because of the CPU's
 invariant-TSC flag ("State blocked by non-migratable CPU device (invtsc flag)"). A Mac with Metal has none without that
@@ -177,7 +181,7 @@ kernel 6.8, no `/dev/dri`, Mesa 25.2.8's lavapipe (LLVM 20), on 2026-12-02.
 
 | What | Result |
 |---|---|
-| `agent-sim mac build` (packages, Rust nightly, Reims's library, QEMU, reims-ctl, reims-util) | 7 min 21 s; about 10 GB (sources 5.8 GB, build cache 2.2 GB, toolchain 1.1 GB, installs 0.9 GB) |
+| `agent-sim mac build`, which built from source then (packages, Rust nightly, Reims's library, QEMU, reims-ctl, reims-util) | 7 min 21 s; about 10 GB (sources 5.8 GB, build cache 2.2 GB, toolchain 1.1 GB, installs 0.9 GB) |
 | `agent-sim mac doctor` | passes (one warning: no golden image yet) |
 | macOS's recovery image and installer from Apple | 961 MB download, 2.7 GB raw installer image |
 | QEMU start to Recovery's window (Reims on lavapipe) | 31 s |
@@ -200,7 +204,7 @@ from the third on.
 
 | | 2026-12-02 | 2026-12-22 |
 |---|---|---|
-| `mac build`, its packages installed | 9 min 5 s, 11.9 GB | 7 min 44 s, 12.6 GB |
+| Built from source, its packages installed | 9 min 5 s, 11.9 GB | 7 min 44 s, 12.6 GB |
 | QEMU's start to Recovery's window, s | 40.0, 34.7, 23.1, 28.6, 22.6, 24.1 | 40.2, 51.2, 24.6, 24.6, 22.1, 23.6 |
 | QEMU's CPU time until then, s | 92, 83, 46, 59, 47, 50 | 95, 129, 51, 52, 46, 47 |
 | QEMU's CPU with the window at rest, cores | 0.36, 0.40, 0.18, 0.16, 0.16, 0.18 | 0.39, 0.20, 0.20, 0.17, 0.18, 0.18 |
@@ -209,6 +213,18 @@ from the third on.
 A Mac made with the Reims of 2026-12-02, whose OpenCore image has that one's guest kexts, on the QEMU of 2026-12-22:
 38.8, 48.4 and 24.1 s to the window, in turn with the first three runs above, and 2.9 GB. The installer, the desktop and
 the Simulator have not run on the Reims of 2026-12-22 yet.
+
+**Reims's release against a build of it from source**, the same commit on the same VM and day, Recovery as above, the
+two taking turns:
+
+| | Built from source | The release |
+|---|---|---|
+| `mac build source` / `mac build`, the packages installed | 7 min 44 s, 12.6 GB | 10 s, 0.4 GB |
+| The same on a clean Ubuntu 24.04 (a container) | not run | 15 s for the packages, 8 s for the release |
+| QEMU's start to Recovery's window, s | 26.6, 29.1, 42.2 | 28.8, 27.1, 29.7 |
+| QEMU's CPU time until then, s | 54, 61, 101 | 61, 58, 64 |
+| QEMU's CPU with the window at rest, cores | 0.21, 0.28, 0.26 | 0.24, 0.18, 0.29 |
+| QEMU's resident memory there | 3.2 GB | 3.2 to 3.3 GB |
 
 **The unattended install, step by step** (`install.json`'s times). The first install was the development run, with
 the install's code changed and resumed many times; the second, from nothing, found three more bugs (below) and was
@@ -254,8 +270,9 @@ agent-sim is a tool; what it installs, and where, is up to you.
 
 - **No Apple software or keys in agent-sim.** macOS's recovery image and installer come from Apple's servers onto your
   machine, and Xcode is a `.xip` you download from Apple yourself. The key macOS asks the SMC for is not in agent-sim
-  either: `agent-sim mac build` fetches and builds reims-ctl, and agent-sim copies the key from its source into
-  `smc-key` in the Mac home (readable by you only) the first time a Mac starts; `AGENT_SIM_MAC_SMC_KEY` overrides it.
+  either: `agent-sim mac build` fetches reims-ctl, with the file of its source that holds the key, and agent-sim copies
+  the key from there into `smc-key` in the Mac home (readable by you only) the first time a Mac starts;
+  `AGENT_SIM_MAC_SMC_KEY` overrides it.
   CI runs [scripts/check-no-apple.sh](../scripts/check-no-apple.sh) on every change, which fails if the key, an Apple
   image or installer, or a VM disk is ever committed.
 - **You accept Apple's licenses, once.** Installing macOS accepts its license (`startosinstall --agreetolicense`) and
