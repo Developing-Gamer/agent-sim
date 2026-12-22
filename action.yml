@@ -18,7 +18,7 @@ inputs:
       a few minutes). latest or a tag (v0.3.1) downloads a release instead.
     default: source
   x86sim-version:
-    description: The x86Sim release.
+    description: The x86Sim release. A newer one than the default does not work and is refused.
     default: "0.8.1"
   runtime-build:
     description: The iOS runtime build, downloaded from Apple (24B8117 is iOS 27.2).

@@ -17,7 +17,8 @@ set -Eeuo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 SRC=$(cd "$HERE/.." && pwd)
-X86SIM_VERSION=${X86SIM_VERSION:-0.8.1}
+. "$HERE/x86sim-version.sh"
+X86SIM_VERSION=${X86SIM_VERSION:-$X86SIM_DEFAULT}
 RUNTIME_BUILD=${RUNTIME_BUILD:-24B8117}
 FIDELITY=${FIDELITY:-fast}
 ROOT=${AGENT_SIM_HOME:-$HOME/.local/share/agent-sim}

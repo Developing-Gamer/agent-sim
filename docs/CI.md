@@ -89,7 +89,7 @@ restored), saves the cache before any phone boots, and boots `phones` phones as 
 | `phones` | 1 | phones to boot |
 | `fidelity` | fast | fast (2x), compact (1x), high (3x, every effect) |
 | `agent-sim-version` | source | `source`, `latest` or a release tag |
-| `x86sim-version` | 0.8.1 | |
+| `x86sim-version` | 0.8.1 | a newer release does not work and is refused |
 | `runtime-build` | 24B8117 | iOS 27.2 |
 | `cache` | true | keep the runtime and the prepared phone in the Actions cache |
 | `data-dir` | (x86Sim's) | where the runtime and phones go (X86SIM_DATA) |

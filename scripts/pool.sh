@@ -34,6 +34,7 @@
 set -Eeuo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$HERE/x86sim-version.sh"
 DATA=${X86SIM_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/x86sim}
 HELD=${XDG_CACHE_HOME:-$HOME/.cache}/agent-sim/pool
 CLEAN=$DATA/pool-clean
@@ -52,13 +53,8 @@ phones() {
 }
 # x86Sim's launcher, as phone.sh finds it
 x86sim() {
-	local root=${AGENT_SIM_HOME:-$HOME/.local/share/agent-sim} v=${X86SIM_VERSION:-}
-	if [ -z "$v" ]; then
-		v=0.8.1
-		[ -x "$root/x86sim-$v/AppRun" ] ||
-			v=$(find "$root" -maxdepth 2 -path "$root/x86sim-*/AppRun" 2>/dev/null | sed 's|.*/x86sim-||; s|/AppRun$||' | sort -V | tail -1)
-	fi
-	echo "$root/x86sim-$v/AppRun"
+	local root=${AGENT_SIM_HOME:-$HOME/.local/share/agent-sim}
+	echo "$root/x86sim-${X86SIM_VERSION:-$(installed_x86sim "$root")}/AppRun"
 }
 # Which preparation of the base phone a copy comes from: setup run again changes its settings files (the model...),
 # its markers or its data. Data files by name and size: a stop rewrites a few of them, the same, at a new time.

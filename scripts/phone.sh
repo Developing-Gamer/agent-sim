@@ -50,15 +50,9 @@ umask 022
 ACTION=${1:?usage: phone.sh start|wait|stop|status [DEVICE]}
 DEVICE=${2:-${DEVICE:-p}}
 ROOT=${AGENT_SIM_HOME:-$HOME/.local/share/agent-sim}
-if [ -z "${X86SIM_VERSION:-}" ]; then
-	# the default release, else the newest one installed (a machine set up before the default moved keeps working
-	# until setup runs again)
-	X86SIM_VERSION=0.8.1
-	if [ ! -x "$ROOT/x86sim-$X86SIM_VERSION/AppRun" ]; then
-		newest=$(find "$ROOT" -maxdepth 2 -path "$ROOT/x86sim-*/AppRun" 2>/dev/null | sed 's|.*/x86sim-||; s|/AppRun$||' | sort -V | tail -1)
-		[ -n "$newest" ] && X86SIM_VERSION=$newest
-	fi
-fi
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+. "$(dirname "$SELF")/x86sim-version.sh"
+X86SIM_VERSION=${X86SIM_VERSION:-$(installed_x86sim "$ROOT")}
 X=$ROOT/x86sim-$X86SIM_VERSION/AppRun
 # x86Sim's data and cache directories, as its AppRun picks them
 DATA=${X86SIM_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/x86sim}
@@ -67,7 +61,6 @@ DIR=$DATA/var/device-a64-$DEVICE
 RINGS=$CACHE/rings
 RING=$RINGS/x86sim-a64-$DEVICE-simfb.ring
 UNIT=agent-sim-phone-$DEVICE
-SELF=$(readlink -f "${BASH_SOURCE[0]}")
 . "$(dirname "$SELF")/prefix-fs.sh"
 
 [ -x "$X" ] || { echo "phone.sh: x86Sim is not installed; run scripts/setup-vm.sh" >&2; exit 1; }

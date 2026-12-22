@@ -16,9 +16,10 @@ set -Eeuo pipefail
 # a repository that is gone answers like a private one, and git would stop setup to ask for a username
 export GIT_TERMINAL_PROMPT=0
 
-X86SIM_VERSION=${X86SIM_VERSION:-0.8.1}
-ROOT=${AGENT_SIM_HOME:-$HOME/.local/share/agent-sim}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$HERE/x86sim-version.sh"
+X86SIM_VERSION=${X86SIM_VERSION:-$X86SIM_DEFAULT}
+ROOT=${AGENT_SIM_HOME:-$HOME/.local/share/agent-sim}
 PATCHES=$HERE/../patches/x86sim
 SRC=$ROOT/src/x86sim-$X86SIM_VERSION
 BUILD=$ROOT/build/arm64jit-$X86SIM_VERSION
