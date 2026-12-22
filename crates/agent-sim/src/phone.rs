@@ -71,20 +71,25 @@ pub fn processes(dev: &Device, pick: impl Fn(u32, &str) -> bool) -> Result<Vec<u
         .collect())
 }
 
+/// The Linux pids that can be this phone's: those in its unit's cgroup, or every process of the machine for a phone
+/// that was not started by scripts/phone.sh.
+fn candidates(dev: &Device) -> Result<Vec<u32>> {
+    if let Ok(procs) = std::fs::read_to_string(dev.cgroup().join("cgroup.procs")) {
+        return Ok(procs.lines().filter_map(|l| l.parse().ok()).collect());
+    }
+    Ok(std::fs::read_dir("/proc")?
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        .collect())
+}
+
 /// Like processes, with each one's Darling pid: (Linux pid, Darling pid).
 pub fn process_ids(dev: &Device, pick: impl Fn(u32, &str) -> bool) -> Result<Vec<(u32, u32)>> {
     let name = device_name(dev)?;
     let want = format!("SIMULATOR_DEVICE_NAME={name}");
     let mut out = Vec::new();
-    for entry in std::fs::read_dir("/proc")?.flatten() {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|s| s.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        let base = entry.path();
+    for pid in candidates(dev)? {
+        let base = PathBuf::from(format!("/proc/{pid}"));
         let Ok(status) = std::fs::read_to_string(base.join("status")) else {
             continue;
         };
@@ -518,11 +523,8 @@ pub fn server_running(dev: &Device) -> bool {
         return false;
     };
     let prefix = cache.join(format!("a64prefix-{}", short_name(dev)));
-    let Ok(dir) = std::fs::read_dir("/proc") else {
-        return false;
-    };
-    dir.flatten().any(|e| {
-        let Ok(cmd) = std::fs::read(e.path().join("cmdline")) else {
+    candidates(dev).unwrap_or_default().into_iter().any(|pid| {
+        let Ok(cmd) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
             return false;
         };
         let mut args = cmd.split(|&b| b == 0);
@@ -685,6 +687,18 @@ mod tests {
             assert_eq!(orientation(&dev, "rotate right").unwrap(), "landscapeRight");
             assert_eq!(served.join().unwrap(), ["orientation\n", "rotate right\n"]);
         });
+        let _ = std::fs::remove_dir_all(&dev.dir);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_phone_without_a_unit_is_looked_for_among_all_processes() {
+        let dev = phone("no-unit");
+        assert!(!dev.cgroup().exists());
+        assert!(candidates(&dev).unwrap().contains(&std::process::id()));
+        // and none of them is its own
+        std::fs::write(dev.dir.join("sim.env"), "SIMULATOR_DEVICE_NAME=nobody's\n").unwrap();
+        assert_eq!(process_ids(&dev, |_, _| true).unwrap(), []);
         let _ = std::fs::remove_dir_all(&dev.dir);
     }
 
