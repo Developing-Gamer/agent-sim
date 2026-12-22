@@ -227,7 +227,9 @@ if [ ! -d "$SRC/.git" ]; then
 	git -c advice.detachedHead=false clone -q --depth 1 --branch "v$X86SIM_VERSION" \
 		https://github.com/x86sim/x86sim.git "$SRC"
 fi
-git -C "$SRC" checkout -q -- .
+# Puts a checkout back to its commit's files: a patch changes some and can add others, which would stop it applying again
+pristine() { git -C "$1" checkout -q -- . && git -C "$1" clean -fdq; }
+pristine "$SRC"
 
 # Checks out commit $3 of the repository $2 in $1, without its history: only the paths after it when there are any.
 fetch_commit() {
@@ -331,7 +333,7 @@ if [ ${#DS_PATCHES[@]} -gt 0 ]; then
 		exit 0
 	fi
 	fetch_darling
-	git -C "$DS_SRC" checkout -q -- .
+	pristine "$DS_SRC"
 	applied=$(apply_patches "$DS_SRC" "${DS_PATCHES[@]}")
 	if [ "$applied" = 0 ]; then
 		echo "patch-x86sim.sh: x86Sim $X86SIM_VERSION needs none of agent-sim's server fixes; using its own darlingserver"
