@@ -10,9 +10,15 @@ dynarmic commit the translator builds against when the patches need a newer one 
 
 `patch-x86sim.sh` applies each patch on its own. A patch that the x86Sim release already contains, or that no longer
 matches because that code changed, is skipped with a note, and when none apply x86Sim's own file is used. A newer
-x86Sim release therefore never breaks setup. The translator is rebuilt from x86Sim's source and dynarmic; the server
-from x86Sim's Darling (about 6 GB with its submodules; only the `darlingserver` target is built). Each replaced file is
-kept next to it as `<name>.orig`, and `patch-x86sim.sh restore` puts them back.
+x86Sim release therefore never breaks setup. The translator is rebuilt from x86Sim's source and dynarmic, the server
+from the parts of x86Sim's Darling it uses. Each replaced file is kept next to it as `<name>.orig`, and
+`patch-x86sim.sh restore` puts them back.
+
+`darlingserver/CMakeLists.txt` builds the server without the rest of Darling. Darling's own build wants all of its about
+160 submodules (6 GB), and the pins of x86Sim 0.8.1 name copies under the x86sim organization, most of which are no
+longer public. The server needs its own repository, libsimple from Darling's tree, and MIG (`bootstrap_cmds`) with the
+headers MIG includes from xnu and libpthread; those three repositories are darlinghq's, which have the same commits.
+That is a 70 MB fetch and a build of under a minute on 8 cores (Zen 5), with the flags of Darling's own build.
 
 | Patch | In x86Sim v0.8.1 |
 |---|---|

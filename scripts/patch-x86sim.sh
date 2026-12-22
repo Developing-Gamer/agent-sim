@@ -7,10 +7,14 @@
 #
 # The patches change x86Sim source and are under x86Sim's license (GPL-3.0-or-later). A patch named
 # NNNN-darlingserver-*.patch applies to Darling's server (external/darling/src/external/darlingserver in x86Sim's
-# tree); the others to x86Sim itself. The translator build fetches x86Sim's tagged source and dynarmic from GitHub,
-# needs about 2 GB and takes 5-10 minutes. The server build fetches x86Sim's Darling with its submodules (about 6 GB)
-# and builds only darlingserver from it (10-20 minutes the first time).
+# tree); the others to x86Sim itself. The translator build fetches x86Sim's tagged source and dynarmic from GitHub and
+# needs about 2 GB; the server build fetches the few parts of x86Sim's Darling it uses (about 70 MB) and builds them
+# with patches/x86sim/darlingserver. On 8 cores of a Zen 5 server the two take about two minutes.
+#
+# Everything comes from public repositories: no GitHub account or key is used, and git never asks for one.
 set -Eeuo pipefail
+# a repository that is gone answers like a private one, and git would stop setup to ask for a username
+export GIT_TERMINAL_PROMPT=0
 
 X86SIM_VERSION=${X86SIM_VERSION:-0.8.1}
 ROOT=${AGENT_SIM_HOME:-$HOME/.local/share/agent-sim}
@@ -18,7 +22,7 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 PATCHES=$HERE/../patches/x86sim
 SRC=$ROOT/src/x86sim-$X86SIM_VERSION
 BUILD=$ROOT/build/arm64jit-$X86SIM_VERSION
-DBUILD=$ROOT/build/darling-$X86SIM_VERSION
+DBUILD=$ROOT/build/darlingserver-$X86SIM_VERSION
 DATA=${X86SIM_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/x86sim}
 DS_SRC=$SRC/external/darling/src/external/darlingserver
 mapfile -t JIT_PATCHES < <(find "$PATCHES" -maxdepth 1 -name '[0-9][0-9][0-9][0-9]-*.patch' ! -name '*-darlingserver-*' \
@@ -122,36 +126,48 @@ have_build_packages() {
 		command -v "$bin" >/dev/null || return 1
 	done
 	[ -d /usr/include/boost ] || return 1
-	# Darling's own build (darlingserver): its MIG needs bison and flex, its configure these libraries' headers
+	# darlingserver: its MIG needs bison and flex, the server OpenSSL's and libxml2's headers
 	[ ${#DS_PATCHES[@]} -eq 0 ] || { command -v bison >/dev/null && command -v flex >/dev/null &&
-		[ -f /usr/include/fuse.h ] && [ -f /usr/include/libxml2/libxml/parser.h ] && [ -f /usr/include/openssl/ssl.h ] &&
-		[ -f /usr/include/sys/capability.h ]; }
+		[ -f /usr/include/libxml2/libxml/parser.h ] && [ -f /usr/include/openssl/ssl.h ]; }
 }
 
 if ! have_build_packages; then
 	if command -v apt-get >/dev/null; then
-		sudo DEBIAN_FRONTEND=noninteractive apt-get install -yqq clang cmake ninja-build git libboost-dev >/dev/null
-		# Darling's configure checks for every library its components use, though darlingserver needs few of them
-		[ ${#DS_PATCHES[@]} -eq 0 ] || sudo DEBIAN_FRONTEND=noninteractive apt-get install -yqq --no-install-recommends \
-			bison flex pkg-config libfuse-dev libudev-dev libcairo2-dev libgl1-mesa-dev libglu1-mesa-dev libtiff5-dev \
-			libfreetype-dev libelf-dev libxml2-dev libegl1-mesa-dev libfontconfig1-dev libbsd-dev libxrandr-dev \
-			libxcursor-dev libxi-dev libgif-dev libavutil-dev libpulse-dev libavformat-dev libavcodec-dev libswresample-dev \
-			libdbus-1-dev libxkbfile-dev libssl-dev libcap-dev libvulkan-dev llvm-dev libclang-dev lld >/dev/null
+		sudo DEBIAN_FRONTEND=noninteractive apt-get install -yqq --no-install-recommends clang cmake ninja-build git \
+			libboost-dev lld bison flex pkg-config libssl-dev libxml2-dev >/dev/null
 	elif command -v pacman >/dev/null; then
-		sudo pacman -S --needed --noconfirm clang cmake ninja git boost >/dev/null
+		sudo pacman -S --needed --noconfirm clang cmake ninja git boost lld bison flex openssl libxml2 >/dev/null
 	elif command -v dnf >/dev/null; then
-		sudo dnf install -y -q clang cmake ninja-build git boost-devel >/dev/null
+		sudo dnf install -y -q clang cmake ninja-build git boost-devel lld bison flex openssl-devel libxml2-devel \
+			>/dev/null
 	else
-		echo "patch-x86sim.sh: install clang, cmake, ninja, git and boost headers first" >&2
+		echo "patch-x86sim.sh: install clang, cmake, ninja, git, bison, flex and the headers of boost, OpenSSL and" \
+			"libxml2 first" >&2
 		exit 1
 	fi
 fi
 if [ ! -d "$SRC/.git" ]; then
-	git clone -q --depth 1 --branch "v$X86SIM_VERSION" https://github.com/x86sim/x86sim.git "$SRC"
+	git -c advice.detachedHead=false clone -q --depth 1 --branch "v$X86SIM_VERSION" \
+		https://github.com/x86sim/x86sim.git "$SRC"
 fi
 git -C "$SRC" checkout -q -- .
-# x86Sim's submodule URLs are SSH; the same repositories over HTTPS need no GitHub key
-https() { git -C "$1" config "submodule.$2.url" "https://github.com/x86sim/$3.git"; }
+
+# Checks out commit $3 of the repository $2 in $1, without its history: only the paths after it when there are any.
+fetch_commit() {
+	local dir=$1 url=$2 commit=$3
+	shift 3
+	[ "$(git -C "$dir" rev-parse -q --verify HEAD 2>/dev/null)" = "$commit" ] && return 0
+	[ -d "$dir/.git" ] || git init -q "$dir"
+	[ $# -eq 0 ] || git -C "$dir" sparse-checkout set --no-cone "$@"
+	git -C "$dir" fetch -q --depth 1 --filter=blob:none "$url" "$commit" || return 1
+	# the files left out by the filter are fetched on checkout, from this remote
+	git -C "$dir" remote add origin "$url" 2>/dev/null || git -C "$dir" remote set-url origin "$url"
+	git -C "$dir" config remote.origin.promisor true
+	git -C "$dir" config remote.origin.partialclonefilter blob:none
+	git -C "$dir" -c advice.detachedHead=false checkout -q -f "$commit"
+}
+# The commit a checkout's submodule is pinned to
+pin() { git -C "$1" ls-tree HEAD "$2" | awk '{ print $3 }'; }
 
 # Applies each patch of $2.. in the git checkout $1 on its own. One that this x86Sim release already contains, or that
 # no longer matches because that code changed, is skipped with a note, so setup keeps working on newer releases.
@@ -174,6 +190,17 @@ apply_patches() {
 	echo "$n"
 }
 
+# Builds the target $2 in the directory $1, configured with the CMake arguments after them. Prints only what went wrong.
+build() {
+	local dir=$1 target=$2
+	shift 2
+	mkdir -p "$dir"
+	[ -f "$dir/build.ninja" ] || cmake -B "$dir" -G Ninja -Wno-dev -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+		"$@" >"$dir/configure.log" 2>&1 || { tail -20 "$dir/configure.log" >&2; return 1; }
+	nice ninja -C "$dir" -j"$(nproc)" "$target" >"$dir/build.log" 2>&1 ||
+		{ grep -E 'FAILED|error:' "$dir/build.log" | head -20 >&2; return 1; }
+}
+
 # --- the translator ---
 if [ ${#JIT_PATCHES[@]} -gt 0 ]; then
 	applied=$(apply_patches "$SRC" "${JIT_PATCHES[@]}")
@@ -183,7 +210,7 @@ if [ ${#JIT_PATCHES[@]} -gt 0 ]; then
 	else
 		# the translator builds against dynarmic
 		if [ ! -f "$SRC/external/dynarmic/CMakeLists.txt" ]; then
-			https "$SRC" external/dynarmic dynarmic
+			git -C "$SRC" config submodule.external/dynarmic.url https://github.com/x86sim/dynarmic.git
 			git -C "$SRC" submodule -q update --init --depth 1 external/dynarmic
 			git -C "$SRC/external/dynarmic" submodule -q update --init --recursive --depth 1
 		fi
@@ -192,13 +219,32 @@ if [ ${#JIT_PATCHES[@]} -gt 0 ]; then
 			git -C "$SRC/external/dynarmic" checkout -q "$DYNARMIC"
 			git -C "$SRC/external/dynarmic" submodule -q update --init --recursive --depth 1
 		fi
-		[ -f "$BUILD/build.ninja" ] || cmake -S "$SRC/linux/arm64jit" -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-			-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ >/dev/null
-		nice ninja -C "$BUILD" -j"$(nproc)" arm64jit >/dev/null
+		build "$BUILD" arm64jit -S "$SRC/linux/arm64jit" -DCMAKE_BUILD_TYPE=Release
 		install_over "$BUILD/libarm64jit.so" "${LIBS[@]}"
 	fi
 	mark "$JIT_SHA" "${LIBS[@]}"
 fi
+
+# The parts of x86Sim's Darling that darlingserver builds from, at the commits this x86Sim release pins. Darling has
+# about 160 submodules and most of the copies x86Sim 0.8.1 names are no longer public, so cloning them all fails; the
+# server needs four, and the three that are not its own code are in darlinghq's repositories too.
+fetch_darling() {
+	local darling=$SRC/external/darling ext=src/external
+	local sdk=/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include
+	fetch_commit "$darling" https://github.com/x86sim/darling.git "$(pin "$SRC" external/darling)" \
+		/cmake/ /src/startup/ /src/libsimple/ /src/include/ /basic-headers/ "$sdk/arm/" "$sdk/arm64/" "$sdk/i386/" \
+		"$sdk/libkern/" "$sdk/mach/" "$sdk/machine/" "$sdk/sys/"
+	fetch_commit "$darling/$ext/darlingserver" https://github.com/x86sim/darlingserver.git \
+		"$(pin "$darling" $ext/darlingserver)"
+	# MIG, which generates the server's Mach stubs, and the headers MIG is built with
+	fetch_commit "$darling/$ext/bootstrap_cmds" https://github.com/darlinghq/darling-bootstrap_cmds.git \
+		"$(pin "$darling" $ext/bootstrap_cmds)"
+	fetch_commit "$darling/$ext/xnu" https://github.com/darlinghq/darling-xnu.git "$(pin "$darling" $ext/xnu)" \
+		/osfmk/mach/ /osfmk/arm/ /osfmk/arm64/ /osfmk/i386/ /osfmk/machine/ /bsd/arm/ /bsd/i386/ /bsd/machine/ \
+		/bsd/sys/ /libkern/libkern/
+	fetch_commit "$darling/$ext/libpthread" https://github.com/darlinghq/darling-libpthread.git \
+		"$(pin "$darling" $ext/libpthread)" /include/
+}
 
 # --- Darling's server ---
 if [ ${#DS_PATCHES[@]} -gt 0 ]; then
@@ -206,30 +252,16 @@ if [ ${#DS_PATCHES[@]} -gt 0 ]; then
 		echo "patch-x86sim.sh: no darlingserver in this x86Sim install; skipping the server's fixes" >&2
 		exit 0
 	fi
-	if [ ! -f "$DS_SRC/CMakeLists.txt" ]; then
-		echo "patch-x86sim.sh: fetching x86Sim's Darling (about 6 GB)"
-		https "$SRC" external/darling darling
-		git -C "$SRC" submodule -q update --init --depth 1 external/darling
-		# Darling's own submodules have SSH URLs too
-		git -C "$SRC/external/darling" -c url."https://github.com/".insteadOf=git@github.com: \
-			submodule -q update --init --recursive --depth 1 -j 8
-	fi
+	fetch_darling
 	git -C "$DS_SRC" checkout -q -- .
 	applied=$(apply_patches "$DS_SRC" "${DS_PATCHES[@]}")
-	mkdir -p "$DBUILD"
 	if [ "$applied" = 0 ]; then
 		echo "patch-x86sim.sh: x86Sim $X86SIM_VERSION needs none of agent-sim's server fixes; using its own darlingserver"
 		restore "${SERVERS[@]}"
 	else
-		# configured as x86Sim's release build configures Darling (less its Objective-C flag, which the distribution's
-		# clang may lack and darlingserver, C and C++, does not use); only the darlingserver target is built
-		[ -f "$DBUILD/build.ninja" ] || cmake -S "$SRC/external/darling" -B "$DBUILD" -G Ninja \
-			-DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
-			-DCMAKE_INSTALL_PREFIX=/opt/x86sim/darling -DTARGET_i386=OFF -DCOMPONENTS=stock -DENABLE_METAL=OFF \
-			>"$DBUILD/configure.log" 2>&1 ||
-			{ tail -20 "$DBUILD/configure.log" >&2; exit 1; }
-		nice ninja -C "$DBUILD" -j"$(nproc)" darlingserver >"$DBUILD/build.log" 2>&1 ||
-			{ grep -E 'FAILED|error:' "$DBUILD/build.log" | head -20 >&2; exit 1; }
+		# with the flags and the install prefix of x86Sim's release build of Darling
+		build "$DBUILD" darlingserver -S "$PATCHES/darlingserver" -DDARLING_SRC="$SRC/external/darling" \
+			-DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_INSTALL_PREFIX=/opt/x86sim/darling
 		install_over "$DBUILD/src/external/darlingserver/darlingserver" "${SERVERS[@]}"
 	fi
 	mark "$DS_SHA" "${SERVERS[@]}"
