@@ -32,11 +32,11 @@ tapped @e2 button "General"
 
 ## Quick start
 
-On an x86-64 Linux machine with Ubuntu 24.04 (8+ CPUs, 16 GB of memory, 60 GB of free disk):
+On an x86-64 Linux machine with Ubuntu 24.04 (8+ CPUs, 16 GB of memory, 40 GB of free disk):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Developing-Gamer/agent-sim/main/install.sh | bash
-agent-sim setup      # once, about half an hour: x86Sim, Apple's iOS runtime (8 GB, from Apple), a first phone
+agent-sim setup      # once, 6 to 10 minutes: x86Sim, Apple's iOS runtime (8 GB, from Apple), a first phone
 agent-sim up         # boot it: 12-30 s, depending on the CPU
 agent-sim snapshot
 ```
@@ -237,8 +237,7 @@ through [Darling](https://github.com/darlinghq/darling), [dynarmic](https://gith
 [metal2vulkan](https://github.com/steelbrain/metal2vulkan). Fixes agent-sim needs in x86Sim itself live in
 [patches/x86sim](patches/x86sim), each dropped once an x86Sim release no longer needs it.
 
-Apple's runtimes are downloaded from Apple onto your own machine by x86Sim's runtime downloader and are never part of
-this repository.
+Apple's runtimes are downloaded from Apple onto your own machine and are never part of this repository.
 
 agent-sim is an independent project. It is not affiliated with, endorsed by or sponsored by Apple, and iOS, Safari and
 Xcode are trademarks of Apple Inc. Apple's simulator runtimes come with Apple's own license terms; check that your use

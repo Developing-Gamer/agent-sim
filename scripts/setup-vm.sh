@@ -40,7 +40,7 @@ DATA=${X86SIM_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/x86sim}
 CACHE=${X86SIM_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/x86sim}
 . "$HERE/prefix-fs.sh"
 
-log() { printf '\n==> %s\n' "$*"; }
+log() { printf '\n==> %s  (%d:%02d)\n' "$*" $((SECONDS / 60)) $((SECONDS % 60)); }
 die() { printf 'setup-vm.sh: %s\n' "$*" >&2; exit 1; }
 
 log "Checking the machine"
@@ -50,6 +50,75 @@ case $RUNTIME_BUILD in '' | *[![:alnum:]]*) die "RUNTIME_BUILD is a build like 2
 glibc=$(ldd --version 2>/dev/null | awk 'NR == 1' | grep -oE '[0-9]+\.[0-9]+$')
 awk "BEGIN{exit !($glibc >= 2.39)}" || die "x86Sim needs glibc 2.39 or newer (Ubuntu 24.04+), found $glibc"
 [ "$(nproc)" -ge 4 ] || echo "warning: fewer than 4 CPUs; the phone will be slow"
+
+# The runtime's directory (runtimes/ios-<version>-<build>-arm64). The RuntimeRoot link in it is made only once the
+# runtime is unpacked, so the link marks a complete runtime, whoever fetched it (this script or the x86Sim app).
+runtime_dir() {
+	local d
+	for d in "$DATA"/runtimes/*-"$RUNTIME_BUILD"-arm64; do
+		[ -x "$d/RuntimeRoot/usr/bin/defaults" ] && { echo "$d"; return 0; }
+	done
+	return 1
+}
+# The runtime is most of the work and needs nothing but curl, so it is downloaded and unpacked (agent-sim runtime-fetch)
+# while the rest is installed. If that fails, for example because Apple changed the archive, x86Sim's own fetcher gets
+# it: slower, one core, and it needs more room for its intermediate files.
+AGENT_SIM=${AGENT_SIM_EXE:-$HERE/../bin/agent-sim}
+FETCH_LOG=$ROOT/runtime-fetch.log
+fetch=
+if ! runtime_dir >/dev/null; then
+	mkdir -p "$DATA/runtimes" "$ROOT"
+	free_gb=$(df -BG --output=avail "$DATA" | tail -1 | tr -dc 0-9)
+	# 18 GB for the runtime; x86Sim, the pre-translated code and the phone take 10 GB more, 12 while setup runs
+	[ "$free_gb" -ge 32 ] || die "need 32 GB free in $DATA, have ${free_gb} GB"
+	if [ -x "$AGENT_SIM" ]; then
+		log "Downloading the iOS runtime $RUNTIME_BUILD from Apple (about 8 GB) in the background"
+		"$AGENT_SIM" runtime-fetch "$RUNTIME_BUILD" "$DATA/runtimes" >"$FETCH_LOG" 2>&1 &
+		fetch=$!
+	fi
+fi
+x86sim=
+if [ ! -x "$X" ]; then
+	log "Downloading x86Sim $X86SIM_VERSION in the background"
+	(
+		tmp=$(mktemp -d)
+		trap 'rm -rf "$tmp"' EXIT
+		curl -fsSL --retry 3 -o "$tmp/x86sim.AppImage" \
+			"https://github.com/x86sim/x86sim/releases/download/v$X86SIM_VERSION/x86sim-$X86SIM_VERSION-x86_64.AppImage"
+		chmod +x "$tmp/x86sim.AppImage"
+		# unpacked once, so it runs without FUSE
+		cd "$tmp"
+		./x86sim.AppImage --appimage-extract >/dev/null
+		mkdir -p "$ROOT"
+		rm -rf "$ROOT/x86sim-$X86SIM_VERSION"
+		mv squashfs-root "$ROOT/x86sim-$X86SIM_VERSION"
+	) &
+	x86sim=$!
+fi
+# shellcheck disable=SC2086 # either may be empty
+trap 'kill $fetch $x86sim 2>/dev/null || true' EXIT
+wait_for_runtime() {
+	if [ -n "$fetch" ]; then
+		log "Waiting for the iOS runtime"
+		tail -n +1 -f --pid="$fetch" "$FETCH_LOG" || true
+		wait "$fetch" || echo "setup-vm.sh: that did not work; using x86Sim's own download instead" >&2
+		fetch=
+		RUNTIME_DIR=$(runtime_dir) && return 0
+	fi
+	free_gb=$(df -BG --output=avail "$DATA" | tail -1 | tr -dc 0-9)
+	[ "$free_gb" -ge 45 ] || die "x86Sim's download needs 45 GB free in $DATA, have ${free_gb} GB"
+	log "Downloading the iOS runtime $RUNTIME_BUILD from Apple (about 8 GB)"
+	# Apple's CDN drops long downloads now and then; the fetch resumes where it stopped
+	for attempt in 1 2 3 4 5; do
+		"$X" shell -c "python3 cli/libexec/arm64/runtime-fetch.py fetch $RUNTIME_BUILD" && break
+		[ "$attempt" = 5 ] && die "the runtime download failed 5 times"
+		echo "download interrupted; resuming (attempt $((attempt + 1)) of 5)"
+		sleep 5
+	done
+	RUNTIME_DIR=$(runtime_dir) || die "the runtime $RUNTIME_BUILD is not complete after the download"
+	# it keeps the 8 GB disk image, which nothing reads again
+	rm -rf "$RUNTIME_DIR/bundle"
+}
 
 have_vulkan_icd() {
 	if [ -n "${VK_ICD_FILENAMES:-}" ]; then
@@ -159,20 +228,10 @@ if [ "${AGENT_SIM_HOST_MEMORY:-1}" = 1 ]; then
 	fi
 fi
 
-if [ ! -x "$X" ]; then
-	log "Downloading x86Sim $X86SIM_VERSION"
-	tmp=$(mktemp -d)
-	progress=-sS
-	[ -t 1 ] && progress=--progress-bar
-	curl -fL "$progress" -o "$tmp/x86sim.AppImage" \
-		"https://github.com/x86sim/x86sim/releases/download/v$X86SIM_VERSION/x86sim-$X86SIM_VERSION-x86_64.AppImage"
-	chmod +x "$tmp/x86sim.AppImage"
-	# unpacked once, so it runs without FUSE
-	(cd "$tmp" && ./x86sim.AppImage --appimage-extract >/dev/null)
-	mkdir -p "$ROOT"
-	rm -rf "$ROOT/x86sim-$X86SIM_VERSION"
-	mv "$tmp/squashfs-root" "$ROOT/x86sim-$X86SIM_VERSION"
-	rm -rf "$tmp"
+if [ -n "$x86sim" ]; then
+	log "Waiting for x86Sim"
+	wait "$x86sim" || die "x86Sim $X86SIM_VERSION could not be downloaded"
+	x86sim=
 fi
 "$X" version
 
@@ -203,29 +262,7 @@ if [ "$(cat /opt/x86sim/darling/.x86sim-complete 2>/dev/null)" != "$(cat "$S/DAR
 	fi
 fi
 
-# The runtime's directory (runtimes/ios-<version>-<build>-arm64). x86Sim's runtime-fetch.py links RuntimeRoot in it
-# only once the runtime is unpacked and checked, so the link marks a complete runtime, whoever fetched it (this script
-# or the x86Sim app). Fetching again would download all 8 GB again: the download is deleted after unpacking.
-runtime_dir() {
-	local d
-	for d in "$DATA"/runtimes/*-"$RUNTIME_BUILD"-arm64; do
-		[ -x "$d/RuntimeRoot/usr/bin/defaults" ] && { echo "$d"; return 0; }
-	done
-	return 1
-}
-if ! RUNTIME_DIR=$(runtime_dir); then
-	free_gb=$(df -BG --output=avail "$DATA" | tail -1 | tr -dc 0-9)
-	[ "$free_gb" -ge 45 ] || die "need 45 GB free in $DATA for the runtime, have ${free_gb} GB"
-	log "Downloading the iOS runtime $RUNTIME_BUILD from Apple (about 8 GB)"
-	# Apple's CDN drops long downloads now and then; the fetch resumes where it stopped
-	for attempt in 1 2 3 4 5; do
-		"$X" shell -c "python3 cli/libexec/arm64/runtime-fetch.py fetch $RUNTIME_BUILD" && break
-		[ "$attempt" = 5 ] && die "the runtime download failed 5 times"
-		echo "download interrupted; resuming (attempt $((attempt + 1)) of 5)"
-		sleep 5
-	done
-	RUNTIME_DIR=$(runtime_dir) || die "the runtime $RUNTIME_BUILD is not complete after the download"
-fi
+RUNTIME_DIR=$(runtime_dir) || wait_for_runtime
 RUNTIME_ROOT=$RUNTIME_DIR/RuntimeRoot
 
 # x86Sim 0.6 and later keep "fast" and "high" as a setting of the phone (x86sim fidelity); older releases need a
