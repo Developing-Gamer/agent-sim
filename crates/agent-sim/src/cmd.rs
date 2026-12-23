@@ -3,6 +3,7 @@
 use crate::ax;
 use crate::device::Device;
 use crate::input::Hid;
+use crate::last::{self, Kind};
 use crate::phone::{self, Screen};
 use crate::ring::Ring;
 use anyhow::{Context, Result, bail};
@@ -94,7 +95,10 @@ pub fn set_orientation(dev: &Device, name: Option<&str>) -> Result<String> {
                     ORIENTATIONS.join(", ")
                 );
             }
-            phone::x86sim_ok(dev, &["orientation", n])?
+            let action = last::begin(dev);
+            let out = phone::x86sim_ok(dev, &["orientation", n])?;
+            action.done(Kind::Touch);
+            out
         }
         None => phone::x86sim_ok(dev, &["orientation"])?,
     };
@@ -110,7 +114,9 @@ pub fn rotate_device(dev: &Device, direction: &str) -> Result<String> {
     if !matches!(direction, "left" | "right") {
         bail!("rotate direction must be left or right (got {direction:?})");
     }
+    let action = last::begin(dev);
     phone::x86sim_ok(dev, &["rotate", direction])?;
+    action.done(Kind::Touch);
     let now = phone::x86sim_ok(dev, &["orientation"])
         .map(|o| o.trim().to_string())
         .unwrap_or_default();
@@ -174,6 +180,7 @@ pub struct Image {
 
 /// The screen, upright, as `shot` asks.
 pub fn screenshot_image(dev: &Device, shot: Shot) -> Result<Image> {
+    last::settle(dev);
     let mut ring = Ring::new(&dev.ring_path()?);
     let frame = ring
         .latest()
@@ -376,6 +383,7 @@ pub fn wait_still(dev: &Device, timeout: Duration) -> Result<String> {
 }
 
 pub fn snapshot(dev: &Device, json: bool, no_occlusion: bool) -> Result<String> {
+    last::settle(dev);
     let s = ax::snapshot_with_options(dev, no_occlusion)?;
     Ok(if json {
         serde_json::to_string_pretty(&s)?
@@ -404,8 +412,13 @@ fn point_role(
     dev: &Device,
     target: &[String],
 ) -> Result<(f64, f64, String, String, Option<String>)> {
+    let point = matches!(target, [x, y] if x.parse::<f64>().is_ok() && y.parse::<f64>().is_ok());
+    if !point {
+        // an element is found, and then touched, where it is once the last action is over
+        last::settle(dev);
+    }
     match target {
-        [x, y] if x.parse::<f64>().is_ok() && y.parse::<f64>().is_ok() => Ok((
+        [x, y] if point => Ok((
             x.parse()?,
             y.parse()?,
             format!("({x},{y})"),
@@ -454,13 +467,14 @@ pub fn tap(dev: &Device, target: &[String], hold_ms: u64) -> Result<String> {
     let orient = orient.unwrap_or_else(|| input_orientation(dev));
     let (u, v) = upright_to_panel(scr, x, y, &orient);
     let mut h = hid(dev);
+    let action = last::begin(dev);
     // a tap is never a system gesture, even on an element at the screen's edge (a tab bar, a bottom button)
     h.touch_edge("down", u, v, "none")?;
     std::thread::sleep(Duration::from_millis(hold_ms.max(80)));
     h.touch("up", u, v)?;
+    action.done(Kind::Touch);
     if role == "textfield" {
-        // focus reaches a field (a web field above all) a moment after the tap; typing before it lands elsewhere
-        std::thread::sleep(Duration::from_millis(1200));
+        last::field_tapped(dev);
     }
     Ok(format!("tapped {what}"))
 }
@@ -506,7 +520,9 @@ fn drag_oriented(
 
 pub fn swipe(dev: &Device, from: (f64, f64), to: (f64, f64), ms: u64) -> Result<String> {
     let orient = input_orientation(dev);
+    let action = last::begin(dev);
     drag_oriented(dev, from, to, ms, 0, &orient)?;
+    action.done(Kind::Touch);
     Ok(format!(
         "swiped ({:.0},{:.0}) to ({:.0},{:.0})",
         from.0, from.1, to.0, to.1
@@ -549,6 +565,7 @@ pub fn pinch(dev: &Device, cx: f64, cy: f64, r1: f64, r2: f64, ms: u64) -> Resul
             upright_to_panel(scr, cx + r, cy, &orient),
         )
     };
+    let action = last::begin(dev);
     let (p1, p2) = fingers(r1);
     h.touch2("down", p1, p2)?;
     for i in 1..=steps {
@@ -561,6 +578,7 @@ pub fn pinch(dev: &Device, cx: f64, cy: f64, r1: f64, r2: f64, ms: u64) -> Resul
     std::thread::sleep(Duration::from_millis(50));
     let (p1, p2) = fingers(r2);
     h.touch2("up", p1, p2)?;
+    action.done(Kind::Touch);
     Ok(format!(
         "pinched at ({cx:.0},{cy:.0}) radius {r1:.0} to {r2:.0}"
     ))
@@ -596,6 +614,7 @@ pub fn unlock(dev: &Device) -> Result<String> {
     let start = Instant::now();
     for _ in 0..3 {
         // from the bottom edge (a system gesture there), a third of the screen up, quickly as a flick
+        let action = last::begin(dev);
         drag_oriented(
             dev,
             (w / 2.0, h - 1.0),
@@ -604,6 +623,7 @@ pub fn unlock(dev: &Device) -> Result<String> {
             0,
             &orient,
         )?;
+        action.done(Kind::Button);
         let until = Instant::now() + Duration::from_millis(1500);
         while Instant::now() < until {
             std::thread::sleep(Duration::from_millis(150));
@@ -617,9 +637,13 @@ pub fn unlock(dev: &Device) -> Result<String> {
 
 pub fn scroll(dev: &Device, dir: &str, amount: f64) -> Result<String> {
     let scr = Screen::of(dev)?;
+    // a page still sliding in takes no scroll
+    last::settle(dev);
     let orient = input_orientation(dev);
     let (from, to) = scroll_segment(upright_bounds(scr, &orient), dir, amount)?;
+    let action = last::begin(dev);
     drag_oriented(dev, from, to, 300, 120, &orient)?;
+    action.done(Kind::Touch);
     Ok(format!("scrolled {dir}"))
 }
 
@@ -671,6 +695,14 @@ fn characters(text: &str) -> String {
 }
 
 pub fn type_text(dev: &Device, text: &str, keys: bool) -> Result<String> {
+    last::before_typing(dev);
+    let action = last::begin(dev);
+    let typed = type_into_focus(dev, text, keys)?;
+    action.done(Kind::Typing);
+    Ok(typed)
+}
+
+fn type_into_focus(dev: &Device, text: &str, keys: bool) -> Result<String> {
     if !keys {
         let steps = type_steps(text);
         if steps.iter().any(|s| matches!(s, TypeStep::Text(_))) {
@@ -718,11 +750,13 @@ pub fn fill(dev: &Device, target: &[String], text: &str, replace: bool) -> Resul
     };
     // the app hit-tests in its own points (a zoomed app's differ from the screen's); the tap below uses the screen's
     let (ax, ay) = crate::ax::to_app_points(dev, x, y);
+    let action = last::begin(dev);
     let answer = ask_front_app(
         dev,
         &format!("fill\n{ax:.1} {ay:.1} {}\n{text}", u8::from(replace)),
     )?;
     if let Some(a) = answer.as_deref().and_then(|a| a.strip_prefix("ok ")) {
+        action.done(Kind::Typing);
         let class = a.split_whitespace().next().unwrap_or("field");
         return Ok(format!("typed {} into {what} ({class})", characters(text)));
     }
@@ -751,13 +785,15 @@ pub fn fill(dev: &Device, target: &[String], text: &str, replace: bool) -> Resul
         h.key(crate::input::KEY_COMMAND, false)?;
         std::thread::sleep(Duration::from_millis(150));
     }
-    let typed = type_text(dev, text, false)?;
+    let typed = type_into_focus(dev, text, false)?;
+    action.done(Kind::Typing);
     Ok(format!("tapped {what}, {typed}"))
 }
 
 /// The text field `text` names, as point_role answers; any element it names when no field does (a container the app
 /// fills from, a web field read without its role). The screen may still be changing: look again for a moment.
 fn field_named(dev: &Device, text: &str) -> Result<(f64, f64, String, String, Option<String>)> {
+    last::settle(dev);
     let start = Instant::now();
     loop {
         let s = ax::snapshot(dev)?;
@@ -816,8 +852,11 @@ fn ask_front_app(dev: &Device, req: &str) -> Result<Option<String>> {
 }
 
 pub fn press(dev: &Device, button: &str, ms: u64) -> Result<String> {
+    if button == "unlock" {
+        return unlock(dev);
+    }
+    let action = last::begin(dev);
     match button {
-        "unlock" => return unlock(dev),
         "home" | "lock" | "volup" | "voldown" => {
             let mut h = hid(dev);
             h.button(button, true)?;
@@ -828,6 +867,7 @@ pub fn press(dev: &Device, button: &str, ms: u64) -> Result<String> {
             phone::x86sim_ok(dev, &["button", button])?;
         }
     }
+    action.done(Kind::Button);
     Ok(if ms >= 500 {
         format!("held {button} for {ms} ms")
     } else {
@@ -882,23 +922,29 @@ pub fn key(dev: &Device, name: &str, action: KeyAction) -> Result<String> {
     let usage = key_usage_named(name).with_context(|| {
         format!("no key {name:?}: a character, or return, escape, backspace, tab, space, up, down, left, right, shift, control, option, command")
     })?;
+    if !matches!(action, KeyAction::Up) {
+        last::before_typing(dev);
+    }
     let mut h = hid(dev);
-    match action {
+    let mark = last::begin(dev);
+    let done = match action {
         KeyAction::Down => {
             h.key(usage, true)?;
-            Ok(format!("{name} down"))
+            format!("{name} down")
         }
         KeyAction::Up => {
             h.key(usage, false)?;
-            Ok(format!("{name} up"))
+            format!("{name} up")
         }
         KeyAction::Press(ms) => {
             h.key(usage, true)?;
             std::thread::sleep(Duration::from_millis(ms.clamp(20, 30_000)));
             h.key(usage, false)?;
-            Ok(format!("pressed {name}"))
+            format!("pressed {name}")
         }
-    }
+    };
+    mark.done(Kind::Typing);
+    Ok(done)
 }
 
 fn launch_args(
@@ -941,6 +987,7 @@ pub fn launch(
         terminate(dev, bundle)?;
     }
     settle_after_terminate(dev, bundle);
+    let action = last::begin(dev);
     // an app started right after it was stopped sometimes dies during startup: start it again once
     for attempt in 0..2 {
         if attempt == 1 {
@@ -963,6 +1010,7 @@ pub fn launch(
         std::thread::sleep(Duration::from_millis(1500));
         let alive = phone::x86sim_run(dev, &["pidof", bundle])?.status.success();
         if alive || attempt == 1 {
+            action.done(Kind::Load);
             return Ok(format!("launched {bundle} (pid {pid})"));
         }
     }
@@ -1042,6 +1090,7 @@ fn settle_after_terminate(dev: &Device, bundle: &str) {
 }
 
 pub fn terminate(dev: &Device, bundle: &str) -> Result<String> {
+    let action = last::begin(dev);
     if let Err(e) = phone::x86sim_ok(dev, &["terminate", bundle]) {
         if format!("{e:#}").contains("not running") {
             return Ok(format!("{bundle} was not running"));
@@ -1060,12 +1109,14 @@ pub fn terminate(dev: &Device, bundle: &str) -> Result<String> {
     if let Ok(marker) = terminated_marker(dev, bundle) {
         let _ = std::fs::write(marker, b"");
     }
+    action.done(Kind::Touch);
     Ok(format!("terminated {bundle}"))
 }
 
 pub fn open_url(dev: &Device, url: &str) -> Result<String> {
     const SAFARI: &str = "com.apple.mobilesafari";
     let web = url.starts_with("http://") || url.starts_with("https://");
+    let action = last::begin(dev);
     for attempt in 0..2 {
         phone::x86sim_ok(dev, &["openurl", url])?;
         if !web {
@@ -1091,6 +1142,7 @@ pub fn open_url(dev: &Device, url: &str) -> Result<String> {
             bail!("Safari did not start for {url}");
         }
     }
+    action.done(Kind::Load);
     Ok(format!("opened {url}"))
 }
 
@@ -1457,6 +1509,7 @@ pub fn appearance(dev: &Device, mode: &str) -> Result<String> {
     let rt = runtime_root(dev)?;
     let defaults = rt.join("usr/bin/defaults");
     let notify = rt.join("usr/bin/notifyutil");
+    let action = last::begin(dev);
     phone::x86sim_ok(
         dev,
         &[
@@ -1478,6 +1531,7 @@ pub fn appearance(dev: &Device, mode: &str) -> Result<String> {
             "com.apple.uikitservices.userInterfaceStyleMode.changed",
         ],
     )?;
+    action.done(Kind::Touch);
     Ok(format!("appearance {mode}"))
 }
 

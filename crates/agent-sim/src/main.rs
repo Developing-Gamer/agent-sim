@@ -8,6 +8,7 @@ mod files;
 mod input;
 mod ipa;
 mod jpeg;
+mod last;
 mod mac;
 mod mcp;
 mod phone;
