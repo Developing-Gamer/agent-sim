@@ -3,24 +3,31 @@
 //! at once instead of every few milliseconds: a counter in a file both sides map (`bell`), whose waiters it wakes.
 //! (Not inotify: every process of a phone takes an instance, and Linux gives a user 128.)
 //!
-//! The same file counts what each process's main thread does: a process shows what it showed as long as its count is
-//! what it was.
+//! The same file counts what each process's main thread does. A process shows what it showed as long as its count is
+//! what it was, and a wait for the screen to change can sleep until one moves.
 
 use crate::device::Device;
 use crate::phone;
 use anyhow::{Context, Result};
 use memmap2::Mmap;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The bell's file: a page of 32-bit words (`Bell` in hooks/ax.c). The first counts the answers so far.
 const BELL_BYTES: u64 = 4096;
+/// Counts the passes of all main threads, while somebody watches.
+const PASSES: usize = 4;
+/// Until when somebody does (Unix ms, 64 bits).
+const WATCHED: u64 = 8;
 /// From here on, a pid and the count of its main thread: for each process one of the `TRIES` slots from its pid on.
 const MAINS: usize = 64;
 const SLOTS: usize = 504;
 const TRIES: usize = 16;
+/// How long one stamp in `WATCHED` lasts.
+const WATCH_FOR: Duration = Duration::from_secs(3);
 /// How often a wait looks by itself: where no bell was ever rung (the phone runs an older hook), and where it was.
 const LOOK: Duration = Duration::from_millis(25);
 const LOOK_WITH_BELL: Duration = Duration::from_millis(250);
@@ -28,7 +35,7 @@ const LOOK_WITH_BELL: Duration = Duration::from_millis(250);
 /// The directory the answers arrive in.
 pub struct Answers {
     dir: PathBuf,
-    bell: Option<Mmap>,
+    bell: Option<(File, Mmap)>,
 }
 
 impl Answers {
@@ -50,7 +57,8 @@ impl Answers {
 
     /// The 32-bit word at byte `at` of the bell's page.
     fn word(&self, at: usize) -> Option<&AtomicU32> {
-        let word = self.bell.as_ref()?.get(at..at + 4)?.as_ptr() as *const AtomicU32;
+        let page = &self.bell.as_ref()?.1;
+        let word = page.get(at..at + 4)?.as_ptr() as *const AtomicU32;
         // SAFETY: the map starts at a page, `at` is a multiple of 4, and the four bytes lie inside it.
         #[allow(unsafe_code)]
         Some(unsafe { &*word })
@@ -68,6 +76,42 @@ impl Answers {
             (self.word(at)?.load(Ordering::SeqCst) == pid)
                 .then(|| self.word(at + 4).map(|n| n.load(Ordering::SeqCst)))?
         })
+    }
+
+    /// Sleeps until one of the processes in `seen` did something since its count was the one there (and is done with it),
+    /// or `timeout` passes: whether one has.
+    pub fn changed(&self, seen: &[(u32, u32)], timeout: Duration) -> bool {
+        let start = Instant::now();
+        loop {
+            self.watch();
+            let passes = self.word(PASSES).map(|w| w.load(Ordering::SeqCst));
+            let did = |&(pid, n): &(u32, u32)| match self.count(pid) {
+                Some(now) => now != n && now % 2 == 0,
+                None => n != 0, // its place went to another process: it is gone
+            };
+            if seen.iter().any(did) {
+                return true;
+            }
+            let left = timeout.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                return false;
+            }
+            match (self.word(PASSES), passes) {
+                (Some(w), Some(n)) => crate::ring::futex_wait(w, n, left.min(WATCH_FOR / 2)),
+                _ => std::thread::sleep(left.min(LOOK)),
+            }
+        }
+    }
+
+    /// Has the phone's processes wake those who wait for `PASSES`, for a while.
+    fn watch(&self) {
+        let until = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            + WATCH_FOR;
+        if let Some((file, _)) = &self.bell {
+            let _ = file.write_all_at(&(until.as_millis() as u64).to_le_bytes(), WATCHED);
+        }
     }
 
     /// Looks with `look` each time an answer arrives, until it finds something or `timeout` passes.
@@ -107,7 +151,7 @@ impl Answers {
 }
 
 /// Maps the bell, making it when neither side has yet. None when it cannot be: waits then look every 25 ms.
-fn map_bell(path: &Path) -> Option<Mmap> {
+fn map_bell(path: &Path) -> Option<(File, Mmap)> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -120,9 +164,8 @@ fn map_bell(path: &Path) -> Option<Mmap> {
     }
     // SAFETY: the file is only ever read through this map, as atomic words; nothing makes it shorter.
     #[allow(unsafe_code)]
-    unsafe {
-        Mmap::map(&file).ok()
-    }
+    let map = unsafe { Mmap::map(&file) }.ok()?;
+    Some((file, map))
 }
 
 #[cfg(test)]
@@ -171,10 +214,8 @@ mod tests {
     /// same file.
     #[cfg(target_os = "linux")]
     fn put(a: &Answers, at: usize, n: u32) {
-        let path = a.dir().join("bell");
-        let map = map_bell(&path).unwrap();
-        let file = OpenOptions::new().write(true).open(path).unwrap();
-        std::os::unix::fs::FileExt::write_all_at(&file, &n.to_le_bytes(), at as u64).unwrap();
+        let (file, map) = map_bell(&a.dir().join("bell")).unwrap();
+        file.write_all_at(&n.to_le_bytes(), at as u64).unwrap();
         // SAFETY: FUTEX_WAKE takes the address of a word in a live map and wakes its waiters.
         #[allow(unsafe_code)]
         unsafe {
@@ -208,7 +249,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_process_is_found_by_its_pid() {
+    fn a_process_that_did_something_ends_the_sleep() {
         let a = answers("counts");
         // pids 7 and 511 want the same place: the second one takes the next
         for (slot, pid, n) in [(7, 7, 20), (8, 511, 4)] {
@@ -219,6 +260,26 @@ mod tests {
             (a.count(7), a.count(511), a.count(9)),
             (Some(20), Some(4), None)
         );
+        let seen = [(7, 20), (511, 4)];
+        let soon = Duration::from_millis(30);
+        assert!(!a.changed(&seen, soon));
+        // at work: not until it is done
+        put(&a, MAINS + 8 * 8 + 4, 5);
+        assert!(!a.changed(&seen, soon));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(soon);
+                put(&a, MAINS + 8 * 8 + 4, 6);
+                put(&a, PASSES, 1);
+            });
+            let start = Instant::now();
+            assert!(a.changed(&seen, Duration::from_secs(5)));
+            assert!(start.elapsed() < Duration::from_secs(1));
+        });
+        // whoever watches says so to the hook
+        let until = std::fs::read(a.dir().join("bell")).unwrap()[8..16].to_vec();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        assert!(u64::from_le_bytes(until.try_into().unwrap()) > now.as_millis() as u64);
         let _ = std::fs::remove_dir_all(a.dir());
     }
 }

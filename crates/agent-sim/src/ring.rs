@@ -267,6 +267,19 @@ impl Ring {
         Self::seq_atomic(self.map.as_ref().unwrap()).load(Ordering::Acquire)
     }
 
+    /// The frames published so far, and whether simfb holds back a newer one: without asking for frames, which has simfb
+    /// copy each one it draws.
+    pub fn drawn(&mut self) -> (u64, bool) {
+        if !self.open() {
+            return (0, true); // not known
+        }
+        let map = self.map.as_ref().unwrap();
+        (
+            Self::seq_atomic(map).load(Ordering::Acquire),
+            Self::held(map),
+        )
+    }
+
     /// Blocks until the sequence differs from `seen` or `timeout` passes; returns the current sequence.
     pub fn wait(&mut self, seen: u64, timeout: Duration) -> u64 {
         if !self.open() {

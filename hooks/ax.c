@@ -2,7 +2,7 @@
 // and the status bar) writes its visible accessibility elements as JSON to <device data>/tmp/agent-sim/ax-<pid>.json
 // (SpringBoard: ax-springboard.json).
 // SpringBoard also writes front.json: the app in front and its pid. `agent-sim snapshot` sends the signals and reads
-// the files; a counter in tmp/agent-sim/bell wakes it when one is there.
+// the files; tmp/agent-sim/bell wakes it when one is there, or when an app did something.
 //
 // Each element: label, value, hint, identifier, traits, frame (screen points), and whether it is enabled. The walk
 // follows UIKit's accessibility containers (accessibilityElements / accessibilityElementAtIndex:) and views'
@@ -542,9 +542,9 @@ static bool switcher_open(id wins) {
 
 static char dir[1024];
 
-// A page the CLI maps too (tmp/agent-sim/bell), so that it need not look for an answer every few milliseconds. The
-// phone's kernel wakes the waiters on a shared word with a shared futex, which is what the CLI waits on. (libSystem has
-// no public name for this wake.)
+// A page the CLI maps too (tmp/agent-sim/bell), so that it need not ask or look every few milliseconds. The phone's
+// kernel wakes the waiters on a shared word with a shared futex, which is what the CLI waits on. (libSystem has no
+// public name for this wake.)
 extern int __ulock_wake(uint32_t operation, void *addr, uint64_t wake_value);
 #define UL_COMPARE_AND_WAIT_SHARED 3
 #define ULF_WAKE_ALL 0x100
@@ -556,7 +556,9 @@ extern int __ulock_wake(uint32_t operation, void *addr, uint64_t wake_value);
 typedef struct { _Atomic uint32_t pid, count; } Main;
 typedef struct {
 	_Atomic uint32_t answers;  // the bell: counted up for each answer
-	uint32_t unused[15];
+	_Atomic uint32_t passes;   // counted up as any process's `count` becomes even, while somebody watches:
+	_Atomic uint64_t watched;  // until then (Unix ms)
+	uint32_t unused[12];
 	Main main[MAIN_SLOTS];  // a process's is one of the MAIN_TRIES from its pid modulo MAIN_SLOTS on
 } Bell;
 _Static_assert(sizeof(Bell) == 4096, "the CLI (hook.rs) knows this layout");
@@ -1246,6 +1248,7 @@ static void main_thread(void *observer, unsigned long activity, void *info) {
 	}
 	if (g_main) atomic_store(&g_main->count, (atomic_load(&g_main->count) + 2) & ~1u);
 	answer();
+	if (g_main && atomic_load(&g_bell->watched) > (uint64_t)unix_ms()) count_up(&g_bell->passes);
 }
 
 // The signal is taken on another thread, which wakes the main run loop itself: an idle WebContent process took seconds
