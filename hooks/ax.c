@@ -609,14 +609,28 @@ static void write_file(const char *name, const char *data, size_t n) {
 	if (open_bell()) count_up(&g_bell->answers);
 }
 
+// The scenes SpringBoard has (the apps', the search's, the keyboard's), shown or not; nil if it does not say.
+static id springboards_scenes(id springboard) {
+	id scenes = get(get(springboard, "sceneManager"), "allScenes");
+	return !scenes || responds(scenes, "objectAtIndex:") ? scenes : get(scenes, "allObjects");
+}
+static bool scene_is_shown(id scenes, long pid) {
+	for (unsigned long i = 0, n = count(scenes); i < n; i++) {
+		id settings = get(at(scenes, i), "settings"), process = get(at(scenes, i), "clientProcess");
+		if (settings && getb(settings, "isForeground") && process && geti(process, "pid") == pid) return true;
+	}
+	return false;
+}
+
 // SpringBoard: which app is in front (bundle id and pid), or none (the home screen). Foreground system UI services
-// (the keyboard's InputUI) are not the app. Skip suspended processes (FBProcessTaskStateSuspended == 3): dismissed
-// remote view services such as SafariViewService can stay marked isForeground while suspended and would otherwise
-// shadow the host app.
-static bool pick_front_app(id app, const char **bundle_out, long *pid_out) {
+// (the keyboard's InputUI) are not the app. A process marked as in the foreground is not enough: that of Safari's sheet
+// (SafariViewService) can stay so after the app that showed the sheet has left, suspended (FBProcessTaskStateSuspended
+// == 3) or not. So SpringBoard must show a scene of it, too; the sheet's is the app's own.
+static bool pick_front_app(id app, id scenes, const char **bundle_out, long *pid_out) {
 	id st = app ? get(app, "processState") : nil;
 	const char *b = app ? utf8(get(app, "bundleIdentifier")) : NULL;
 	if (!st || !getb(st, "isForeground") || getl(st, "taskState") == 3 || !b || strstr(b, "InputUI")) return false;
+	if (scenes && !scene_is_shown(scenes, getl(st, "pid"))) return false;
 	*bundle_out = b;
 	*pid_out = getl(st, "pid");
 	return true;
@@ -709,9 +723,10 @@ static bool write_front(void) {
 	id apps = get(ctl, "runningApplications");
 	const char *bundle = NULL;
 	long pid = 0;
-	if (!locked && !pick_front_app(front, &bundle, &pid)) {
+	id scenes = springboards_scenes(sb);
+	if (!locked && !pick_front_app(front, scenes, &bundle, &pid)) {
 		for (unsigned long i = 0, n = count(apps); i < n; i++)
-			if (pick_front_app(at(apps, i), &bundle, &pid)) break;
+			if (pick_front_app(at(apps, i), scenes, &bundle, &pid)) break;
 	}
 	long hosted_pid = 0;
 	char hosted_scene[256] = {0};
@@ -1309,9 +1324,16 @@ static bool dump(void) {
 
 // A page that slides in (or a sheet, an alert). As the move begins, UIKit lays the new page out where it will be, beside
 // the one it covers, and gives touches to neither until it is over: what an answer from meanwhile names cannot be tapped
-// yet, or is about to go. So an app answers when its pages are in their places. It waits for that ARRIVES ms at most (a
-// move takes about half a second), and never again for a move that was not over by then.
+// yet, or is about to go. So an app answers when its pages are in their places. SpringBoard does so when an app has
+// opened or is left: until then it names the one that was in front before. They wait for that ARRIVES ms at most (a move
+// takes about half a second), and never again for a move that was not over by then.
 #define ARRIVES 2000
+static bool wait_for(id move, bool too_late) {
+	static char given_up;
+	if (!move || objc_getAssociatedObject(move, &given_up)) return false;
+	if (too_late) objc_setAssociatedObject(move, &given_up, (id)CLS_("NSObject"), OBJC_ASSOCIATION_ASSIGN);
+	return !too_late;
+}
 static id transition(id vc, int depth) {
 	if (!vc || depth > 16) return nil;
 	id in = get(vc, "childViewControllers"), over = get(vc, "presentedViewController"), found = nil;
@@ -1322,16 +1344,19 @@ static id transition(id vc, int depth) {
 	return found ? found : transition(over, depth + 1);
 }
 static bool on_its_way(bool too_late) {
-	if (is_webcontent() || !strcmp(getprogname(), "SpringBoard")) return false;
-	static char given_up;
-	id wins = app_windows(get((id)CLS_("UIApplication"), "sharedApplication"));
+	if (is_webcontent()) return false;
+	id app = get((id)CLS_("UIApplication"), "sharedApplication");
+	if (!strcmp(getprogname(), "SpringBoard")) {
+		id screen = get(get(app, "windowSceneManager"), "activeDisplayWindowScene");
+		id coordinator = get(screen, "layoutStateTransitionCoordinator");
+		return getb(coordinator, "isTransitioning") && wait_for(get(coordinator, "transitionContext"), too_late);
+	}
+	id wins = app_windows(app);
 	for (unsigned long i = 0, n = count(wins); i < n; i++) {
 		if (is_aux_system_window(at(wins, i))) continue;
 		id move = transition(get(at(wins, i), "rootViewController"), 0);
 		// (a page that a finger holds is where it is until the finger moves on)
-		if (!move || getb(move, "isInteractive") || objc_getAssociatedObject(move, &given_up)) continue;
-		if (!too_late) return true;
-		objc_setAssociatedObject(move, &given_up, (id)CLS_("NSObject"), OBJC_ASSOCIATION_ASSIGN);
+		if (!getb(move, "isInteractive") && wait_for(move, too_late)) return true;
 	}
 	return false;
 }
