@@ -22,12 +22,16 @@ jobs:
           sudo apt-get install -yqq nasm
           cargo build --release --locked
           if grep "not using any assembly" target/release/build/openh264-sys2-*/output; then exit 1; fi
+      # x86Sim's translator and Darling server with the patches, so that setup does not build them
+      - name: x86Sim's components
+        run: AGENT_SIM_HOME=$RUNNER_TEMP/components scripts/patch-x86sim.sh dist prebuilt
       - name: Package
         run: |
           d=agent-sim-${GITHUB_REF_NAME}
           mkdir -p "$d/bin"
           cp target/release/agent-sim "$d/bin/"
-          cp -r scripts hooks patches docs README.md LICENSE "$d/"
+          mv prebuilt/x86sim-components-source.tar.xz .
+          cp -r scripts hooks patches prebuilt docs README.md LICENSE "$d/"
           tar -czf agent-sim-x86_64-linux.tar.gz "$d"
           sha256sum agent-sim-x86_64-linux.tar.gz > agent-sim-x86_64-linux.tar.gz.sha256
       - name: Publish
@@ -35,4 +39,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" agent-sim-x86_64-linux.tar.gz agent-sim-x86_64-linux.tar.gz.sha256 \
-            --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
+            x86sim-components-source.tar.xz --title "$GITHUB_REF_NAME" --generate-notes --verify-tag

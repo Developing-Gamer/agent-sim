@@ -238,7 +238,7 @@ fi
 "$X" version
 
 if [ "${AGENT_SIM_PATCH_X86SIM:-1}" = 1 ]; then
-	log "Building x86Sim's translator and Darling server with agent-sim's fixes (patches/x86sim)"
+	log "Putting agent-sim's fixes into x86Sim's translator and Darling server (patches/x86sim)"
 	# before pre-translating: the pre-translated image is tied to the translator build
 	"$HERE/patch-x86sim.sh"
 fi

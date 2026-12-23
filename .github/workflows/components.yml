@@ -1,0 +1,35 @@
+name: Components
+
+# x86Sim's translator and Darling server with the patches in patches/x86sim, built as a release does it (release.yml)
+on:
+  push:
+    branches: [main]
+    paths: [patches/x86sim/**, scripts/patch-x86sim.sh, scripts/x86sim-version.sh, .github/workflows/components.yml]
+  pull_request:
+    paths: [patches/x86sim/**, scripts/patch-x86sim.sh, scripts/x86sim-version.sh, .github/workflows/components.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: components-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: AGENT_SIM_HOME=$RUNNER_TEMP/components scripts/patch-x86sim.sh dist prebuilt
+      - name: Every patch applied, and both files find their libraries
+        run: |
+          cd prebuilt/x86sim-*/
+          for f in libarm64jit.so darlingserver; do
+            [ -s "$f.patches" ]
+            libs=$(ldd "$f")
+            echo "$libs"
+            if grep 'not found' <<<"$libs"; then exit 1; fi
+          done
+          # what x86Sim's pre-translator looks for in the translator
+          nm -C libarm64jit.so | grep -w g_build
