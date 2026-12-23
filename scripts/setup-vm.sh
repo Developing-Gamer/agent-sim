@@ -130,7 +130,7 @@ have_vulkan_icd() {
 }
 
 have_runtime_packages() {
-	for bin in python3 curl openssl jq ffmpeg; do
+	for bin in python3 curl openssl jq ffmpeg patch; do
 		command -v "$bin" >/dev/null || return 1
 	done
 	python3 -c "import PIL, dns" 2>/dev/null || return 1
@@ -147,17 +147,17 @@ install_runtime_packages() {
 		local apt=(sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get)
 		"${apt[@]}" update -qq
 		"${apt[@]}" install -yqq \
-			python3 python3-pil python3-dnspython curl openssl jq mesa-vulkan-drivers ffmpeg >/dev/null
+			python3 python3-pil python3-dnspython curl openssl jq mesa-vulkan-drivers ffmpeg patch >/dev/null
 	elif command -v pacman >/dev/null; then
-		local pkgs=(python python-pillow python-dnspython curl openssl jq vulkan-swrast ffmpeg)
+		local pkgs=(python python-pillow python-dnspython curl openssl jq vulkan-swrast ffmpeg patch)
 		# Arch ships libxml2.so.16, while x86Sim 0.5.2 links libxml2.so.2
 		ldconfig -p 2>/dev/null | grep -q "libxml2\.so\.2" || pkgs+=(libxml2-legacy)
 		sudo pacman -S --needed --noconfirm "${pkgs[@]}" >/dev/null
 	elif command -v dnf >/dev/null; then
 		sudo dnf install -y -q \
-			python3 python3-pillow python3-dns curl openssl jq mesa-vulkan-drivers ffmpeg >/dev/null
+			python3 python3-pillow python3-dns curl openssl jq mesa-vulkan-drivers ffmpeg patch >/dev/null
 	else
-		die "missing packages (need python3 with PIL and dnspython, curl, openssl, jq, ffmpeg and a Vulkan ICD) and no supported package manager (apt-get, pacman, dnf) found"
+		die "missing packages (need python3 with PIL and dnspython, curl, openssl, jq, ffmpeg, patch and a Vulkan ICD) and no supported package manager (apt-get, pacman, dnf) found"
 	fi
 }
 
