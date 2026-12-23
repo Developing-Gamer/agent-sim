@@ -28,7 +28,7 @@ That is a 70 MB fetch and a build of under a minute on 8 cores (Zen 5), with the
 | `0002-keep-the-fault-handler-after-guest-sigaction.patch` | fixed in x86Sim ([6433b48](https://github.com/x86sim/x86sim/commit/6433b48)); no longer applies to v0.8.1 |
 | `0003-release-unused-reservation-tails.patch` | in x86Sim since v0.7.0; no longer applies to v0.8.1 |
 | `0004-darlingserver-keep-the-interrupt-handlers-stack.patch` | applies |
-| `0007` to `0011`, `0014`, `0016` | fixes x86Sim made after v0.8.1, taken back to it (below) |
+| `0007` to `0011`, `0014`, `0016`, `0033` | fixes x86Sim made after v0.8.1, taken back to it (below) |
 | `0031-cli-thin-xctest-frameworks-without-llvm.patch` | not in x86Sim: its test runner, up to v0.18.0, asks for LLVM's lipo |
 
 | Patch | What it fixes |
@@ -45,6 +45,7 @@ That is a 70 MB fetch and a build of under a minute on 8 cores (Zen 5), with the
 | `0014-cli-a-kept-phone-has-no-time-limit.patch` | A phone ended a day after its start: x86Sim ran its container under `timeout 86400` (x86Sim [#763](https://github.com/x86sim/x86sim/issues/763)). |
 | `0016-cli-keep-an-app-that-is-still-launching.patch` | An app that needed more than about 110 s to show its first screen (a long `App.init`, a slow machine) was killed by x86Sim's memory watcher, `jetsam.py`, as one in the background ("no visible scene"). FrontBoard's bootstrapping assertion, which a launching app has until its first scene connects, now counts as in front, for the first 900 s of the process: an app that hangs there is still reclaimed. The watcher also waits for the answer to its own question before a kill; it took the one to the question before, which does not say whether the app is launching. From x86Sim e0e07208 ([#315](https://github.com/x86sim/x86sim/pull/315)) and 58d8b222. |
 | `0031-cli-thin-xctest-frameworks-without-llvm.patch` | `agent-sim test` stopped with "llvm-lipo is needed to thin ... (install llvm)" on a machine without LLVM's tools. XCTest's frameworks in an Xcode are universal, and a test process needs them arm64 only. x86Sim's test runner now takes the arm64 part out of each file itself. |
+| `0033-cli-split-launch-arguments-as-xcode-does.patch` | A launch argument that a scheme or a test plan holds as one line, `-ProbeFrench YES`, reached the app that hosts the tests as one argument with a space in it and had no effect. Xcode splits each entry of an `.xctestrun`'s `CommandLineArguments` into words when it launches; x86Sim's test runner now does too. From x86Sim 1aedebe0. |
 
 After the translator changes, the pre-translated runtime image no longer matches it and is rebuilt
 (`x86sim aot update`, which `setup-vm.sh` runs after patching). A new darlingserver needs no rebuild; running phones

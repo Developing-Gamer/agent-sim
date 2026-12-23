@@ -1,0 +1,57 @@
+A launch argument of an .xctestrun is split into words, as Xcode does
+
+A scheme or a test plan can hold an argument as one line, "-ProbeFrench YES", and the .xctestrun keeps it as one entry of
+CommandLineArguments. Xcode splits each entry into words when it launches the app that hosts the tests, or the UI tests'
+runner. x86Sim's xctest.py (GPL-3.0-or-later) passed the entry on as one argument with a space in it, which the app's
+UserDefaults does not take for a value of ProbeFrench. This is the part of x86Sim's 1aedebe0 that is about the launch,
+applied to v0.8.1.
+
+--- a/cli/libexec/xctest.py
++++ b/cli/libexec/xctest.py
+@@ -27,7 +27,7 @@
+ """
+ import atexit, fcntl
+ import glob, hashlib, tempfile
+-import json, os, plistlib, random, re, shutil, signal, struct, subprocess, sys, threading, time, urllib.parse, uuid
++import json, os, plistlib, random, re, shlex, shutil, signal, struct, subprocess, sys, threading, time, urllib.parse, uuid
+ import xml.etree.ElementTree as ET
+ from plistlib import UID
+ 
+@@ -1023,6 +1023,18 @@
+     return o, s
+ 
+ 
++def launch_words(args):
++    """An .xctestrun's CommandLineArguments as Xcode launches them: each entry split into words as a shell does. A scheme's
++    or test plan's "-ProbeFrench YES" is two arguments; the .xctestrun keeps the entry whole."""
++    out = []
++    for x in args or []:
++        try:
++            out += shlex.split(x)
++        except ValueError:   # (a quote that is not closed)
++            out += x.split()
++    return out
++
++
+ # ---------------------------------------------------------------------------------------------------------------------
+ # XCTest's log -> results
+ 
+@@ -2815,7 +2827,8 @@
+                 main_exe = undv(agent)   # (crash_site(): the process's main executable)
+                 rel = os.path.relpath(outf, self.data)
+                 t_launch = time.time()
+-                r = self.simctl.check(self.simctl.request("spawn", path=agent, args=t.get("CommandLineArguments", []),
++                r = self.simctl.check(self.simctl.request("spawn", path=agent,
++                                                          args=launch_words(t.get("CommandLineArguments")),
+                                                           env=env, stdout=rel), "spawn")
+                 res["launch"] = {"time": t_launch, "duration": time.time() - t_launch, "path": undv(agent),
+                                  "env": env, "pid": r.get("pid")}
+@@ -2865,7 +2878,7 @@
+                 env["XCTestConfigurationFilePath"] = self.write_config(stem, cfg)
+                 env["XCTestBundlePath"] = bundle
+                 rel = os.path.relpath(outf, self.data)
+-                args = list(t.get("CommandLineArguments", []))
++                args = launch_words(t.get("CommandLineArguments"))
+                 if rec:
+                     # XCTest takes no diagnostic screenshots while a screen recording is on (XCUIAutomation's
+                     # XCUIDiagnosticScreenCapturePolicy.allowsScreenshot(withScreenRecordingActive:): only with the
