@@ -2,11 +2,13 @@
 
 use crate::ax;
 use crate::device::Device;
-use crate::input::Hid;
+use crate::input::{BUTTONS, Hid};
+use crate::job;
 use crate::last::{self, Kind};
 use crate::phone::{self, Screen};
 use crate::ring::Ring;
 use anyhow::{Context, Result, bail};
+use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -857,18 +859,14 @@ pub fn press(dev: &Device, button: &str, ms: u64) -> Result<String> {
     if button == "unlock" {
         return unlock(dev);
     }
-    let action = last::begin(dev);
-    match button {
-        "home" | "lock" | "volup" | "voldown" => {
-            let mut h = hid(dev);
-            h.button(button, true)?;
-            std::thread::sleep(Duration::from_millis(ms.clamp(20, 30_000)));
-            h.button(button, false)?;
-        }
-        _ => {
-            phone::x86sim_ok(dev, &["button", button])?;
-        }
+    if !BUTTONS.contains(&button) {
+        bail!("no button {button:?}: {}, or unlock", BUTTONS.join(", "));
     }
+    let action = last::begin(dev);
+    let mut h = hid(dev);
+    h.button(button, true)?;
+    std::thread::sleep(Duration::from_millis(ms.clamp(20, 30_000)));
+    h.button(button, false)?;
     action.done(Kind::Button);
     Ok(if ms >= 500 {
         format!("held {button} for {ms} ms")
@@ -1120,7 +1118,7 @@ pub fn open_url(dev: &Device, url: &str) -> Result<String> {
     let web = url.starts_with("http://") || url.starts_with("https://");
     let action = last::begin(dev);
     for attempt in 0..2 {
-        phone::x86sim_ok(dev, &["openurl", url])?;
+        job::open_url(dev, url)?;
         if !web {
             break;
         }
@@ -1148,13 +1146,17 @@ pub fn open_url(dev: &Device, url: &str) -> Result<String> {
     Ok(format!("opened {url}"))
 }
 
+/// Every installed app by its bundle id, as LaunchServices knows it: name, version, executable, containers.
+fn installed_apps(dev: &Device) -> Result<serde_json::Map<String, serde_json::Value>> {
+    match job::ask(dev, "listapps", json!({}))?["apps"].take() {
+        serde_json::Value::Object(apps) => Ok(apps),
+        _ => bail!("the phone did not list its apps"),
+    }
+}
+
 pub fn apps(dev: &Device, all: bool) -> Result<String> {
-    let out = phone::x86sim_ok(dev, &["listapps", "--json"])?;
-    let v: serde_json::Value = serde_json::from_str(&out).context("reading x86sim listapps")?;
-    let map = v
-        .as_object()
-        .context("x86sim listapps: unexpected output")?;
-    let mut rows: Vec<(String, String, String)> = map
+    let installed = installed_apps(dev)?;
+    let mut rows: Vec<(String, String, String)> = installed
         .iter()
         .filter_map(|(id, a)| {
             let kind = a.get("ApplicationType")?.as_str()?.to_string();
@@ -1235,10 +1237,12 @@ struct AppLogMeta {
     exe_shared: bool,
 }
 
-fn parse_app_log_meta(listapps_json: &str, bundle: &str) -> Result<AppLogMeta> {
-    let v: serde_json::Value =
-        serde_json::from_str(listapps_json).context("reading x86sim listapps")?;
-    let entry = v
+/// Metadata needed to locate an installed app's log files without confusing apps that share an executable name.
+fn app_log_meta(
+    apps: &serde_json::Map<String, serde_json::Value>,
+    bundle: &str,
+) -> Result<AppLogMeta> {
+    let entry = apps
         .get(bundle)
         .with_context(|| format!("{bundle} is not installed"))?;
     let exe = entry
@@ -1250,27 +1254,15 @@ fn parse_app_log_meta(listapps_json: &str, bundle: &str) -> Result<AppLogMeta> {
         .get("Path")
         .and_then(|p| p.as_str())
         .map(str::to_string);
-    let shared_count = v
-        .as_object()
-        .map(|m| {
-            m.values()
-                .filter(|a| {
-                    a.get("CFBundleExecutable").and_then(|e| e.as_str()) == Some(exe.as_str())
-                })
-                .count()
-        })
-        .unwrap_or(1);
+    let shared_count = apps
+        .values()
+        .filter(|a| a.get("CFBundleExecutable").and_then(|e| e.as_str()) == Some(exe.as_str()))
+        .count();
     Ok(AppLogMeta {
         exe,
         bundle_path,
         exe_shared: shared_count > 1,
     })
-}
-
-/// Metadata needed to locate an installed app's log files without confusing apps that share an executable name.
-fn app_log_meta(dev: &Device, bundle: &str) -> Result<AppLogMeta> {
-    let out = phone::x86sim_ok(dev, &["listapps", "--json"])?;
-    parse_app_log_meta(&out, bundle)
 }
 
 fn sorted_by_mtime_desc(dir: &Path, prefix: &str) -> Vec<PathBuf> {
@@ -1420,7 +1412,7 @@ fn tail(path: &Path, lines: usize, matching: Option<&str>) -> String {
 /// An app's os_log messages (when it was launched with logs on) and the translator's report of its last run, which
 /// names a crash's cause and guest backtrace.
 pub fn logs(dev: &Device, bundle: &str, lines: usize, matching: Option<&str>) -> Result<String> {
-    let meta = app_log_meta(dev, bundle)?;
+    let meta = app_log_meta(&installed_apps(dev)?, bundle)?;
     let mut candidate_pids = Vec::new();
     if let Ok(out) = phone::x86sim_run(dev, &["pidof", bundle]) {
         if out.status.success() {
@@ -1501,38 +1493,13 @@ fn runtime_root(dev: &Device) -> Result<PathBuf> {
     bail!("no iOS runtime under {}", base.display())
 }
 
-/// Light or dark mode, as `simctl ui appearance` sets it: UIKit's style preference, then its change notification.
+/// Light or dark mode, as `simctl ui appearance` sets it: every running app changes at once.
 pub fn appearance(dev: &Device, mode: &str) -> Result<String> {
-    let v = match mode {
-        "light" => "1",
-        "dark" => "2",
-        _ => bail!("appearance light or dark"),
-    };
-    let rt = runtime_root(dev)?;
-    let defaults = rt.join("usr/bin/defaults");
-    let notify = rt.join("usr/bin/notifyutil");
+    if !matches!(mode, "light" | "dark") {
+        bail!("appearance light or dark");
+    }
     let action = last::begin(dev);
-    phone::x86sim_ok(
-        dev,
-        &[
-            "spawn",
-            &defaults.to_string_lossy(),
-            "write",
-            "com.apple.uikitservices.userInterfaceStyleMode",
-            "UserInterfaceStyleMode",
-            "-int",
-            v,
-        ],
-    )?;
-    phone::x86sim_ok(
-        dev,
-        &[
-            "spawn",
-            &notify.to_string_lossy(),
-            "-p",
-            "com.apple.uikitservices.userInterfaceStyleMode.changed",
-        ],
-    )?;
+    job::ask(dev, "ui", json!({"what": "appearance", "value": mode}))?;
     action.done(Kind::Touch);
     Ok(format!("appearance {mode}"))
 }
@@ -1603,8 +1570,8 @@ pub fn effects(name: &str, mode: &str) -> Result<String> {
     Ok(format!("effects {mode}"))
 }
 
-/// The general pasteboard: set through SpringBoard, read through x86Sim's `pbpaste` (0.6 and later). Reading it from
-/// SpringBoard's main queue deadlocks iOS's paste-permission flow and hangs the phone, so that is never done.
+/// The general pasteboard: set through SpringBoard, read through x86Sim's job in the phone (0.6 and later). Reading it
+/// from SpringBoard's main queue deadlocks iOS's paste-permission flow and hangs the phone, so that is never done.
 pub fn clipboard(dev: &Device, set: Option<&str>) -> Result<String> {
     match set {
         Some(t) => {
@@ -1614,8 +1581,8 @@ pub fn clipboard(dev: &Device, set: Option<&str>) -> Result<String> {
             }
             Ok("clipboard set".into())
         }
-        None => match phone::x86sim_ok(dev, &["pbpaste"]) {
-            Ok(text) => Ok(text),
+        None => match job::ask(dev, "pasteboard", json!({"action": "get"})) {
+            Ok(v) => Ok(v["string"].as_str().unwrap_or_default().to_string()),
             Err(e) if is_unknown_command(&format!("{e:#}")) => bail!(
                 "reading the clipboard needs x86Sim 0.6 or later (`agent-sim setup` installs a current release); \
                  `agent-sim clipboard TEXT` still sets it"
@@ -1739,9 +1706,9 @@ pub fn test_captured(dev: &Device, args: &[String]) -> Result<String> {
     Ok(format!("x86sim test exit {code}: {status}\n{tail}"))
 }
 
-/// x86Sim's answer to a command an older release does not have.
+/// The phone's answer to a request an older x86Sim does not have.
 fn is_unknown_command(msg: &str) -> bool {
-    msg.contains("unknown command")
+    msg.contains("unknown cmd")
 }
 
 /// Overrides status bar items for clean screenshots, as `simctl status_bar override`; `clear` puts them back.
@@ -1836,15 +1803,12 @@ pub fn parse_lat_lon(coords: &str) -> Result<(f64, f64)> {
 
 pub fn location_set(dev: &Device, lat: f64, lon: f64) -> Result<String> {
     let (lat, lon) = validate_coords(lat, lon)?;
-    let dev_dir = dev.dir.to_string_lossy();
-    let pair = format!("{lat},{lon}");
-    phone::x86sim_ok(dev, &["location", &dev_dir, "set", &pair])?;
-    Ok(format!("location set to {pair}"))
+    job::ask(dev, "location", json!({"lat": lat, "lon": lon}))?;
+    Ok(format!("location set to {lat},{lon}"))
 }
 
 pub fn location_clear(dev: &Device) -> Result<String> {
-    let dev_dir = dev.dir.to_string_lossy();
-    phone::x86sim_ok(dev, &["location", &dev_dir, "clear"])?;
+    job::ask(dev, "location", json!({"clear": true}))?;
     Ok("location cleared".into())
 }
 
@@ -1852,24 +1816,34 @@ pub fn addmedia(dev: &Device, paths: &[PathBuf]) -> Result<String> {
     if paths.is_empty() {
         bail!("addmedia requires at least one image or video file");
     }
-    let resolved: Vec<String> = paths
+    let resolved: Vec<PathBuf> = paths
         .iter()
-        .map(|p| Ok(resolve_host_file(p)?.to_string_lossy().into_owned()))
+        .map(|p| resolve_host_file(p))
         .collect::<Result<_>>()?;
-    let dev_dir = dev.dir.to_string_lossy();
-    let mut args: Vec<&str> = Vec::with_capacity(resolved.len() + 2);
-    args.push("addmedia");
-    args.push(&dev_dir);
-    for p in &resolved {
-        args.push(p.as_str());
+    // the phone reads the files from its own tmp and moves them into the photo library
+    let place = "tmp/x86sim-media";
+    let dir = phone::data_dir(dev).join(place);
+    std::fs::create_dir_all(&dir)?;
+    let mut inside = Vec::new();
+    for (i, p) in resolved.iter().enumerate() {
+        let name = format!(
+            "{}-{i}-{}",
+            std::process::id(),
+            p.file_name().unwrap_or_default().to_string_lossy()
+        );
+        std::fs::copy(p, dir.join(&name)).with_context(|| format!("copying {}", p.display()))?;
+        inside.push(format!("{place}/{name}"));
     }
-    let out = phone::x86sim_ok(dev, &args)?;
-    let msg = out.trim();
-    if msg.is_empty() {
-        Ok(format!("added {}", resolved.len()))
-    } else {
-        Ok(msg.to_string())
-    }
+    let v = job::ask_within(
+        dev,
+        "addmedia",
+        json!({ "paths": inside }),
+        Duration::from_secs(120),
+    )?;
+    Ok(format!(
+        "added {}",
+        v["added"].as_u64().unwrap_or(resolved.len() as u64)
+    ))
 }
 
 fn validate_privacy<'a>(
@@ -1903,19 +1877,22 @@ pub fn privacy(
     bundle_id: Option<&str>,
 ) -> Result<String> {
     let bundle = validate_privacy(action, service, bundle_id)?;
-    let dev_dir = dev.dir.to_string_lossy();
-    let mut args = vec!["privacy", &dev_dir, action, service];
+    let mut args = json!({"action": action, "service": service});
     if let Some(b) = bundle {
-        args.push(b);
+        args["bundle"] = json!(b);
     }
-    phone::x86sim_ok(dev, &args)?;
+    job::ask(dev, "privacy", args)?;
     Ok(match bundle {
         Some(b) => format!("privacy {action} {service} for {b}"),
         None => format!("privacy {action} {service}"),
     })
 }
 
-fn validate_push_payload(bundle_id: Option<&str>, bytes: &[u8]) -> Result<String> {
+/// The app a push goes to, and its payload.
+fn validate_push_payload(
+    bundle_id: Option<&str>,
+    bytes: &[u8],
+) -> Result<(String, serde_json::Value)> {
     let payload: serde_json::Value =
         serde_json::from_slice(bytes).context("parsing push notification JSON payload")?;
     let Some(obj) = payload.as_object() else {
@@ -1935,20 +1912,15 @@ fn validate_push_payload(bundle_id: Option<&str>, bytes: &[u8]) -> Result<String
         })
         .context(
             "push requires a bundle id (argument or \"Simulator Target Bundle\" in the payload)",
-        )?;
-    Ok(target.to_string())
+        )?
+        .to_string();
+    Ok((target, payload))
 }
 
 pub fn push_json(dev: &Device, bundle_id: Option<&str>, payload_bytes: &[u8]) -> Result<String> {
-    let target = validate_push_payload(bundle_id, payload_bytes)?;
-    let dev_dir = dev.dir.to_string_lossy();
-    let out = phone::x86sim_ok_stdin(dev, &["push", &dev_dir, &target, "-"], payload_bytes)?;
-    let msg = out.trim();
-    if msg.is_empty() {
-        Ok(format!("Notification sent to '{target}'"))
-    } else {
-        Ok(msg.to_string())
-    }
+    let (target, payload) = validate_push_payload(bundle_id, payload_bytes)?;
+    job::ask(dev, "push", json!({"bundle": target, "payload": payload}))?;
+    Ok(format!("Notification sent to '{target}'"))
 }
 
 pub fn push_cli(dev: &Device, args: &[String]) -> Result<String> {
@@ -2278,15 +2250,12 @@ mod tests {
     #[test]
     fn push_payload_validation_requires_aps_and_bundle() {
         let with_target = br#"{"Simulator Target Bundle":"com.example.app","aps":{"alert":"hi"}}"#;
-        assert_eq!(
-            validate_push_payload(None, with_target).unwrap(),
-            "com.example.app"
-        );
+        let (target, payload) = validate_push_payload(None, with_target).unwrap();
+        assert_eq!(target, "com.example.app");
+        assert_eq!(payload["aps"]["alert"], "hi");
         let no_target = br#"{"aps":{"alert":"hi"}}"#;
-        assert_eq!(
-            validate_push_payload(Some("com.other.app"), no_target).unwrap(),
-            "com.other.app"
-        );
+        let (target, _) = validate_push_payload(Some("com.other.app"), no_target).unwrap();
+        assert_eq!(target, "com.other.app");
         assert!(validate_push_payload(None, no_target).is_err());
         assert!(validate_push_payload(Some("com.other.app"), br#"{"alert":"hi"}"#).is_err());
         assert!(validate_push_payload(Some("com.other.app"), b"not json").is_err());
@@ -2325,10 +2294,8 @@ mod tests {
 
     #[test]
     fn an_older_x86sim_is_told_from_a_failing_one() {
-        assert!(is_unknown_command(
-            "x86sim pbpaste: x86sim: unknown command pbpaste"
-        ));
-        assert!(!is_unknown_command("x86sim pbpaste: no answer in 50 s"));
+        assert!(is_unknown_command("pasteboard: unknown cmd pasteboard"));
+        assert!(!is_unknown_command("pasteboard: no answer in 60 s"));
     }
 
     use crate::phone::Screen;
@@ -2397,8 +2364,8 @@ mod tests {
     #[test]
     fn logs_scoping_separates_apps_sharing_runner_executable() {
         use super::{
-            OslogOwner, oslog_owner, parse_app_log_meta, parse_pid_from_log, pick_last_run,
-            pick_oslog, read_launched_pids, report_crashed, write_launched_pid,
+            OslogOwner, app_log_meta, oslog_owner, parse_pid_from_log, pick_last_run, pick_oslog,
+            read_launched_pids, report_crashed, write_launched_pid,
         };
 
         let listapps = r#"{
@@ -2416,10 +2383,11 @@ mod tests {
             }
         }"#;
 
-        let chat = parse_app_log_meta(listapps, "com.example.chat").unwrap();
+        let apps = serde_json::from_str(listapps).unwrap();
+        let chat = app_log_meta(&apps, "com.example.chat").unwrap();
         assert_eq!(chat.exe, "Runner");
         assert!(chat.exe_shared);
-        let unique = parse_app_log_meta(listapps, "com.example.unique").unwrap();
+        let unique = app_log_meta(&apps, "com.example.unique").unwrap();
         assert!(!unique.exe_shared);
 
         let root = std::env::temp_dir().join(format!("agent-sim-logs-test-{}", std::process::id()));
@@ -2477,7 +2445,7 @@ mod tests {
         );
 
         // LiquidGlass finds its own oslog and run by header match even with empty candidate PIDs.
-        let liquid = parse_app_log_meta(listapps, "com.example.liquid").unwrap();
+        let liquid = app_log_meta(&apps, "com.example.liquid").unwrap();
         let picked_oslog = pick_oslog(&log_dir, "com.example.liquid", &liquid, &[]);
         assert_eq!(picked_oslog, Some(liquid_oslog.clone()));
         let oslog_pid = parse_pid_from_log(&liquid_oslog, "oslog.Runner.");
