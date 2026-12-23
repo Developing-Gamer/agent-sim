@@ -1,0 +1,51 @@
+Ask Darling's dladdr once per library, not once per function
+
+At the start of every program the translator tells code from data among what Darling's stub libraries export. It asked
+Darling's dladdr about each function, and dladdr also looks for the nearest symbol, through all of the library's symbols
+each time: 9 ms of every program's start. It now asks once for each library and remembers where that library's segments
+are.
+
+agent-sim's own change to x86Sim's translator (GPL-3.0-or-later), not in x86Sim. It changes no translated code, so the
+pre-translated image stays valid.
+
+--- a/linux/arm64jit/stubdylib.cpp
++++ b/linux/arm64jit/stubdylib.cpp
+@@ -99,12 +99,35 @@
+     return out;
+ }
+ 
++// agent-sim: the (Darling x86_64) Mach-O image a native address is in, nullptr when none. dladdr also looks for the
++// nearest symbol, through all of the image's (at the start of every process, for each of the stubs' functions: 9 ms), so
++// it is asked only about an address outside the images found before. Only the main thread gets here, before the guest
++// runs.
++const mach_header_64 *native_image(const void *addr) {
++    struct Segment { u64 lo, hi; const mach_header_64 *mh; };
++    static std::vector<Segment> seen;
++    for (auto &s : seen) if ((u64)addr >= s.lo && (u64)addr < s.hi) return s.mh;
++    struct { const char *fname; void *fbase; const char *sname; void *saddr; } info{};
++    if (!g_darwin->dladdr(addr, &info) || !info.fbase) return nullptr;
++    auto *mh = (const mach_header_64 *)info.fbase;
++    const uint8_t *lc = (const uint8_t *)(mh + 1);
++    u64 text = 0;
++    std::vector<Segment> found;
++    for (uint32_t i = 0; i < mh->ncmds; i++, lc += ((const load_command *)lc)->cmdsize) {
++        auto *sg = (const segment_command_64 *)lc;
++        if (sg->cmd != LC_SEGMENT_64 || !sg->nsects) continue;  // (nothing is exported from __LINKEDIT, __PAGEZERO)
++        if (!strcmp(sg->segname, "__TEXT")) text = sg->vmaddr;
++        found.push_back({sg->vmaddr, sg->vmaddr + sg->vmsize, mh});
++    }
++    for (auto &s : found) seen.push_back({s.lo - text + (u64)mh, s.hi - text + (u64)mh, mh});
++    return mh;
++}
++
+ // Is a native address inside an instruction section of its (Darling x86_64) Mach-O image?
+ bool native_is_code(const void *addr) {
+     if (is_fast_fill(addr)) return true;  // our replacements for Darling's fills (host.cpp dsym)
+-    struct { const char *fname; void *fbase; const char *sname; void *saddr; } info{};
+-    if (!g_darwin->dladdr(addr, &info) || !info.fbase) return false;
+-    auto *mh = (const mach_header_64 *)info.fbase;
++    auto *mh = native_image(addr);
++    if (!mh) return false;
+     const uint8_t *lc = (const uint8_t *)(mh + 1);
+     u64 slide = 0;
+     for (uint32_t i = 0; i < mh->ncmds; i++, lc += ((const load_command *)lc)->cmdsize) {

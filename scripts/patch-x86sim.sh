@@ -12,9 +12,10 @@
 #
 # The patches change x86Sim source and are under x86Sim's license (GPL-3.0-or-later). A patch named
 # NNNN-darlingserver-*.patch applies to Darling's server (external/darling/src/external/darlingserver in x86Sim's
-# tree); the others to x86Sim itself. The translator build fetches x86Sim's tagged source and dynarmic from GitHub and
-# needs about 2 GB; the server build fetches the few parts of x86Sim's Darling it uses (about 70 MB) and builds them
-# with patches/x86sim/darlingserver. On 8 cores of a Zen 5 server the two take about two minutes.
+# tree), one named NNNN-dynarmic-*.patch to the translator's code generator (external/dynarmic, at dynarmic.commit); the
+# others to x86Sim itself. The translator build fetches x86Sim's tagged source and dynarmic from GitHub and needs about
+# 2 GB; the server build fetches the few parts of x86Sim's Darling it uses (about 70 MB) and builds them with
+# patches/x86sim/darlingserver. On 8 cores of a Zen 5 server the two take about two minutes.
 #
 # Everything comes from public repositories: no GitHub account or key is used, and git never asks for one.
 set -Eeuo pipefail
@@ -32,7 +33,8 @@ DBUILD=$ROOT/build/darlingserver-$X86SIM_VERSION
 DATA=${X86SIM_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/x86sim}
 DS_SRC=$SRC/external/darling/src/external/darlingserver
 mapfile -t JIT_PATCHES < <(find "$PATCHES" -maxdepth 1 -name '[0-9][0-9][0-9][0-9]-*.patch' ! -name '*-darlingserver-*' \
-	! -name '*-cli-*' | sort)
+	! -name '*-dynarmic-*' ! -name '*-cli-*' | sort)
+mapfile -t DYN_PATCHES < <(find "$PATCHES" -maxdepth 1 -name '[0-9][0-9][0-9][0-9]-dynarmic-*.patch' | sort)
 mapfile -t DS_PATCHES < <(find "$PATCHES" -maxdepth 1 -name '[0-9][0-9][0-9][0-9]-darlingserver-*.patch' | sort)
 # x86Sim's own scripts (cli/ in its tree), patched where they are installed
 mapfile -t CLI_PATCHES < <(find "$PATCHES" -maxdepth 1 -name '[0-9][0-9][0-9][0-9]-cli-*.patch' | sort)
@@ -179,7 +181,7 @@ prebuilt() {
 # --- x86Sim's scripts. Cheap, so done on every run, before the builds' early exit.
 patch_scripts "${CLI_PATCHES[@]}"
 
-JIT_SHA=$(sha_of "${JIT_PATCHES[@]}" ${DYNARMIC:+"$PATCHES/dynarmic.commit"})
+JIT_SHA=$(sha_of "${JIT_PATCHES[@]}" "${DYN_PATCHES[@]}" ${DYNARMIC:+"$PATCHES/dynarmic.commit"})
 DS_SHA=$(sha_of "${DS_PATCHES[@]}" ${DS_PATCHES[0]:+"$PATCHES/darlingserver/CMakeLists.txt"})
 if [ -z "$DIST" ] && marked "$JIT_SHA" "${LIBS[@]}" && marked "$DS_SHA" "${SERVERS[@]}"; then
 	echo "patch-x86sim.sh: the patched translator and server are already installed"
@@ -296,9 +298,11 @@ if [ ${#JIT_PATCHES[@]} -gt 0 ]; then
 		fi
 		if [ -n "$DYNARMIC" ] && [ "$(git -C "$SRC/external/dynarmic" rev-parse HEAD)" != "$DYNARMIC" ]; then
 			git -C "$SRC/external/dynarmic" fetch -q --depth 1 origin "$DYNARMIC"
-			git -C "$SRC/external/dynarmic" checkout -q "$DYNARMIC"
+			git -C "$SRC/external/dynarmic" checkout -q -f "$DYNARMIC"
 			git -C "$SRC/external/dynarmic" submodule -q update --init --recursive --depth 1
 		fi
+		pristine "$SRC/external/dynarmic"
+		apply_patches "$SRC/external/dynarmic" "${DYN_PATCHES[@]}" >/dev/null
 		build "$BUILD" arm64jit -S "$SRC/linux/arm64jit" -DCMAKE_BUILD_TYPE=Release
 		deliver "$BUILD/libarm64jit.so" "$JIT_SHA" "${LIBS[@]}"
 	fi
