@@ -189,13 +189,8 @@ pub fn screenshot_image(dev: &Device, shot: Shot) -> Result<Image> {
     let frame = ring
         .latest()
         .context("no frame yet: is the phone running?")?;
-    let (w, h) = (frame.width, frame.height);
-    let mut rgb = Vec::with_capacity(w * h * 3);
-    for px in frame.bgra.chunks_exact(4) {
-        rgb.extend_from_slice(&[px[2], px[1], px[0]]);
-    }
     let orientation = current_orientation(dev);
-    let (mut rgb, mut w, mut h) = rotate(rgb, w, h, &orientation);
+    let (mut bgra, mut w, mut h) = rotate(frame.bgra, frame.width, frame.height, &orientation);
     if shot.scale.is_some() || shot.region.is_some() {
         // the framebuffer's pixels per point (2 on agent-sim's phones, which draw at 2x)
         let (bw, _) = upright_bounds(Screen::of(dev)?, &orientation);
@@ -208,7 +203,7 @@ pub fn screenshot_image(dev: &Device, shot: Shot) -> Result<Image> {
             if x1 <= x0 || y1 <= y0 {
                 bail!("the region {x},{y} {rw}x{rh} is outside the screen");
             }
-            rgb = crop(&rgb, w, x0, y0, x1, y1);
+            bgra = crop(&bgra, w, x0, y0, x1, y1);
             (w, h) = (x1 - x0, y1 - y0);
         }
         if let Some(s) = shot.scale {
@@ -218,14 +213,18 @@ pub fn screenshot_image(dev: &Device, shot: Shot) -> Result<Image> {
                 ((h as f64 * k).round() as usize).max(1),
             );
             if (ow, oh) != (w, h) {
-                rgb = shrink(&rgb, w, h, ow, oh);
+                bgra = shrink(&bgra, w, h, ow, oh);
                 (w, h) = (ow, oh);
             }
         }
     }
     let (bytes, mime) = match shot.jpeg {
-        Some(q) => (crate::jpeg::encode_rgb(&rgb, w, h, q), "image/jpeg"),
+        Some(q) => (crate::jpeg::encode(&bgra, w, h, q), "image/jpeg"),
         None => {
+            let mut rgb = Vec::with_capacity(w * h * 3);
+            for px in bgra.chunks_exact(4) {
+                rgb.extend_from_slice(&[px[2], px[1], px[0]]);
+            }
             let mut png_bytes = Vec::new();
             let mut enc = png::Encoder::new(&mut png_bytes, w as u32, h as u32);
             enc.set_color(png::ColorType::Rgb);
@@ -243,28 +242,31 @@ pub fn screenshot_image(dev: &Device, shot: Shot) -> Result<Image> {
     })
 }
 
-/// The rows y0..y1 and columns x0..x1 of an RGB image `w` pixels wide.
+/// The rows y0..y1 and columns x0..x1 of a BGRA image `w` pixels wide.
 fn crop(src: &[u8], w: usize, x0: usize, y0: usize, x1: usize, y1: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity((x1 - x0) * (y1 - y0) * 3);
+    let mut out = Vec::with_capacity((x1 - x0) * (y1 - y0) * 4);
     for y in y0..y1 {
-        out.extend_from_slice(&src[(y * w + x0) * 3..(y * w + x1) * 3]);
+        out.extend_from_slice(&src[(y * w + x0) * 4..(y * w + x1) * 4]);
     }
     out
 }
 
-/// An RGB image made smaller by averaging the source pixels each output pixel covers (text stays legible, where
+/// A BGRA image made smaller by averaging the source pixels each output pixel covers (text stays legible, where
 /// picking one pixel in N would break thin strokes).
 fn shrink(src: &[u8], w: usize, h: usize, ow: usize, oh: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(ow * oh * 3);
+    if (w, h) == (2 * ow, 2 * oh) {
+        return halve(src, w);
+    }
+    let mut out = Vec::with_capacity(ow * oh * 4);
     for oy in 0..oh {
         let (y0, y1) = (oy * h / oh, ((oy + 1) * h / oh).max(oy * h / oh + 1));
         for ox in 0..ow {
             let (x0, x1) = (ox * w / ow, ((ox + 1) * w / ow).max(ox * w / ow + 1));
-            let mut sum = [0u32; 3];
+            let mut sum = [0u32; 4];
             for y in y0..y1 {
                 for x in x0..x1 {
-                    let p = (y * w + x) * 3;
-                    for c in 0..3 {
+                    let p = (y * w + x) * 4;
+                    for c in 0..4 {
                         sum[c] += src[p + c] as u32;
                     }
                 }
@@ -276,9 +278,31 @@ fn shrink(src: &[u8], w: usize, h: usize, ow: usize, oh: usize) -> Vec<u8> {
     out
 }
 
-/// Turns an RGB image so a landscape or upside-down screen reads upright.
+/// `shrink` to half the width and height, which is a 2x screen at one pixel per point: what agents ask for, so worth
+/// a loop the compiler can turn into vector instructions.
+fn halve(src: &[u8], w: usize) -> Vec<u8> {
+    let mut out = vec![0; src.len() / 4];
+    let rows = src.chunks_exact(2 * w * 4);
+    for (out, rows) in out.chunks_exact_mut(w / 2 * 4).zip(rows) {
+        let (top, bottom) = rows.split_at(w * 4);
+        let pairs = top.chunks_exact(8).zip(bottom.chunks_exact(8));
+        for (px, (t, b)) in out.chunks_exact_mut(4).zip(pairs) {
+            let at = |s: &[u8]| u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+            let four = [at(t), at(&t[4..]), at(b), at(&b[4..])];
+            // two channels at a time, each with room for the sum of four; the 2 rounds the average
+            let two = |shift: u32| {
+                let sum = (four.iter()).fold(0x0002_0002, |s, p| s + (p >> shift & 0x00ff_00ff));
+                sum >> 2 & 0x00ff_00ff
+            };
+            px.copy_from_slice(&(two(0) | two(8) << 8).to_le_bytes());
+        }
+    }
+    out
+}
+
+/// Turns a BGRA image so a landscape or upside-down screen reads upright.
 fn rotate(src: Vec<u8>, w: usize, h: usize, orientation: &str) -> (Vec<u8>, usize, usize) {
-    let px = |x: usize, y: usize| &src[(y * w + x) * 3..(y * w + x) * 3 + 3];
+    let px = |x: usize, y: usize| &src[(y * w + x) * 4..(y * w + x) * 4 + 4];
     match orientation {
         // the content's top is at the framebuffer's right edge: turn it a quarter to the left
         "landscapeLeft" => {
@@ -2122,7 +2146,7 @@ mod tests {
         type_steps, upright_bounds, upright_to_panel, validate_key_text, validate_pinch,
         validate_privacy, validate_push_payload,
     };
-    use super::{key_usage_named, parse_region, target_words};
+    use super::{key_usage_named, parse_region, shrink, target_words};
     use std::time::Duration;
 
     #[test]
@@ -2376,23 +2400,33 @@ mod tests {
         assert!(validate_pinch(200.0, 900.0, 20.0, 80.0, (400.0, 800.0)).is_err());
     }
 
-    // a 2x1 image (red, green) turned each way
+    // a 2x1 image (blue, green) turned each way
     #[test]
     fn rotation_keeps_the_content_upright() {
-        let img = vec![255, 0, 0, 0, 255, 0];
+        let (blue, green) = ([255, 0, 0, 255], [0, 255, 0, 255]);
+        let img = [blue, green].concat();
+        let turned = [green, blue].concat();
         assert_eq!(rotate(img.clone(), 2, 1, "portrait"), (img.clone(), 2, 1));
         assert_eq!(
             rotate(img.clone(), 2, 1, "landscapeLeft"),
-            (vec![0, 255, 0, 255, 0, 0], 1, 2)
+            (turned.clone(), 1, 2)
         );
         assert_eq!(
             rotate(img.clone(), 2, 1, "landscapeRight"),
-            (vec![255, 0, 0, 0, 255, 0], 1, 2)
+            (img.clone(), 1, 2)
         );
-        assert_eq!(
-            rotate(img, 2, 1, "portraitUpsideDown"),
-            (vec![0, 255, 0, 255, 0, 0], 2, 1)
-        );
+        assert_eq!(rotate(img, 2, 1, "portraitUpsideDown"), (turned, 2, 1));
+    }
+
+    #[test]
+    fn shrinking_averages_what_a_pixel_covers() {
+        // 4x4 pixels whose channels are 0, 10, 20, ... and what 2x2 blocks of them come to
+        let img: Vec<u8> = (0..16).flat_map(|i| [i * 10, i * 10 + 1, i, 255]).collect();
+        let half = shrink(&img, 4, 4, 2, 2);
+        assert_eq!(&half[..8], &[25, 26, 3, 255, 45, 46, 5, 255]);
+        assert_eq!(&half[8..], &[105, 106, 11, 255, 125, 126, 13, 255]);
+        // the first nine as 3x3: not half the size, so summed the long way
+        assert_eq!(shrink(&img[..36], 3, 3, 1, 1), [40, 41, 4, 255]);
     }
 
     #[test]
