@@ -510,6 +510,10 @@ fn point_role(
 /// How long something that lies over an element is given to go away.
 const COVERED: Duration = Duration::from_millis(2500);
 
+/// How long a list that takes no touches yet is given to do so. It is touched all the same after that: it may be one that
+/// never does, on a button.
+const ASLEEP: Duration = Duration::from_millis(1500);
+
 /// Where a touch gets to the element that `find` looks for, as point_role answers. A page goes on behind the bars of its
 /// app and behind the keyboard, and what lies there is on the screen like the rest of it, but a touch there is the bar's
 /// or the keyboard's. So the element is touched where it is free or scrolled out from there. The bar of the page before
@@ -519,14 +523,19 @@ fn uncovered(
     typing: bool,
     find: impl Fn() -> Result<(ax::Element, Option<String>)>,
 ) -> Result<(f64, f64, String, String, Option<String>)> {
-    let mut end = None;
+    let mut start = None;
     loop {
         let (e, orient) = find()?;
-        let end = *end.get_or_insert_with(|| Instant::now() + COVERED);
+        let start = *start.get_or_insert_with(Instant::now);
+        let end = start + COVERED;
         let over = match reach(dev, &e, typing)? {
             Reach::At(x, y) => return Ok((x, y, describe(&e), e.role, orient)),
+            Reach::Asleep if start.elapsed() >= ASLEEP => {
+                let (x, y) = e.tap_point();
+                return Ok((x, y, describe(&e), e.role, orient));
+            }
             Reach::Moved if Instant::now() < end => continue,
-            Reach::Moved => "something",
+            Reach::Moved | Reach::Asleep => "something",
             Reach::Behind(over) => over,
         };
         if Instant::now() >= end {
@@ -548,6 +557,8 @@ enum Reach {
     At(f64, f64),
     /// Does not, so what the element is in was scrolled: it is elsewhere by now.
     Moved,
+    /// Does not yet: the list that it is in lets none through, as SwiftUI has only just brought it back.
+    Asleep,
     /// Goes to this, which lies over it.
     Behind(&'static str),
 }
@@ -595,11 +606,12 @@ fn reach(dev: &Device, e: &ax::Element, typing: bool) -> Result<Reach> {
         .unwrap_or(at))
 }
 
-/// The hook's answer: "ok 201.0 640.5", "moved", "bar" or "keyboard". A point is in the app's points, which are `k` of the
-/// screen's; the one asked about, `at`, comes back as it was.
+/// The hook's answer: "ok 201.0 640.5", "moved", "asleep", "bar" or "keyboard". A point is in the app's points, which are
+/// `k` of the screen's; the one asked about, `at`, comes back as it was.
 fn reached(said: &str, k: (f64, f64), at: (f64, f64)) -> Option<Reach> {
     match said {
         "moved" => Some(Reach::Moved),
+        "asleep" => Some(Reach::Asleep),
         "bar" => Some(Reach::Behind("a bar of the app")),
         "keyboard" => Some(Reach::Behind("the keyboard")),
         _ => {
@@ -2593,6 +2605,7 @@ mod tests {
             Some(Reach::At(200.0, 300.0))
         );
         assert_eq!(there("moved", as_is), Some(Reach::Moved));
+        assert_eq!(there("asleep", as_is), Some(Reach::Asleep));
         assert_eq!(
             there("keyboard", as_is),
             Some(Reach::Behind("the keyboard"))
