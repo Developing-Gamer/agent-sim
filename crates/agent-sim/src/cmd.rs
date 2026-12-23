@@ -9,7 +9,7 @@ use crate::last::{self, Action, Kind};
 use crate::mp4::Mp4;
 use crate::phone::{self, Screen};
 use crate::refs;
-use crate::ring::Ring;
+use crate::ring::{KeepDrawing, Ring};
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -1983,6 +1983,7 @@ pub fn test_streamed(dev: &Device, args: &[String]) -> Result<i32> {
     phone::is_running(dev)
         .then_some(())
         .ok_or_else(|| phone::not_running(dev))?;
+    let _drawing = KeepDrawing::on(dev);
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     let mut child = phone::x86sim_command(dev, &a)?
         .stderr(std::process::Stdio::piped())
@@ -2012,6 +2013,7 @@ pub fn test_captured(dev: &Device, args: &[String]) -> Result<String> {
     if !phone::is_running(dev) {
         return Err(phone::not_running(dev));
     }
+    let _drawing = KeepDrawing::on(dev);
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = phone::x86sim_run(dev, &a)?;
     let text = format!(

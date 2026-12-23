@@ -10,6 +10,7 @@ use crate::artifacts::{self, Collector};
 use crate::cmd::{self, TestRun};
 use crate::device::Device;
 use crate::phone;
+use crate::ring::KeepDrawing;
 use crate::shard::{self, NoWatcher, RunExit, Runner, ShardBy, Watcher};
 use crate::testenv;
 use anyhow::{Context, Result, bail};
@@ -129,6 +130,7 @@ impl Runner for X86Runner {
             "--out".into(),
             out.to_string_lossy().into_owned(),
         ]);
+        let _drawing = KeepDrawing::on(&dev);
         let mut child = self
             .command(&dev, &args)?
             .stdin(Stdio::null())

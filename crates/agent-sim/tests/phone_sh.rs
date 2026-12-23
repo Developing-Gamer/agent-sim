@@ -58,7 +58,7 @@ fn a_launch_can_bring_its_own_libraries() {
     phone_sh(&home, "penv");
     // x86Sim's per-program environment
     let penv = std::fs::read_to_string(home.join("cache/a64-penv")).unwrap();
-    for program in ["*", "SpringBoard"] {
+    for program in ["*", "backboardd", "SpringBoard"] {
         let line = format!("{program} X86SIM_A64_DYLD_INSERT_LIBRARIES=/x86sim.dylib:");
         assert!(penv.lines().any(|l| l.starts_with(&line)), "{penv}");
     }

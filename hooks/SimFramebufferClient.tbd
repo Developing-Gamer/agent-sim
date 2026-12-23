@@ -1,0 +1,10 @@
+--- !tapi-tbd
+# For the linker, on a Mac whose SDK does not have it: the functions of the iOS runtime's SimFramebufferClient that
+# frames.c calls and stands in for
+tbd-version:     4
+targets:         [ arm64-macos ]
+install-name:    '/System/Library/PrivateFrameworks/SimFramebufferClient.framework/SimFramebufferClient'
+exports:
+  - targets:     [ arm64-macos ]
+    symbols:     [ _SFBSwapchainGetDisplayID, _SFBSwapchainSwapSubmit ]
+...

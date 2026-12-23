@@ -95,6 +95,16 @@ behind. When it happens anyway, the phone's watchdog (`agent-sim watch`) restart
 45 s, `agent-sim status` says it is recovering, and touches wait for it; with `AGENT_SIM_WATCH=0`, `agent-sim status`
 reports the phone as crashed and `agent-sim up` brings it back.
 
+### A screen that never stops moving is drawn twice a second while nobody looks
+
+Not a fault, but it can surprise. Once the screen has moved for ten seconds and nobody has looked for as long (no
+screenshot, snapshot, action, browser viewer, recording or test run of agent-sim's), the phone draws two frames a
+second (`hooks/frames.c`): a spinner or an animated page otherwise costs more than a core until the phone is paused
+after a minute without use, and for as long as it is open where an app at work keeps the phone from that. The apps go
+on meanwhile: an animation is where it would have been when somebody looks again, and a web page still gets its
+animation frames. A tool that touches the phone without asking for frames (the ring's `want_ns`) sees the answer up to
+half a second later. `AGENT_SIM_UNWATCHED_FPS=0` on `agent-sim up` draws everything.
+
 ### Video does not play in Safari
 
 A `<video>` in a web page never loads: pressing Play shows Pause, but the time stays at 0, no frame is decoded and the

@@ -15,6 +15,8 @@
 #   LP_NUM_THREADS            lavapipe's threads: two fewer than the CPUs, 2 to 6
 #   AGENT_SIM_VKWAIT=1        on a CPU Vulkan driver, sleep while a frame is drawn where Mesa spins (hooks/vkwait.c); not
 #                             with Vulkan layers of your own (VK_LAYER_PATH, VK_INSTANCE_LAYERS)
+#   AGENT_SIM_UNWATCHED_FPS=2 frames a second for an animation nobody looks at: a screen that has moved for ten seconds
+#                             and that nobody has looked at for as long (hooks/frames.c); =0 draws it at full speed
 #   A64_JOBS=slim             x86Sim's smaller list of background services
 #   AGENT_SIM_SERVICES=apps   which services to add to that list (see APPS_JOBS below; =lean for what the built-in apps
 #                             need, =min for sleepd alone: Safari and the Settings app open, Photos and Wallet do not)
@@ -23,7 +25,7 @@
 #                             reaching it about 780 times a second and keeps more than a core busy at rest), and the
 #                             services Photos, Wallet, Watch and Remote need (assetsd, passd, financed,
 #                             nanoregistryd, accounts, media, tvremoted) and Maps asks for without a pause (geod, navd).
-#   AGENT_SIM_HOOKS=1         load agent-sim's hooks (hooks/prebuilt) into SpringBoard
+#   AGENT_SIM_HOOKS=1         load agent-sim's hooks (hooks/prebuilt) into SpringBoard, backboardd and apps
 #   AGENT_SIM_SIRI_ASSETS=0   what iOS downloads for Siri by itself is left out (siri_assets below); =1 lets it come
 #   AGENT_SIM_KSM=1           share identical memory pages with other phones (KSM, when the kernel's is on)
 #   A64_BOOTWATCH=0           x86Sim's boot watchdog off: it restarts a phone with no frame 180 s into its boot,
@@ -229,7 +231,7 @@ ensure_penv() {
 write_penv() {
 	grep -qs '^com.apple.WebKit.WebContent .*GIGACAGE_ENABLED=0' "$PENV" ||
 		echo "com.apple.WebKit.WebContent GIGACAGE_ENABLED=0" >>"$PENV"
-	local keep base h log=""
+	local keep base h log="" fps=${AGENT_SIM_UNWATCHED_FPS:-2}
 	keep=$(grep -v 'libagentsim-\|agentsim-live-room' "$PENV" || true)
 	printf '%s\n' "$keep" | sed '/^$/d' >"$PENV"
 	live_room_lines
@@ -244,6 +246,8 @@ write_penv() {
 	# the library that loads an app's unit tests into it was left out, and no test ever started (issue #73).
 	# a later line wins for a program it names: SpringBoard's comes after the one for every program
 	echo "* X86SIM_A64_DYLD_INSERT_LIBRARIES=${base:+$base:}$h/libagentsim-ax.dylib" >>"$PENV"
+	[ "$fps" -gt 0 ] 2>/dev/null && [ -f "$HOOKS/libagentsim-frames.dylib" ] &&
+		echo "backboardd X86SIM_A64_DYLD_INSERT_LIBRARIES=${base:+$base:}$h/libagentsim-ax.dylib:$h/libagentsim-frames.dylib AGENT_SIM_UNWATCHED_MS=$((1000 / fps))" >>"$PENV"
 	# AGENT_SIM_SB_EXTRA: more libraries (Darling paths, ':'-separated) and settings for SpringBoard, for debugging
 	echo "SpringBoard X86SIM_A64_DYLD_INSERT_LIBRARIES=${base:+$base:}$h/libagentsim-ax.dylib:$h/libagentsim-springboard.dylib${AGENT_SIM_SB_EXTRA:+:$AGENT_SIM_SB_EXTRA}$log" >>"$PENV"
 }

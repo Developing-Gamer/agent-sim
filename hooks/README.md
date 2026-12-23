@@ -12,8 +12,9 @@ phone; on Linux `hooks/build.sh` builds that one (it needs a C compiler and the 
 |---|---|---|
 | `libagentsim-springboard.dylib` | SpringBoard | Cancels an alert whose poster died, and a permission prompt whose app quit (iOS keeps such a prompt, where it would lie over the next app; see `docs/KNOWN_ISSUES.md`) |
 | `libagentsim-ax.dylib` | Every process with UIKit (apps, SpringBoard) and WebKit's WebContent | Reads the screen for `agent-sim snapshot`: a process asked with SIGUSR2 writes its visible accessibility elements to `tmp/agent-sim` in the phone's data directory and wakes the command that waits for them; it also fills text fields and sets the pasteboard |
+| `libagentsim-frames.dylib` | backboardd | Once nobody has looked for ten seconds (no reader of the frames, no snapshot, no test run), a screen that has moved for as long is drawn twice a second instead of as fast as it goes: a spinner cost more than a core. A reader is told to wait for the frame after a pause |
 | `libagentsim-vkwait.so` | mtlvk (Linux) | A Vulkan layer: on Mesa's CPU driver, mtlvk's completion thread sleeps while a frame is drawn. Mesa's wait for any of several semaphores spins, which cost about as much CPU as all the rest of mtlvk. `vkwait_test.c` checks it |
 
-`scripts/phone.sh` loads the first two through x86Sim's per-program environment file (`AGENT_SIM_HOOKS=0` turns them
-off, `AGENT_SIM_HOOK_LOG=1` logs to `/tmp/agent-sim-springboard.log`), and the Vulkan layer through the Vulkan loader's
-variables (`AGENT_SIM_VKWAIT=0` turns it off).
+`scripts/phone.sh` loads the dylibs through x86Sim's per-program environment file (`AGENT_SIM_HOOKS=0` turns them off,
+`AGENT_SIM_UNWATCHED_FPS=0` the one for backboardd; `AGENT_SIM_HOOK_LOG=1` logs to `/tmp/agent-sim-springboard.log`),
+and the Vulkan layer through the Vulkan loader's variables (`AGENT_SIM_VKWAIT=0` turns it off).

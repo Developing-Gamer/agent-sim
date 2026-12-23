@@ -6,15 +6,22 @@
 //!
 //! Since x86Sim 0.8 (ring version 3) simfb copies frames only for a reader that asks: a u64 `want_ns` at 48 holds the
 //! CLOCK_REALTIME time (ns) until which frames are wanted, and past it simfb publishes a changed screen at most once a
-//! second, holding the newest present (u64 `held` at 56 is 1 meanwhile). Every read here moves `want_ns` three
-//! seconds ahead, as x86Sim's own readers do; without that a screenshot is up to a second old and a recording runs at
-//! one frame a second.
+//! second, holding the newest present (u64 `held` at 56 is 1 meanwhile). Every read here moves `want_ns` a second
+//! ahead; without that a screenshot is up to a second old and a recording runs at one frame a second.
+//!
+//! agent-sim's own hook in backboardd (hooks/frames.c) reads `want_ns` too: once nobody has looked for ten seconds, a
+//! screen that never stops moving is drawn twice a second. The last two words of the header, which x86Sim leaves alone,
+//! are for it. u64 `stale_ns` at 4080: a frame made (published, less the u32 of microseconds at 28 of its slot) by that
+//! time is from before the drawing last paused; all ones while it does. u64 `draw_ns` at 4088: until then somebody looks
+//! who reads no frames.
 
+use crate::device::Device;
 use memmap2::Mmap;
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const HEADER: usize = 4096;
@@ -23,9 +30,14 @@ const MAGIC: &[u8; 4] = b"SFBR";
 pub const WANT_NS: usize = 48;
 const HELD: usize = 56;
 const WANT_VERSION: u32 = 3;
+/// Offsets of agent-sim's own `stale_ns` and `draw_ns`.
+const STALE_NS: usize = 4080;
+const DRAW_NS: usize = 4088;
 /// How long one stamp keeps frames wanted, and how often it is renewed.
-const WANT_FOR: Duration = Duration::from_secs(3);
+const WANT_FOR: Duration = Duration::from_secs(1);
 const WANT_EVERY: Duration = Duration::from_millis(250);
+/// How long a reader waits for the frame after the newest one, when that is on its way.
+const CATCH_UP: Duration = Duration::from_millis(250);
 
 /// `sample` reads every GRID-th pixel of every GRID-th row (on a 2x phone, one point in four each way).
 const GRID: usize = 8;
@@ -125,6 +137,13 @@ pub struct Settled {
     pub seen: bool,
 }
 
+/// CLOCK_REALTIME in ns, as the ring has it.
+fn now_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64)
+}
+
 /// Whether two grids of the same frame size differ in more than `MOVED` of their pixels.
 fn moved(a: &[u32], b: &[u32]) -> bool {
     if a.len() != b.len() {
@@ -213,37 +232,75 @@ impl Ring {
         true
     }
 
-    /// Tells simfb frames are wanted for the next three seconds (ring version 3 and up), at most every 250 ms.
+    /// Tells simfb frames are wanted for the next second (ring version 3 and up), at most every 250 ms.
     fn want(&mut self) {
-        let Some(map) = self.map.as_ref() else { return };
-        if Self::u32_at(map, 4) < WANT_VERSION {
-            return;
-        }
-        if self.stamped.is_some_and(|t| t.elapsed() < WANT_EVERY) {
-            return;
-        }
-        if self.rw.is_none() {
-            self.rw = OpenOptions::new().write(true).open(&self.path).ok();
-        }
-        let Some(rw) = self.rw.as_ref() else { return };
-        let until = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos() as u64)
-            + WANT_FOR.as_nanos() as u64;
-        if rw
-            .write_all_at(&until.to_le_bytes(), WANT_NS as u64)
-            .is_ok()
-        {
+        if self.stamped.is_none_or(|t| t.elapsed() >= WANT_EVERY) && self.stamp(WANT_NS, WANT_FOR) {
             self.stamped = Some(Instant::now());
         }
     }
 
-    /// Whether simfb holds a newer present than the latest slot (it publishes it within 100 ms of being wanted).
-    fn held(map: &Mmap) -> bool {
-        // SAFETY: offset 56 of a page-aligned map is 8-byte aligned and inside the header.
+    /// Somebody looks at the phone without reading its frames: it goes on drawing as it does for a reader.
+    pub fn keep_drawing(&mut self) {
+        if self.open() {
+            self.stamp(DRAW_NS, WANT_FOR);
+        }
+    }
+
+    /// Writes the time `ahead` of now into one of the header's "until" fields.
+    fn stamp(&mut self, field: usize, ahead: Duration) -> bool {
+        let Some(map) = self.map.as_ref() else {
+            return false;
+        };
+        if Self::u32_at(map, 4) < WANT_VERSION {
+            return false;
+        }
+        if self.rw.is_none() {
+            self.rw = OpenOptions::new().write(true).open(&self.path).ok();
+        }
+        let until = now_ns() + ahead.as_nanos() as u64;
+        self.rw
+            .as_ref()
+            .is_some_and(|rw| rw.write_all_at(&until.to_le_bytes(), field as u64).is_ok())
+    }
+
+    /// Whether the newest frame is not the screen as it is, and another is on its way: simfb holds one back (it
+    /// publishes it within 100 ms of being wanted), or the drawing paused after this one was made (it goes on within
+    /// 10 ms of being wanted).
+    fn behind(&self) -> bool {
+        let Some(map) = self.map.as_ref() else {
+            return false;
+        };
+        let d = 64 + 32 * Self::u32_at(map, 40) as usize;
+        if Self::u64_at(map, HELD) != 0 || d + 32 > HEADER {
+            return true;
+        }
+        let stale = Self::u64_at(map, STALE_NS);
+        let made =
+            Self::u64_at(map, d + 8).saturating_sub(u64::from(Self::u32_at(map, d + 28)) * 1000);
+        // it went on a while ago, and nothing came: there was nothing new to draw
+        made <= stale && now_ns() < stale.saturating_add(CATCH_UP.as_nanos() as u64)
+    }
+
+    /// Waits for the frame that shows the screen as it is, when the newest does not.
+    fn catch_up(&mut self) {
+        let start = Instant::now();
+        loop {
+            let seq = self.seq();
+            let left = CATCH_UP.saturating_sub(start.elapsed());
+            if left.is_zero() || !self.behind() {
+                return;
+            }
+            self.wait(seq, left);
+        }
+    }
+
+    /// One of the header's 64-bit words, which simfb and the hook write whole.
+    fn u64_at(map: &Mmap, off: usize) -> u64 {
+        assert!(off % 8 == 0 && off + 8 <= HEADER);
+        // SAFETY: the map is page-aligned and at least a header long, and `off` is 8-byte aligned and inside the header.
         #[allow(unsafe_code)]
         unsafe {
-            (*(map.as_ptr().add(HELD) as *const AtomicU64)).load(Ordering::Acquire) != 0
+            (*(map.as_ptr().add(off) as *const AtomicU64)).load(Ordering::Acquire)
         }
     }
 
@@ -276,17 +333,14 @@ impl Ring {
         Self::seq_atomic(self.map.as_ref().unwrap()).load(Ordering::Acquire)
     }
 
-    /// The frames published so far, and whether simfb holds back a newer one: without asking for frames, which has simfb
+    /// The frames published so far, and whether a newer one is on its way: without asking for frames, which has simfb
     /// copy each one it draws.
     pub fn drawn(&mut self) -> (u64, bool) {
         if !self.open() {
             return (0, true); // not known
         }
         let map = self.map.as_ref().unwrap();
-        (
-            Self::seq_atomic(map).load(Ordering::Acquire),
-            Self::held(map),
-        )
+        (Self::seq_atomic(map).load(Ordering::Acquire), self.behind())
     }
 
     /// Blocks until the sequence differs from `seen` or `timeout` passes; returns the current sequence.
@@ -301,7 +355,7 @@ impl Ring {
         if cur != seen {
             return cur;
         }
-        // One stamp lasts three seconds: a longer wait is made in slices that renew it.
+        // One stamp lasts a second: a longer wait is made in slices that renew it.
         if timeout > WANT_FOR / 2 {
             let slice = WANT_FOR / 2;
             let cur = self.wait(seen, slice);
@@ -319,9 +373,9 @@ impl Ring {
         self.seq()
     }
 
-    /// How long ago the newest frame was published; zero while simfb holds a newer one back.
+    /// How long ago the newest frame was published; zero while a newer one is on its way.
     fn newest_age(&self) -> Duration {
-        let Some(map) = self.map.as_ref().filter(|m| !Self::held(m)) else {
+        let Some(map) = self.map.as_ref().filter(|_| !self.behind()) else {
             return Duration::ZERO;
         };
         let d = 64 + 32 * Self::u32_at(map, 40) as usize;
@@ -381,10 +435,7 @@ impl Ring {
     /// The screen before an action, for `settle` to compare with: frames are wanted from here on, and a present
     /// simfb held while no one read is let through first, so the mark is the screen as it is now.
     pub fn mark(&mut self) -> Option<Vec<u32>> {
-        let seq = self.seq();
-        if self.map.as_ref().is_some_and(Self::held) {
-            self.wait(seq, Duration::from_millis(250));
-        }
+        self.catch_up();
         self.sample().map(|(_, g)| g)
     }
 
@@ -543,13 +594,8 @@ impl Ring {
         if !self.open() {
             return None;
         }
-        self.want();
-        // A held present (a screen that changed while no one read) is published within 100 ms of being wanted.
-        let held_seq = Self::seq_atomic(self.map.as_ref().unwrap()).load(Ordering::Acquire);
-        if Self::held(self.map.as_ref().unwrap()) {
-            self.wait(held_seq, Duration::from_millis(250));
-        }
-        let map = self.map.as_ref().unwrap();
+        self.catch_up();
+        let map = self.map.as_ref()?;
         let slots = Self::u32_at(map, 8) as usize;
         let slot_bytes = Self::u32_at(map, 12) as usize;
         for _ in 0..4 {
@@ -590,6 +636,31 @@ impl Ring {
             }
         }
         None
+    }
+}
+
+/// Keeps a phone drawing for as long as it lives, though nobody reads the frames: a test's animations go as they would
+/// before a person's eyes.
+pub struct KeepDrawing(#[allow(dead_code)] mpsc::Sender<()>);
+
+impl KeepDrawing {
+    /// None when the phone has no ring to say so in.
+    pub fn on(dev: &Device) -> Option<Self> {
+        Some(Self::at(&dev.ring_path().ok()?))
+    }
+
+    fn at(path: &Path) -> Self {
+        let mut ring = Ring::new(path);
+        let (alive, gone) = mpsc::channel();
+        std::thread::spawn(move || {
+            loop {
+                ring.keep_drawing(); // opens it again each time: a phone that restarts has a new ring
+                if gone.recv_timeout(WANT_FOR / 3) != Err(mpsc::RecvTimeoutError::Timeout) {
+                    break;
+                }
+            }
+        });
+        Self(alive)
     }
 }
 
@@ -974,5 +1045,55 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         t.join().unwrap();
         assert!(s.quiet && !s.changed, "{s:?}");
+    }
+
+    #[test]
+    fn a_look_at_a_resting_screen_waits_for_the_next_frame() {
+        let mut fake = Fake::new("rest");
+        let file = OpenOptions::new().write(true).open(&fake.path).unwrap();
+        let stale = |ns: u64| file.write_all_at(&ns.to_le_bytes(), STALE_NS as u64);
+        let mut ring = Ring::new(&fake.path);
+        let mut look = || {
+            let start = Instant::now();
+            (ring.latest().unwrap().bgra[0], start.elapsed())
+        };
+        assert_eq!(look().0, 0);
+        stale(u64::MAX).unwrap(); // it rests
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                stale(now_ns()).unwrap(); // it goes on, and the first frame since comes
+                std::thread::sleep(Duration::from_millis(50));
+                fake.publish(9, 0);
+            });
+            assert_eq!(look().0, 9);
+        });
+        assert!(look().1 < CATCH_UP / 2, "this frame is new");
+        // another rest, and nothing new to draw after it: not waited for long, nor twice
+        stale(now_ns()).unwrap();
+        let (colour, took) = look();
+        assert!(colour == 9 && took > CATCH_UP / 2, "{took:?}");
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        assert!(look().1 < CATCH_UP / 2);
+    }
+
+    #[test]
+    fn a_test_run_keeps_the_phone_drawing() {
+        let fake = Fake::new("draw");
+        let field = |at: usize| {
+            let b = std::fs::read(&fake.path).unwrap();
+            u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+        };
+        let file = OpenOptions::new().write(true).open(&fake.path).unwrap();
+        file.write_all_at(&WANT_VERSION.to_le_bytes(), 4).unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let drawing = KeepDrawing::at(&fake.path);
+        std::thread::sleep(Duration::from_millis(1300));
+        let until = field(DRAW_NS);
+        assert!(until > (now + WANT_FOR).as_nanos() as u64, "stamped again");
+        assert_eq!(field(WANT_NS), 0, "simfb need not copy the frames");
+        drop(drawing);
+        std::thread::sleep(Duration::from_millis(1300));
+        assert!(field(DRAW_NS) - until < 1_000_000_000, "it ended");
     }
 }
