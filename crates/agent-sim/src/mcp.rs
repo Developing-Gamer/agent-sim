@@ -8,6 +8,7 @@
 use crate::ax;
 use crate::cmd;
 use crate::device::Device;
+use crate::last;
 use crate::ring::{Ring, Settle, Settled};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -377,30 +378,10 @@ impl Session {
 }
 
 /// Runs an action, waits for the screen to settle, and answers with the action's result and the screen it led to.
-fn act(
-    sess: &mut Session,
-    dev: &Device,
-    how: Settle,
-    action: impl FnOnce() -> Result<String>,
-) -> Result<Value> {
-    let mut ring = Ring::new(&dev.ring_path()?);
-    let debug = std::env::var_os("AGENT_SIM_DEBUG_SETTLE").is_some();
-    // when debugging, wait long for a first movement, to see how long apps take to answer
-    let how = if debug {
-        Settle {
-            react: Duration::from_secs(3),
-            ..how
-        }
-    } else {
-        how
-    };
-    let before = ring.mark();
+fn act(sess: &mut Session, dev: &Device, action: impl FnOnce() -> Result<String>) -> Result<Value> {
     let done = action()?;
-    let settled = ring.settle(before.as_deref(), how);
-    if debug {
-        eprintln!("settle: {settled:?} ({done})");
-    }
-    then_snapshot(sess, dev, done, Some(settled))
+    let settled = last::settle(dev);
+    then_snapshot(sess, dev, done, settled)
 }
 
 /// The result of an action, then the screen it led to.
@@ -691,7 +672,7 @@ fn call(sess: &mut Session, default_device: &str, name: &str, args: &Value) -> R
                 vec![s(args, "target")?.to_string()]
             };
             let hold = args.get("hold_ms").and_then(Value::as_u64).unwrap_or(80);
-            act(sess, &dev, Settle::ACTION, || cmd::tap(&dev, &target, hold))
+            act(sess, &dev, || cmd::tap(&dev, &target, hold))
         }
         "type" => {
             let keys = args.get("keys").and_then(Value::as_bool).unwrap_or(false);
@@ -702,13 +683,11 @@ fn call(sess: &mut Session, default_device: &str, name: &str, args: &Value) -> R
                         .get("replace")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                    act(sess, &dev, Settle::ACTION, || {
+                    act(sess, &dev, || {
                         cmd::fill(&dev, &cmd::target_words(into), &t, replace)
                     })
                 }
-                None => act(sess, &dev, Settle::ACTION, || {
-                    cmd::type_text(&dev, &t, keys)
-                }),
+                None => act(sess, &dev, || cmd::type_text(&dev, &t, keys)),
             }
         }
         "key" => {
@@ -721,7 +700,7 @@ fn call(sess: &mut Session, default_device: &str, name: &str, args: &Value) -> R
                 Some("up") => cmd::KeyAction::Up,
                 Some(other) => bail!("action must be press, down or up (got {other:?})"),
             };
-            act(sess, &dev, Settle::ACTION, || cmd::key(&dev, name, action))
+            act(sess, &dev, || cmd::key(&dev, name, action))
         }
         "wait" => {
             let secs = args
@@ -748,9 +727,7 @@ fn call(sess: &mut Session, default_device: &str, name: &str, args: &Value) -> R
         "scroll" => {
             let amount = args.get("amount").and_then(Value::as_f64).unwrap_or(1.0);
             let dir = s(args, "direction")?;
-            act(sess, &dev, Settle::ACTION, || {
-                cmd::scroll(&dev, dir, amount)
-            })
+            act(sess, &dev, || cmd::scroll(&dev, dir, amount))
         }
         "swipe" => {
             let ms = args.get("ms").and_then(Value::as_u64).unwrap_or(300);
@@ -758,9 +735,7 @@ fn call(sess: &mut Session, default_device: &str, name: &str, args: &Value) -> R
                 (f(args, "x1")?, f(args, "y1")?),
                 (f(args, "x2")?, f(args, "y2")?),
             );
-            act(sess, &dev, Settle::ACTION, || {
-                cmd::swipe(&dev, from, to, ms)
-            })
+            act(sess, &dev, || cmd::swipe(&dev, from, to, ms))
         }
         "pinch" => {
             let ms = args.get("ms").and_then(Value::as_u64).unwrap_or(500);
@@ -770,38 +745,34 @@ fn call(sess: &mut Session, default_device: &str, name: &str, args: &Value) -> R
                 f(args, "r1")?,
                 f(args, "r2")?,
             );
-            act(sess, &dev, Settle::ACTION, || {
-                cmd::pinch(&dev, cx, cy, r1, r2, ms)
-            })
+            act(sess, &dev, || cmd::pinch(&dev, cx, cy, r1, r2, ms))
         }
         "orientation" => match args.get("name").and_then(Value::as_str) {
-            Some(n) => act(sess, &dev, Settle::ACTION, || {
-                cmd::set_orientation(&dev, Some(n))
-            }),
+            Some(n) => act(sess, &dev, || cmd::set_orientation(&dev, Some(n))),
             None => text(cmd::set_orientation(&dev, None)?),
         },
         "rotate" => {
             let dir = s(args, "direction")?;
-            act(sess, &dev, Settle::ACTION, || cmd::rotate_device(&dev, dir))
+            act(sess, &dev, || cmd::rotate_device(&dev, dir))
         }
         "press" => {
             let button = s(args, "button")?;
             let ms = args.get("ms").and_then(Value::as_u64).unwrap_or(100);
-            act(sess, &dev, Settle::BUTTON, || cmd::press(&dev, button, ms))
+            act(sess, &dev, || cmd::press(&dev, button, ms))
         }
         "launch" => {
             let logs = args.get("logs").and_then(Value::as_bool).unwrap_or(false);
             let env = parse_env(args)?;
             let app_args = parse_string_list(args, "args")?;
             let bundle = s(args, "bundle_id")?;
-            act(sess, &dev, Settle::LOAD, || {
+            act(sess, &dev, || {
                 cmd::launch(&dev, bundle, logs, &env, &app_args)
             })
         }
         "terminate" => text(cmd::terminate(&dev, s(args, "bundle_id")?)?),
         "appearance" => {
             let mode = s(args, "mode")?;
-            act(sess, &dev, Settle::ACTION, || cmd::appearance(&dev, mode))
+            act(sess, &dev, || cmd::appearance(&dev, mode))
         }
         "status_bar" => text(cmd::status_bar(
             &dev,
@@ -856,7 +827,7 @@ fn call(sess: &mut Session, default_device: &str, name: &str, args: &Value) -> R
         )?),
         "open_url" => {
             let url = s(args, "url")?;
-            act(sess, &dev, Settle::LOAD, || cmd::open_url(&dev, url))
+            act(sess, &dev, || cmd::open_url(&dev, url))
         }
         "wait_for" => {
             let t = args.get("timeout").and_then(Value::as_f64).unwrap_or(20.0);

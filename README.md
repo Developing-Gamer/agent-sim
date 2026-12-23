@@ -92,6 +92,10 @@ agent-sim press home               # --ms 800 holds it
 agent-sim open https://example.com
 ```
 
+A command is back once the phone has its input. The next one that reads or touches the screen first waits until what
+that input set off is over, so `agent-sim tap "Sign in" && agent-sim snapshot` shows the screen the tap led to.
+Coordinates (`tap 201 320`, `swipe`, `pinch`) go out at once.
+
 `snapshot` reads the accessibility tree of the app in front, the web pages it shows, and SpringBoard, so system
 alerts, the home screen and the status bar are in it too. While a sheet or an alert is up, only it is listed (what is
 behind it cannot be tapped), and each element's point is where a tap activates it: a row with a switch is tapped on

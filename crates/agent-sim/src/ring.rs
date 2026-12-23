@@ -290,6 +290,21 @@ impl Ring {
         self.seq()
     }
 
+    /// How long ago the newest frame was published; zero while simfb holds a newer one back.
+    fn newest_age(&self) -> Duration {
+        let Some(map) = self.map.as_ref().filter(|m| !Self::held(m)) else {
+            return Duration::ZERO;
+        };
+        let d = 64 + 32 * Self::u32_at(map, 40) as usize;
+        if d + 32 > HEADER {
+            return Duration::ZERO;
+        }
+        let ns = u64::from_le_bytes(map[d + 8..d + 16].try_into().unwrap());
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH + Duration::from_nanos(ns))
+            .unwrap_or_default()
+    }
+
     /// A coarse grid of the newest frame (one pixel in `GRID` of each row and column), with its sequence: enough to
     /// tell a screen that moved from one that only blinked a cursor, at a hundredth of a frame copy.
     fn sample(&mut self) -> Option<(u64, Vec<u32>)> {
@@ -350,10 +365,19 @@ impl Ring {
     /// changes too little from one frame to the next, moves it once it has changed enough from where it was, and keeps
     /// it waiting while each frame still differs from the last.
     pub fn settle(&mut self, before: Option<&[u32]>, w: Settle) -> Settled {
-        let start = Instant::now();
+        self.settle_since(before, Instant::now(), w)
+    }
+
+    /// The same for an action that was over at `start`, a while ago: the times count from then.
+    pub fn settle_since(&mut self, before: Option<&[u32]>, start: Instant, w: Settle) -> Settled {
         let mut prev = self.sample();
         let mut changed = matches!((before, &prev), (Some(b), Some((_, p))) if moved(b, p));
-        let mut last_move = changed.then_some(start);
+        // it moved before this look at it, and not after its newest frame came
+        let mut last_move = changed.then(|| {
+            let now = Instant::now();
+            now.checked_sub(self.newest_age())
+                .map_or(now, |t| t.max(start))
+        });
         let mut first_move = None;
         // the screen as it was when it last moved, to add up changes too small to see from frame to frame
         let mut anchor = before
@@ -522,6 +546,8 @@ mod tests {
             let d = 64 + 32 * i;
             let mut desc = [0u8; 32];
             desc[..8].copy_from_slice(&self.seq.to_le_bytes());
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            desc[8..16].copy_from_slice(&(now.as_nanos() as u64).to_le_bytes());
             desc[16..20].copy_from_slice(&(W as u32).to_le_bytes());
             desc[20..24].copy_from_slice(&(H as u32).to_le_bytes());
             desc[24..28].copy_from_slice(&((W * 4) as u32).to_le_bytes());
@@ -628,6 +654,33 @@ mod tests {
         let _fake = t.join().unwrap();
         assert!(s.quiet && s.changed, "{s:?}");
         assert!(s.waited >= Duration::from_millis(800), "{:?}", s.waited);
+    }
+
+    #[test]
+    fn what_settled_since_the_action_is_not_waited_for_again() {
+        let mut fake = Fake::new("since");
+        let mut ring = Ring::new(&fake.path);
+        let before = ring.mark();
+        let done = Instant::now();
+        fake.publish(200, 0);
+        std::thread::sleep(Duration::from_millis(300));
+        // it has moved, and been still for longer than `quiet`
+        let look = Instant::now();
+        let s = ring.settle_since(before.as_deref(), done, QUICK);
+        assert!(s.quiet && s.changed, "{s:?}");
+        assert!(look.elapsed() < Duration::from_millis(100), "{s:?}");
+        // it has not moved for longer than `react`
+        let before = ring.mark();
+        let look = Instant::now();
+        let s = ring.settle_since(before.as_deref(), done, QUICK);
+        assert!(s.quiet && !s.changed, "{s:?}");
+        assert!(look.elapsed() < Duration::from_millis(100), "{s:?}");
+        // it moved a moment ago: what is left of `quiet`
+        fake.publish(40, 0);
+        let look = Instant::now();
+        let s = ring.settle_since(before.as_deref(), done, QUICK);
+        assert!(s.quiet && s.changed, "{s:?}");
+        assert!(look.elapsed() >= Duration::from_millis(120), "{s:?}");
     }
 
     #[test]
