@@ -16,6 +16,7 @@ mod mac;
 mod mcp;
 mod mp4;
 mod phone;
+mod reinstall;
 mod ring;
 mod rpc;
 mod runtime;

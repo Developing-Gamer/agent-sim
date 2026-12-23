@@ -15,6 +15,15 @@ pub struct App {
     pub bundle_id: String,
 }
 
+/// The .app to install as it was given: a folder of the user's, or one unpacked from an archive (`ours`, which may be
+/// changed where it is).
+pub struct Source {
+    pub app: PathBuf,
+    pub bundle_id: String,
+    pub executable: String,
+    ours: bool,
+}
+
 const LC_BUILD_VERSION: u32 = 0x32;
 const LC_VERSION_MIN_IPHONEOS: u32 = 0x25;
 const LC_ENCRYPTION_INFO_64: u32 = 0x2c;
@@ -170,21 +179,24 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn bundle_id(app: &Path) -> Result<String> {
-    let v = plist::Value::from_file(app.join("Info.plist"))
-        .with_context(|| format!("reading {}/Info.plist", app.display()))?;
-    v.as_dictionary()
-        .and_then(|d| d.get("CFBundleIdentifier"))
-        .and_then(|s| s.as_string())
-        .map(str::to_string)
-        .context("Info.plist has no CFBundleIdentifier")
+fn info(app: &Path) -> Result<plist::Value> {
+    plist::Value::from_file(app.join("Info.plist"))
+        .with_context(|| format!("reading {}/Info.plist", app.display()))
 }
 
-/// Info.plist (of the app and of each extension) names the simulator as its platform.
-fn retag_plist(path: &Path) -> Result<()> {
-    let mut v = plist::Value::from_file(path)?;
+fn text(info: &plist::Value, key: &str) -> Option<String> {
+    let v = info.as_dictionary()?.get(key)?;
+    v.as_string().map(str::to_string)
+}
+
+pub fn bundle_id(app: &Path) -> Result<String> {
+    text(&info(app)?, "CFBundleIdentifier").context("Info.plist has no CFBundleIdentifier")
+}
+
+/// Info.plist (of the app and of each extension) names the simulator as its platform. Whether it had to change.
+fn retag_plist(v: &mut plist::Value) -> bool {
     let Some(d) = v.as_dictionary_mut() else {
-        return Ok(());
+        return false;
     };
     let mut changed = false;
     if let Some(plist::Value::Array(a)) = d.get_mut("CFBundleSupportedPlatforms")
@@ -197,10 +209,7 @@ fn retag_plist(path: &Path) -> Result<()> {
         d.insert("DTPlatformName".into(), "iphonesimulator".into());
         changed = true;
     }
-    if changed {
-        v.to_file_xml(path)?;
-    }
-    Ok(())
+    changed
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -337,9 +346,9 @@ pub(crate) fn find_app(dir: &Path) -> Result<PathBuf> {
     }
 }
 
-/// Makes an .app the simulator runs from `path`: an .app directory, an .ipa, an archive holding an .app (.tar.gz, .tgz,
-/// .tar or .zip, as EAS Build and CI artifacts come), or an http(s) URL of any of those.
-pub fn prepare(path: &Path) -> Result<App> {
+/// Opens what `install` was given: an .app directory, an .ipa, an archive holding an .app (.tar.gz, .tgz, .tar or .zip,
+/// as EAS Build and CI artifacts come), or an http(s) URL of any of those.
+pub fn open(path: &Path) -> Result<Source> {
     let downloaded;
     let path = match path.to_str().filter(|s| is_url(s)) {
         Some(url) => {
@@ -350,20 +359,11 @@ pub fn prepare(path: &Path) -> Result<App> {
     };
     let path =
         std::fs::canonicalize(path).with_context(|| format!("{} not found", path.display()))?;
-    let app = if path.is_dir() {
+    let (app, ours) = if path.is_dir() {
         if path.extension().is_none_or(|e| e != "app") {
             bail!("install takes an .app folder, an .ipa, an archive holding an .app, or a URL");
         }
-        // retag a copy, so a device .app the user points at is left as it was
-        let work = crate::phone::home()?.join("installs");
-        std::fs::create_dir_all(&work)?;
-        let dst = work.join(path.file_name().unwrap());
-        let _ = std::fs::remove_dir_all(&dst);
-        let ok = Command::new("cp").arg("-a").arg(&path).arg(&dst).status()?;
-        if !ok.success() {
-            bail!("copying {}", path.display());
-        }
-        dst
+        (path, false)
     } else {
         let kind = archive_kind(&path)?;
         let work = crate::phone::home()?
@@ -372,52 +372,180 @@ pub fn prepare(path: &Path) -> Result<App> {
         let _ = std::fs::remove_dir_all(&work);
         std::fs::create_dir_all(&work)?;
         unpack(&path, kind, &work)?;
-        find_app(&work).with_context(|| format!("installing {}", path.display()))?
+        let app = find_app(&work).with_context(|| format!("installing {}", path.display()))?;
+        (app, true)
     };
-    let mut files = Vec::new();
-    walk(&app, &mut files)?;
-    let mut retagged = 0;
-    let mut thinned = 0;
-    for f in &files {
-        if f.file_name().is_some_and(|n| n == "Info.plist") {
-            retag_plist(f).with_context(|| format!("updating {}", f.display()))?;
-            continue;
-        }
-        let Ok(meta) = std::fs::metadata(f) else {
-            continue;
-        };
-        if meta.len() < 32 {
-            continue;
-        }
-        let mut b = std::fs::read(f)?;
-        let name = f.strip_prefix(&app).unwrap_or(f).display().to_string();
-        let did_thin = thin_arm64(&mut b, &name)?;
-        let did_retag = retag(&mut b, &name)? == Retag::Retagged;
-        if did_thin || did_retag {
-            std::fs::write(f, &b)?;
-            if did_thin {
-                thinned += 1;
-            }
-            if did_retag {
-                retagged += 1;
-            }
-        }
-    }
-    match (retagged, thinned) {
-        (r, 0) if r > 0 => eprintln!("prepared a device build for the simulator ({r} binaries)"),
-        (r, t) if r > 0 => {
-            eprintln!(
-                "prepared a device build for the simulator ({r} binaries, {t} thinned to arm64)"
-            )
-        }
-        (0, t) if t > 0 => eprintln!("thinned universal build to arm64 ({t} binaries)"),
-        _ => {}
-    }
-    let bundle_id = bundle_id(&app)?;
-    Ok(App {
-        path: app,
-        bundle_id,
+    let info = info(&app)?;
+    Ok(Source {
+        bundle_id: text(&info, "CFBundleIdentifier")
+            .context("Info.plist has no CFBundleIdentifier")?,
+        executable: text(&info, "CFBundleExecutable").unwrap_or_default(),
+        app,
+        ours,
     })
+}
+
+/// A file of an app as the simulator needs it: arm64 only, and built for the simulator.
+struct Converted {
+    bytes: Vec<u8>,
+    thinned: bool,
+    retagged: bool,
+}
+
+/// Reads the file `rel` of the app `app` and converts it.
+fn convert(app: &Path, rel: &Path) -> Result<Converted> {
+    let file = app.join(rel);
+    let name = rel.display().to_string();
+    let mut bytes = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
+    let (mut thinned, mut retagged) = (false, false);
+    if rel.file_name().is_some_and(|n| n == "Info.plist") {
+        let mut v = plist::Value::from_reader(std::io::Cursor::new(&bytes))
+            .with_context(|| format!("reading {}", file.display()))?;
+        if retag_plist(&mut v) {
+            bytes.clear();
+            v.to_writer_xml(&mut bytes)?;
+            retagged = true;
+        }
+    } else if bytes.len() >= 32 {
+        thinned = thin_arm64(&mut bytes, &name)?;
+        retagged = retag(&mut bytes, &name)? == Retag::Retagged;
+    }
+    Ok(Converted {
+        bytes,
+        thinned,
+        retagged,
+    })
+}
+
+impl Source {
+    /// The app the simulator runs, for x86Sim to install. The user's folder is left as it was: a copy is converted.
+    pub fn prepare(self) -> Result<App> {
+        let app = if self.ours {
+            self.app
+        } else {
+            let work = crate::phone::home()?.join("installs");
+            std::fs::create_dir_all(&work)?;
+            let dst = std::fs::canonicalize(work)?.join(self.app.file_name().unwrap());
+            // (the copy itself may be what the user points at, with a new JavaScript bundle put into it)
+            if dst != self.app {
+                let _ = std::fs::remove_dir_all(&dst);
+                let ok = Command::new("cp")
+                    .arg("-a")
+                    .arg(&self.app)
+                    .arg(&dst)
+                    .status()?;
+                if !ok.success() {
+                    bail!("copying {}", self.app.display());
+                }
+            }
+            dst
+        };
+        let mut files = Vec::new();
+        walk(&app, &mut files)?;
+        let (mut retagged, mut thinned) = (0, 0);
+        for f in &files {
+            let rel = f.strip_prefix(&app).unwrap_or(f);
+            let c = convert(&app, rel)?;
+            if c.thinned || c.retagged {
+                std::fs::write(f, &c.bytes)?;
+            }
+            thinned += usize::from(c.thinned);
+            retagged +=
+                usize::from(c.retagged && rel.file_name().is_some_and(|n| n != "Info.plist"));
+        }
+        match (retagged, thinned) {
+            (r, 0) if r > 0 => {
+                eprintln!("prepared a device build for the simulator ({r} binaries)")
+            }
+            (r, t) if r > 0 => {
+                eprintln!(
+                    "prepared a device build for the simulator ({r} binaries, {t} thinned to arm64)"
+                )
+            }
+            (0, t) if t > 0 => eprintln!("thinned universal build to arm64 ({t} binaries)"),
+            _ => {}
+        }
+        Ok(App {
+            path: app,
+            bundle_id: self.bundle_id,
+        })
+    }
+
+    /// The file `rel` of the app as the simulator needs it.
+    pub fn read(&self, rel: &Path) -> Result<Vec<u8>> {
+        Ok(convert(&self.app, rel)?.bytes)
+    }
+
+    /// What the app's Info.plist calls its icons and launch screens: the names their files start with.
+    pub fn names_ios_reads(&self) -> Result<Vec<String>> {
+        fn strings(v: &plist::Value, out: &mut Vec<String>) {
+            match v {
+                plist::Value::String(s) if !s.is_empty() => out.push(s.clone()),
+                plist::Value::Array(a) => a.iter().for_each(|v| strings(v, out)),
+                plist::Value::Dictionary(d) => d.values().for_each(|v| strings(v, out)),
+                _ => {}
+            }
+        }
+        let info = info(&self.app)?;
+        let mut out = Vec::new();
+        for (key, v) in info.as_dictionary().into_iter().flatten() {
+            if key.starts_with("CFBundleIcon") || key.starts_with("UILaunch") {
+                strings(v, &mut out);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The entitlements a program was signed with, as they stand in it: a simulator build has them in two sections of its
+/// own, any build in its signature. Empty for a file that is no program or has none.
+pub fn entitlements(b: &[u8]) -> Vec<&[u8]> {
+    const LC_SEGMENT_64: u32 = 0x19;
+    const LC_CODE_SIGNATURE: u32 = 0x1d;
+    const SUPERBLOB: u32 = 0xFADE_0CC0;
+    let mut out = Vec::new();
+    if u32le(b, 0) != Some(0xFEED_FACF) {
+        return out;
+    }
+    let mut off = 32;
+    for _ in 0..u32le(b, 16).unwrap_or(0) {
+        let (Some(cmd), Some(size)) = (u32le(b, off), u32le(b, off + 4)) else {
+            break;
+        };
+        if cmd == LC_SEGMENT_64 {
+            for i in 0..u32le(b, off + 64).unwrap_or(0) as usize {
+                let sect = off + 72 + i * 80;
+                let Some(name) = b.get(sect..sect + 16) else {
+                    break;
+                };
+                if name.starts_with(b"__entitlements\0") || name.starts_with(b"__ents_der\0") {
+                    let len = b
+                        .get(sect + 40..sect + 48)
+                        .map(|x| u64::from_le_bytes(x.try_into().expect("eight bytes")) as usize);
+                    let at = u32le(b, sect + 48).unwrap_or(0) as usize;
+                    out.extend(len.and_then(|n| b.get(at..at.checked_add(n)?)));
+                }
+            }
+        } else if cmd == LC_CODE_SIGNATURE {
+            let sig = u32le(b, off + 8).unwrap_or(0) as usize;
+            if u32be(b, sig) == Some(SUPERBLOB) {
+                for i in 0..u32be(b, sig + 8).unwrap_or(0).min(64) as usize {
+                    // 5 and 7: the entitlements as a property list and as DER
+                    if !matches!(u32be(b, sig + 12 + i * 8), Some(5 | 7)) {
+                        continue;
+                    }
+                    let at = sig + u32be(b, sig + 16 + i * 8).unwrap_or(0) as usize;
+                    let len = u32be(b, at + 4).unwrap_or(0) as usize;
+                    out.extend(b.get(at..at.saturating_add(len)));
+                }
+            }
+        }
+        if size < 8 {
+            break;
+        }
+        off += size as usize;
+    }
+    out
 }
 
 /// Has the phone install a prepared app. Its installer reads the app from a folder in the phone's data directory and
