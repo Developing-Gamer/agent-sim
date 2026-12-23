@@ -136,7 +136,9 @@ impl Phones for Own {
                 continue;
             }
             // (Device::find would wake a paused phone)
-            let dev = Device { dir: e.path() };
+            let Ok(dev) = Device::peek(name) else {
+                continue;
+            };
             let Ok(env) = phone::sim_env(&dev) else {
                 continue;
             };

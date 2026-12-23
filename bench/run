@@ -16,6 +16,7 @@ waits until the machine is quiet, then measures with x86Sim's tests/perf.py:
 Prints a summary and writes everything as JSON.
 """
 import argparse
+import fcntl
 import json
 import os
 import platform
@@ -83,6 +84,11 @@ class Phone:
         self.env = dict(os.environ, XDG_RUNTIME_DIR=f"/run/user/{uid}",
                         DBUS_SESSION_BUS_ADDRESS=f"unix:path=/run/user/{uid}/bus",
                         X86SIM_DEVICE=self.dir, SIMFB_RING_LINUX=self.ring, **extra_env)
+        # at rest is not paused: the phone counts as in use until this ends (crates/agent-sim/src/device.rs, Lease)
+        os.makedirs(f"/run/user/{uid}/agent-sim", exist_ok=True)
+        self.lease = open(f"/run/user/{uid}/agent-sim/{device}.use", "a")
+        fcntl.flock(self.lease, fcntl.LOCK_SH)
+        self.phone("thaw")
 
     def phone(self, action):
         code, out = sh([PHONE, action, self.device], env=self.env)

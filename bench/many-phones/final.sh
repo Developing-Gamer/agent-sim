@@ -2,7 +2,7 @@
 # final.sh before|after N ANIM TAG: boot N phones with the old defaults (before) or this branch (after, through
 # pool.sh), warm once, then three measured runs with ANIM phones animating
 mode=$1; n=$2; anim=$3; tag=$4
-export PATH=$PATH:~/.local/bin X86SIM_VERSION=0.8.1 AGENT_SIM_SERVICES=min LP_NUM_THREADS=2; umask 022
+export PATH=$PATH:~/.local/bin X86SIM_VERSION=0.8.1 AGENT_SIM_SERVICES=min LP_NUM_THREADS=2 AGENT_SIM_PAUSE_AFTER=0; umask 022
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 SC=$HERE/../../scripts
 pkill -f "[b]ot.py"; $SC/pool.sh down >/dev/null 2>&1

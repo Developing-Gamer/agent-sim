@@ -41,6 +41,20 @@ x86Sim are reported there with the evidence below.
 
 ## Open
 
+### An app's timers are late on a phone nobody uses
+
+A phone nobody has used for a minute is paused (README, "A phone nobody uses"), and while it is, nothing in it runs: a
+countdown, a poll every few minutes, a local notification or an alarm waits for the next command, and then all that ran
+out fires at once. It is what a locked phone does to an app in front, except that on a real phone the system itself still
+rings an alarm or shows a notification on time. A server that expects an answer to its pings may end the connection
+meanwhile; the app sees that when the phone wakes. `AGENT_SIM_PAUSE_AFTER=0 agent-sim up` keeps the phone awake;
+`agent-sim wait` does for as long as it waits.
+
+What decides that nobody uses the phone does not see everything. An app that talks over UDP (QUIC, a call) without using
+a fifth of a core counts as idle. The other way round, an app that never stops drawing (a game) keeps the phone awake,
+and so does a web page that has played a sound, until it is closed: its CPU time or its open audio stream looks like an
+app at work.
+
 ### Running two x86Sim versions side by side
 
 x86Sim keeps its shared symlinks (`cli`, `host`, `darling-prefix`...) in its data directory pointing at the version that

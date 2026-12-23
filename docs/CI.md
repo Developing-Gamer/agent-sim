@@ -40,6 +40,11 @@ FLAKY  AppUITests/FeedTests/testRefresh: failed 1 time, then passed
 Phones run as systemd user services, so the job needs a real machine or VM: a self-hosted runner, a GitLab shell or
 `machine` runner, a CircleCI `machine` executor. A Docker container without systemd does not work.
 
+A booted phone that nobody has used for a minute is paused and uses no CPU, so phones booted early cost the build steps
+nothing; the next command wakes them. `agent-sim test`, `record`, a viewer of `serve` and a test driver that talks to an
+app keep their phone awake. A step that waits for something an app does by itself uses `agent-sim wait` instead of
+`sleep`, or boots the phones with `AGENT_SIM_PAUSE_AFTER=0` in the environment, which never pauses them.
+
 GitHub's standard hosted Linux runner (4 vCPUs, 16 GB of memory) has the CPU and memory for one phone, but its
 documented disk (14 GB) is too small for the runtime; `data-dir: /mnt` points x86Sim at the larger temporary disk most
 hosted images have. That has not been tried yet. A larger runner (8 vCPUs, 32 GB) or a self-hosted one is the
