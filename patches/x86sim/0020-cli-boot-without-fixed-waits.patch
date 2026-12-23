@@ -1,0 +1,177 @@
+The boot script no longer waits for fixed times, and does each step once
+
+x86Sim's boot-a64.sh, boot-inner.sh and prefix-launchers.sh (GPL-3.0-or-later) took about four seconds before the first
+program of the phone ran, and went on using CPU beside it:
+
+- One second of sleep before the container starts is a wait for what it was there for: the sockets of the sound and DNS
+  helpers, there within a tenth of a second. x86Sim's boot does the same since it is a program (v0.13.1,
+  tools/launcher/core/src/boot/mod.rs).
+- The shell that starts the phone's launchd also makes the time zone link. A `darling shell` of its own did, before it,
+  for a second. x86Sim's newer boot does the same.
+- Looking for what is left of the last boot reads each process's name without starting a program for it. It ran `cat`,
+  `tr` and `grep` for every process of the machine, several times per boot.
+- A stop (A64_STOP_ONLY=1) skips the job list and the phone's files and preferences, which only a boot needs.
+- Without a scope (X86SIM_IO_MAX=0, as agent-sim runs its phones) nothing has to be moved into it. Every 3 s for a
+  minute and a half, that read the environment of every process of the machine.
+
+--- a/cli/libexec/arm64/boot-a64.sh
++++ b/cli/libexec/arm64/boot-a64.sh
+@@ -81,10 +81,11 @@ rm -rf "$D"/data/var/log/*.log
+ # RAM 14: socket paths compare resolved (realpath): a phone booted through another root naming the same state dir (a
+ # worktree's mirror of symlinks) had a textually different path, was not counted, and its mtlvk was stopped under it.
+ a64_mtlvk_users() {
+-	local want n=0 p v
++	local want n=0 p v c
+ 	want=$(realpath -m "$1" 2>/dev/null || echo "$1")
+ 	for p in /proc/[0-9]*; do
+-		case "$(cat "$p/comm" 2>/dev/null)" in
++		{ read -r c < "$p/comm"; } 2>/dev/null || continue
++		case $c in
+ 		darlingserver)
+ 			tr '\0' ' ' < "$p/cmdline" 2>/dev/null | grep -q "darlingserver $DPREFIX " && continue
+ 			v=$(tr '\0' '\n' 2>/dev/null < "$p/environ" | sed -n 's/^X86SIM_MTLVK_SOCKET=//p' | head -1)
+@@ -182,7 +183,7 @@ if [ -n "$X86SIM_METAL" ] && [ "$X86SIM_METAL" != 0 ] && [ -z "${A64_MTLVK_SOCKE
+ 		# or a re-boot of this phone SIGTERMed the mtlvk that other phones had started sharing (their apps then got no
+ 		# MTLDevice until rebooted)
+ 		(setsid "$MTLVK_BIN" "$M.sock" > "$M.log" 2>&1 < /dev/null & echo $! > "$M.pid")
+-		for i in $(seq 1 50); do [ -S "$M.sock" ] && break; sleep 0.1; done
++		for i in $(seq 1 250); do [ -S "$M.sock" ] && break; sleep 0.02; done
+ 	fi
+ 	mpid=$(cat "$M.pid" 2>/dev/null || true)
+ 	if [ -S "$M.sock" ] && [ -n "$mpid" ] && [ -d "/proc/$mpid" ]; then
+@@ -562,6 +563,9 @@ case $A64_PLATFORM in
+ 	xros) UI=$XR_UI; UI_SLIM=$XR_UI_SLIM; FULLUI=; OUR_JOBS="$MM_JOB com.x86sim.openurl=host/openurl/$A64_HOSTDIR/openurl
+ 		com.x86sim.fpsim2host=host/fpsim2host/$A64_HOSTDIR/fpsim2host|mach:com.apple.FileProvider.sim2host $NI_JOB $FSE_JOB" ;;
+ esac
++# a stop (A64_STOP_ONLY) needs none of what follows up to the stop itself: the job list, the device's files and
++# preferences are a boot's
++if [ "${A64_STOP_ONLY:-0}" != 1 ]; then
+ case "${A64_JOBS:-std}" in
+ 	min) JOBS="$MIN $OUR_JOBS" ;;
+ 	slim) JOBS="$MIN $UI_SLIM $OUR_JOBS" ;;
+@@ -831,6 +835,7 @@ else
+ fi
+ ENVS=$(sed 's/^/"/; s/$/"/' "$D/sim.env" | tr '\n' ' ')
+ ENVS="$ENVS ${A64_ENV:-}"   # A64_ENV: extra K=V for launchd_sim (e.g. X86SIM_A64_TRACE=1)
++fi
+ # stop only this prefix's container. Its launchers (darling shell, and the `timeout` that holds the mDNSResponder
+ # link) are found by their command line (this device's path, this state dir, or tests/arm64/run.sh's a64home in this
+ # prefix: prefix-launchers.sh), so the x86_64 container's and the AOT builders' are never touched. Then darling shutdown, then a sweep of what it misses: darling shutdown
+@@ -840,10 +845,11 @@ ENVS="$ENVS ${A64_ENV:-}"   # A64_ENV: extra K=V for launchd_sim (e.g. X86SIM_A6
+ # All of these run as the user: plain kill works where sudo is not available.
+ # A namespace init is this prefix's when its mount table has the prefix overlay mounted at exactly $DPREFIX.
+ prefix_procs() {
+-	local d p
++	local d p c
+ 	for d in /proc/[0-9]*; do
+ 		p=${d#/proc/}
+-		case "$(cat "$d/comm" 2>/dev/null)" in
++		{ read -r c < "$d/comm"; } 2>/dev/null || continue   # no fork: this runs for every process of the machine
++		case $c in
+ 		darlingserver)
+ 			tr '\0' ' ' < "$d/cmdline" 2>/dev/null | grep -q "^darlingserver $DPREFIX " && echo "$p" ;;
+ 		mldr)  # Darling processes run under mldr: launchd is comm mldr
+@@ -854,7 +860,7 @@ prefix_procs() {
+ }
+ . "$X/cli/libexec/arm64/prefix-launchers.sh"
+ stop_prefix() {
+-	local pids d p i left
++	local pids d p i left n
+ 	pids=$(prefix_launchers "$X86SIM_DARLING" "$D" "$ST" "$DPREFIX" | tr '\n' ' ')
+ 	if [ -n "${pids// }" ]; then
+ 		kill -9 $pids 2>/dev/null
+@@ -866,7 +872,7 @@ stop_prefix() {
+ 	for d in /proc/[0-9]*; do
+ 		p=${d#/proc/}
+ 		[ "$p" = $$ ] && continue
+-		[ "$(cat "$d/comm" 2>/dev/null)" = boot-a64.sh ] || continue
++		{ read -r n < "$d/comm"; } 2>/dev/null && [ "$n" = boot-a64.sh ] || continue
+ 		tr '\0' '\n' 2>/dev/null < "$d/environ" | grep -qxF "A64_DEVICE=$D" || continue
+ 		tr '\0' '\n' 2>/dev/null < "$d/environ" | grep -qx 'A64_STOP_ONLY=1' && continue
+ 		# its children but an mtlvk (one an older boot-a64.sh started as its child): other phones may render through it,
+@@ -1094,7 +1100,6 @@ if [ "${X86SIM_JETSAM:-1}" != 0 ]; then
+ 	setsid python3 "$X/cli/libexec/jetsam.py" > "$ST/jetsam.log" 2>&1 < /dev/null &
+ 	echo $! > "$ST/jetsam.pid"
+ fi
+-sleep 1
+ 
+ # Host zone name (no darling yet). The TZ link itself must run *inside* limited.sh so it does not birth
+ # darlingserver in the caller's cgroup (that was the Stage 2/3 escape: only timeout+darling stayed under MemoryMax).
+@@ -1155,8 +1160,13 @@ fi
+ # starts when missing, empty, or already a symlink (preserving any existing non-empty library in an older prefix).
+ mkdir -p "$D/data/Media"
+ MEDIA_LINK='mkdir -p /var/mobile; if [ -L /var/mobile/Media ]; then rm -f /var/mobile/Media; elif [ -d /var/mobile/Media ] && [ -z "$(ls -A /var/mobile/Media 2>/dev/null)" ]; then rmdir /var/mobile/Media; fi; [ -e /var/mobile/Media ] || ln -s "/Volumes/SystemRoot'"$D"'/data/Media" /var/mobile/Media;'
++# the time zone link, by the shell that starts launchd_sim (boot-inner.sh used a `darling shell` of its own for it)
++TZ_LINK=
++if [ -n "$TZNAME" ] && [ -f "/usr/share/zoneinfo/$TZNAME" ]; then
++	TZ_LINK="ln -sf '/usr/share/zoneinfo/$TZNAME' /private/etc/localtime;"
++fi
+ cat > "$CMDFILE" <<CMDEOF
+-$MEDIA_LINK $MDNS_LINK $BDONE exec "$H" /usr/bin/env $ENVS "$R/sbin/launchd_sim" "/Volumes/SystemRoot$D/data/var/run/launchd_bootstrap.plist"
++$TZ_LINK $MEDIA_LINK $MDNS_LINK $BDONE exec "$H" /usr/bin/env $ENVS "$R/sbin/launchd_sim" "/Volumes/SystemRoot$D/data/var/run/launchd_bootstrap.plist"
+ CMDEOF
+ 
+ # Speed 14: fixed placement of non-cache Mach-Os (libarm64jit; mkplacement.py): the jitcache dir gets the committed
+@@ -1172,6 +1182,12 @@ if [ "${A64_PREFETCH:-1}" != 0 ] && [ "${A64_PREFETCH_EARLY_CAPPED:-0}" != 1 ] &
+ 	(python3 -I "$X/cli/libexec/arm64/prefetch.py" read "$ST/prefetch.early" > "$ST/prefetch-read.log" 2>&1 &)
+ 	PF_INNER="$ST/prefetch.hot"
+ fi
++# the helpers' sockets before the first guest looks for them (they come within a tenth of a second; a fixed second was
++# waited for them)
++for _ in $(seq 50); do
++	[ -S "$ST/simaudio.sock" ] && { [ "${X86SIM_MDNS:-1}" = 0 ] || [ -S "$ST/mDNSResponder" ]; } && break
++	sleep 0.02
++done
+ # The container at the highest OOM score (oom_score_adj 1000, inherited by darlingserver and every guest; a process may
+ # raise its own): in a host-wide OOM the kernel takes a guest process (an app, a daemon its launchd restarts), not the
+ # shared mtlvk (this script's score). On 2026-11-15 a host-wide OOM during parallel boots killed the iphone-duo's mtlvk
+@@ -1181,7 +1197,6 @@ fi
+ cli/libexec/limited.sh env \
+ 	DPREFIX="$DPREFIX" \
+ 	X86SIM_DARLING="$X86SIM_DARLING" \
+-	A64_TZNAME="$TZNAME" \
+ 	A64_TIMEOUT="$A64_TIMEOUT" \
+ 	A64_CMDFILE="$CMDFILE" \
+ 	A64_PREFETCH_HOT="$([ "${A64_PREFETCH:-1}" != 0 ] && echo "$PF_INNER")" \
+@@ -1202,7 +1217,7 @@ if [ -n "$X86SIM_METAL" ] && [ "$X86SIM_METAL" != 0 ] && [ "${A64_MTLVK_WATCH:-1
+ 	 ds=
+ 	 for _ in $(seq 180); do
+ 		for p in /proc/[0-9]*; do
+-			[ "$(cat "$p/comm" 2>/dev/null)" = darlingserver ] || continue
++			{ read -r c < "$p/comm"; } 2>/dev/null && [ "$c" = darlingserver ] || continue
+ 			tr '\0' ' ' < "$p/cmdline" 2>/dev/null | grep -q "^darlingserver $DPREFIX " && { ds=${p#/proc/}; break; }
+ 		done
+ 		[ -n "$ds" ] && break; sleep 1
+--- a/cli/libexec/arm64/boot-inner.sh
++++ b/cli/libexec/arm64/boot-inner.sh
+@@ -35,6 +35,9 @@ PHONE_UDID=$(grep -o 'SIMULATOR_UDID=[0-9A-Fa-f-]*' "$A64_CMDFILE" 2>/dev/null |
+ if [ -n "$A64_TZNAME" ] && [ -f "/usr/share/zoneinfo/$A64_TZNAME" ]; then
+ 	timeout 30 "$X86SIM_DARLING" shell ln -sf "/usr/share/zoneinfo/$A64_TZNAME" /private/etc/localtime < /dev/null > /dev/null 2>&1 || true
+ fi
++# Without a scope (X86SIM_IO_MAX=0: limited.sh ran this as it is) there is no cap to count the guests against. Each pass
++# reads every process of the machine, and took back what a caller runs in a cgroup of its own.
++if [ "${X86SIM_IO_MAX:-40M}" != 0 ]; then
+ join_prefix_cgroup
+ (
+ 	for _ in $(seq 1 30); do
+@@ -45,4 +48,5 @@ join_prefix_cgroup
+ 		join_prefix_cgroup
+ 	done
+ ) &
++fi
+ exec timeout "$A64_TIMEOUT" "$X86SIM_DARLING" shell sh -c "$(cat "$A64_CMDFILE")" < /dev/null
+--- a/cli/libexec/arm64/prefix-launchers.sh
++++ b/cli/libexec/arm64/prefix-launchers.sh
+@@ -8,9 +8,10 @@
+ # environment cannot be read (a setuid one) is matched as before.
+ prefix_launchers() {
+ 	local darling=$1 dev=$2 st=$3 prefix=$4 d p cmd dp
+-	for d in /proc/[0-9]*; do
++	# one grep over every command line first (a few forks per process of the machine took seconds on a busy one)
++	for d in $(grep -lszxF -e "$darling" /proc/[0-9]*/cmdline 2>/dev/null); do
++		d=${d%/cmdline}
+ 		p=${d#/proc/}
+-		[ -r "$d/cmdline" ] || continue
+ 		cmd=$(tr '\0' '\n' < "$d/cmdline" 2>/dev/null)
+ 		printf '%s\n' "$cmd" | grep -qxF "$darling" || continue
+ 		if printf '%s\n' "$cmd" | grep -q -e "$dev/" -e "$st/"; then

@@ -62,6 +62,7 @@ DIR=$DATA/var/device-a64-$DEVICE
 RINGS=$CACHE/rings
 RING=$RINGS/x86sim-a64-$DEVICE-simfb.ring
 UNIT=agent-sim-phone-$DEVICE
+READY=$(dirname "$SELF")/phone-ready.py
 . "$(dirname "$SELF")/prefix-fs.sh"
 
 [ -x "$X" ] || { echo "phone.sh: x86Sim is not installed; run scripts/setup-vm.sh" >&2; exit 1; }
@@ -103,13 +104,19 @@ thaw_phone() {
 }
 
 stop_phone() {
+	# whether anything of the phone is left to stop: its unit, or Darling's server
+	local left=1
+	[ "$(systemctl --user show -p ActiveState --value "$UNIT" 2>/dev/null)" != inactive ] || server_up || left=0
 	# a paused phone's processes could not take the stop signal
 	thaw_phone
 	# a restart by the watchdog itself (AGENT_SIM_IN_WATCH) keeps the watchdog running
 	[ -n "${AGENT_SIM_IN_WATCH:-}" ] || systemctl --user stop "$WATCH_UNIT" 2>/dev/null || true
 	systemctl --user reset-failed "$WATCH_UNIT" 2>/dev/null || true
 	systemctl --user stop "$UNIT" 2>/dev/null || true
-	"$X" shell -c "A64_DEVICE=$DIR A64_STOP_ONLY=1 cli/libexec/arm64/boot-a64.sh" >/dev/null 2>&1 || true
+	# x86Sim's stop ends what outlives the unit; the boot script does the same before it starts a phone. It looks at
+	# every process of the machine (over a second), so not when nothing of the phone runs.
+	[ "$left" = 0 ] ||
+		"$X" shell -c "A64_DEVICE=$DIR A64_STOP_ONLY=1 cli/libexec/arm64/boot-a64.sh" >/dev/null 2>&1 || true
 	# Darling's system mode leaves root-owned processes (fuse-overlayfs) in the unit, which the user's systemd cannot
 	# end; the unit then stays loaded and the next start is refused ("already loaded"). Only this unit's processes,
 	# and only when sudo needs no password.
@@ -333,13 +340,12 @@ ensure_accessibility() {
 # with simhid never listening (one phone in eight on a cold pool start), and every touch then fails until the phone is
 # restarted. Waits up to ${1:-30} s for it.
 simhid_up() {
-	local i
-	for ((i = 0; i < ${1:-30}; i++)); do
-		python3 -I -c 'import socket, sys; s = socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect(sys.argv[1])' \
-			"$DIR/data/simhid.sock" 2>/dev/null && return 0
-		sleep 1
+	local end=$(($(date +%s) + ${1:-30}))
+	until python3 -I -c 'import socket, sys; s = socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect(sys.argv[1])' \
+		"$DIR/data/simhid.sock" 2>/dev/null; do
+		[ "$(date +%s)" -lt "$end" ] || return 1
+		sleep 0.2
 	done
-	return 1
 }
 
 # The phone's backboardd processes (they serve simhid), from the unit's cgroup
@@ -554,7 +560,7 @@ wait)
 			fi
 			sleep 0.5
 		done
-		if X86SIM_DEVICE=$DIR SIMFB_RING_LINUX=$RING "$X" x86sim wait home 30 >/dev/null 2>&1; then
+		if "$READY" home "$RING" 30; then
 			echo "phone.sh: $DEVICE home screen after $(($(date +%s) - start)) s"
 			if ! simhid_up; then
 				[ "$restarted" = 0 ] || { echo "phone.sh: $DEVICE: the touch socket (simhid) is not up" >&2; exit 1; }
