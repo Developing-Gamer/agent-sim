@@ -21,26 +21,37 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const FOCUS: Duration = Duration::from_millis(1200);
 /// How long a key takes at most until the app has it. Text goes to the app by a shorter way and could overtake it.
 const KEY: Duration = Duration::from_millis(100);
+/// How long an app does nothing once it is done with the text it got: longer than from one step to the next of what it
+/// animates itself (the page moving up for the keyboard).
+const DONE: Duration = Duration::from_millis(150);
 
 /// What was done, for how the phone answers it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// A touch, a turn, a change of appearance
     Touch,
-    /// Text or keys
+    /// Keys, and text with a Return in it
     Typing,
     /// A hardware button
     Button,
     /// An app started, or a URL opened
     Load,
+    /// Text for a field, which stays where it is
+    Text,
 }
 
 impl Kind {
-    const ALL: [Self; 4] = [Self::Touch, Self::Typing, Self::Button, Self::Load];
+    const ALL: [Self; 5] = [
+        Self::Touch,
+        Self::Typing,
+        Self::Button,
+        Self::Load,
+        Self::Text,
+    ];
 
     fn settle(self) -> Settle {
         match self {
-            Self::Touch | Self::Typing => Settle::ACTION,
+            Self::Touch | Self::Typing | Self::Text => Settle::ACTION,
             Self::Button => Settle::BUTTON,
             Self::Load => Settle::LOAD,
         }
@@ -173,6 +184,28 @@ fn settle_by(
     Some(settled)
 }
 
+/// Waits until a text field can be looked for: until the phone has settled since the last action. Text for another field
+/// leads to no other screen, so then it is enough that the app is done with it.
+pub fn before_field(dev: &Device) {
+    let left = last(dev)
+        .filter(|l| l.kind == Kind::Text)
+        .and_then(|l| Settle::ACTION.react.checked_sub(l.ended.elapsed().ok()?));
+    if left.is_some_and(|left| app_done(dev, left)) {
+        // waited for: whoever looks for the field need not
+        let _ = file(dev, "last-action").and_then(|f| Ok(std::fs::remove_file(f)?));
+    }
+    settle(dev);
+}
+
+/// Waits until the main thread of the app in front has done nothing for a moment, but no longer than `timeout`. False
+/// when it does not say what it does (an older hook).
+fn app_done(dev: &Device, timeout: Duration) -> bool {
+    let Ok(answers) = Answers::open(dev) else {
+        return false;
+    };
+    matches!(answers.front(), Ok(Some(pid)) if answers.rests(pid, DONE, timeout))
+}
+
 /// A text field was tapped: `before_typing` waits until it has the focus.
 pub fn field_tapped(dev: &Device) {
     let _ = file(dev, "field-tapped").and_then(|f| Ok(std::fs::write(f, "")?));
@@ -187,7 +220,7 @@ pub fn before_typing(dev: &Device) {
         }
     };
     match last(dev) {
-        Some(l) if l.kind == Kind::Typing => rest(KEY, l.ended),
+        Some(l) if matches!(l.kind, Kind::Typing | Kind::Text) => rest(KEY, l.ended),
         _ => {
             settle(dev);
         }

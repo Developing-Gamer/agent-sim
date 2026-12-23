@@ -370,6 +370,8 @@ pub struct Session {
     shown: HashMap<PathBuf, ax::Snapshot>,
     /// Inside a batch: actions settle but do not read the screen (the batch reads it once at the end).
     quiet: bool,
+    /// The next step of the batch types into a field, too: it waits itself for as long as it needs to.
+    more_text: bool,
     /// Actions answer with what changed since the last snapshot this session showed (`agent-sim mcp --diff`).
     diff: bool,
 }
@@ -411,7 +413,8 @@ fn act(sess: &mut Session, dev: &Device, action: impl FnOnce() -> Result<String>
         done => done?,
     };
     if sess.quiet {
-        return Ok(in_batch(done, last::settle(dev)));
+        let settled = (!sess.more_text).then(|| last::settle(dev)).flatten();
+        return Ok(in_batch(done, settled));
     }
     let (settled, snap) = last::settle_reading(dev, || read_screen(dev));
     then_show(sess, dev, done, settled, snap)
@@ -595,7 +598,12 @@ fn batch(sess: &mut Session, dev_name: &str, args: &Value) -> Result<Value> {
     let mut lines = Vec::new();
     let mut images = Vec::new();
     let mut failed = None;
+    let text = |(name, a): &(&str, Value)| {
+        let has_return = |t: &str| t.contains('\n') || t.contains("\\n");
+        *name == "type" && !a["text"].as_str().is_some_and(has_return)
+    };
     for (i, (name, a)) in plan.iter().enumerate() {
+        sess.more_text = text(&plan[i]) && plan.get(i + 1).is_some_and(|(next, _)| *next == "type");
         match call(sess, dev_name, name, a) {
             Ok(content) => {
                 for c in content.as_array().into_iter().flatten() {
@@ -616,6 +624,7 @@ fn batch(sess: &mut Session, dev_name: &str, args: &Value) -> Result<Value> {
         }
     }
     sess.quiet = false;
+    sess.more_text = false;
     let ok = failed.is_none();
     lines.extend(failed);
     let dev = Device::find(dev_name)?;
