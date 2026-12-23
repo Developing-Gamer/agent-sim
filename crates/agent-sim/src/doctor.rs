@@ -148,6 +148,20 @@ pub fn run(name: &str) -> Vec<Check> {
         Some(g) => v.push(check(Level::Ok, "memory", format!("{g:.1} GiB"))),
         None => {}
     }
+    // a phone's programs hold 30 to 64 of these, and most machines allow 128 in all
+    let watchers = std::fs::read_to_string("/proc/sys/fs/inotify/max_user_instances")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok());
+    if let Some(n) = watchers.filter(|n| *n < 1024) {
+        v.push(check(
+            Level::Warn,
+            "file watchers",
+            format!(
+                "{n} inotify instances for all of your programs: beside two or three phones a bundler or an editor \
+                 finds none left (`agent-sim setup` allows 8192)"
+            ),
+        ));
+    }
     match succeeds("unshare", &["-U", "true"]) {
         Some(true) => v.push(check(Level::Ok, "user namespaces", "allowed")),
         Some(false) => v.push(check(

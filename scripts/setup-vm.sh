@@ -103,6 +103,20 @@ for _ in $(seq 20); do [ -S "/run/user/$(id -u)/bus" ] && break; sleep 0.5; done
 export XDG_RUNTIME_DIR=/run/user/$(id -u)
 export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
 
+# File watchers. A program that watches files takes at least one of its user's inotify instances, of which Linux allows
+# 128. A phone's programs hold about 30 of them after a boot and 40 to 64 once apps have run, so beside two or three
+# phones Metro, `tsc --watch` or an editor finds none left ("EMFILE: too many open files, watch"). A higher limit costs
+# nothing by itself; one that is higher already stays.
+watchers=$(cat /proc/sys/fs/inotify/max_user_instances 2>/dev/null || true)
+if [ -n "$watchers" ] && [ "$watchers" -lt 8192 ]; then
+	log "Allowing more file watchers (inotify instances: $watchers, now 8192)"
+	sudo=(sudo)
+	[ -t 0 ] || sudo=(sudo -n)
+	echo "fs.inotify.max_user_instances = 8192" | "${sudo[@]}" tee /etc/sysctl.d/60-agent-sim.conf >/dev/null &&
+		"${sudo[@]}" sysctl -q -p /etc/sysctl.d/60-agent-sim.conf ||
+		echo "setup-vm.sh: could not allow more file watchers (needs root)" >&2
+fi
+
 # Memory for several phones (docs/BENCHMARKS.md, "Eight phones and more"): a phone holds a few hundred MB it rarely
 # touches, which compressed swap in RAM (zram, zstd: about 4 to 1 here) keeps at a quarter of the size, with no disk
 # I/O. Some cloud images (Boat's among them) also forbid swap to every user service (user.slice MemorySwapMax=0): phones
