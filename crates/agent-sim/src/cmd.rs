@@ -564,17 +564,49 @@ pub(crate) fn tap_at(
     let scr = Screen::of(dev)?;
     let orient = orient.unwrap_or_else(|| input_orientation(dev));
     let (u, v) = upright_to_panel(scr, x, y, &orient);
-    let mut h = hid(dev);
-    let action = last::begin(dev);
-    // a tap is never a system gesture, even on an element at the screen's edge (a tab bar, a bottom button)
-    h.touch_edge("down", u, v, "none")?;
-    std::thread::sleep(Duration::from_millis(hold_ms.max(80)));
-    h.touch("up", u, v)?;
-    action.done(Kind::Touch);
+    press_at(dev, &mut hid(dev), (u, v), hold_ms, || last::begin(dev))?.done(Kind::Touch);
     if role == "textfield" {
         last::field_tapped(dev, (x, y));
     }
     Ok(())
+}
+
+/// How long a finger rests on the screen for a tap, and at most when the app is busy: half a second is a long press.
+const TAP: Duration = Duration::from_millis(80);
+const LONGEST_TAP: Duration = Duration::from_millis(400);
+/// How long the app was free before the finger goes up again: it has seen it then (a switch wants it for 10 ms).
+const SEEN: Duration = Duration::from_millis(40);
+/// How long an app that is in the middle of something is waited for before it is touched.
+const BUSY: Duration = Duration::from_secs(1);
+
+/// Taps a point of the panel, `hold_ms` long or longer; `begin` runs right before. An app that is busy (one that still
+/// fills the page that just came in) takes "down" and "up" together when it is done, and a switch that was not held for
+/// a moment does not turn. So the finger goes down when the app in front is free, and up once it had time for it. (Not
+/// so the second tap of a double tap: it would come too late, and iOS takes one that is held for something else.)
+fn press_at<T>(
+    dev: &Device,
+    h: &mut Hid,
+    (u, v): (f64, f64),
+    hold_ms: u64,
+    begin: impl FnOnce() -> T,
+) -> Result<T> {
+    let hold = TAP.max(Duration::from_millis(hold_ms));
+    let answers = Answers::open(dev)?;
+    let app = answers.front().ok().flatten();
+    let app = app.filter(|_| !last::just_touched(dev));
+    if let Some(pid) = app {
+        answers.free_for(pid, Duration::ZERO, BUSY);
+    }
+    let begun = begin();
+    // a tap is never a system gesture, even on an element at the screen's edge (a tab bar, a bottom button)
+    h.touch_edge("down", u, v, "none")?;
+    std::thread::sleep(hold - SEEN);
+    match app {
+        Some(pid) => answers.free_for(pid, SEEN, SEEN + LONGEST_TAP.saturating_sub(hold)),
+        None => std::thread::sleep(SEEN),
+    }
+    h.touch("up", u, v)?;
+    Ok(begun)
 }
 
 fn drag_progress(t: f64, ease_out: bool) -> f64 {
@@ -926,9 +958,7 @@ pub(crate) fn fill_at(
     let (u, v) = upright_to_panel(Screen::of(dev)?, x, y, &input_orientation(dev));
     let mut h = hid(dev);
     let mut tap = || {
-        h.touch_edge("down", u, v, "none")?;
-        std::thread::sleep(Duration::from_millis(80));
-        h.touch("up", u, v)?;
+        press_at(dev, &mut h, (u, v), 0, || ())?;
         // focus reaches a web field a moment after the tap; typing before it lands elsewhere
         last::field_tapped(dev, (x, y));
         last::focus(dev).context(

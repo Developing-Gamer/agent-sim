@@ -612,7 +612,7 @@ fn host_scene_frame(readers: &mut Readers, host: u32, client: u32) -> Option<[f6
     if host == 0 {
         return None;
     }
-    let d = readers.read(host, Duration::from_secs(2)).ok()??;
+    let d = readers.read(host, Duration::from_secs(3)).ok()??;
     d.hosted_scenes
         .iter()
         .find(|s| s.pid == client)

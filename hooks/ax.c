@@ -1307,11 +1307,51 @@ static bool dump(void) {
 	return other;
 }
 
+// A page that slides in (or a sheet, an alert). As the move begins, UIKit lays the new page out where it will be, beside
+// the one it covers, and gives touches to neither until it is over: what an answer from meanwhile names cannot be tapped
+// yet, or is about to go. So an app answers when its pages are in their places. It waits for that ARRIVES ms at most (a
+// move takes about half a second), and never again for a move that was not over by then.
+#define ARRIVES 2000
+static id transition(id vc, int depth) {
+	if (!vc || depth > 16) return nil;
+	id in = get(vc, "childViewControllers"), over = get(vc, "presentedViewController"), found = nil;
+	if (over && get(over, "presentingViewController") != vc) over = nil;  // a page around this one presents it
+	unsigned long n = count(in);
+	if (!n && !over) return get(vc, "transitionCoordinator");  // (it asks those around it, too)
+	for (unsigned long i = 0; i < n && !found; i++) found = transition(at(in, i), depth + 1);
+	return found ? found : transition(over, depth + 1);
+}
+static bool on_its_way(bool too_late) {
+	if (is_webcontent() || !strcmp(getprogname(), "SpringBoard")) return false;
+	static char given_up;
+	id wins = app_windows(get((id)CLS_("UIApplication"), "sharedApplication"));
+	for (unsigned long i = 0, n = count(wins); i < n; i++) {
+		if (is_aux_system_window(at(wins, i))) continue;
+		id move = transition(get(at(wins, i), "rootViewController"), 0);
+		// (a page that a finger holds is where it is until the finger moves on)
+		if (!move || getb(move, "isInteractive") || objc_getAssociatedObject(move, &given_up)) continue;
+		if (!too_late) return true;
+		objc_setAssociatedObject(move, &given_up, (id)CLS_("NSObject"), OBJC_ASSOCIATION_ASSIGN);
+	}
+	return false;
+}
+
 static void (*g_wake)(void *);
 static void *_Atomic g_main_loop;  // once it runs
 static _Atomic bool g_asked;
+static void answer_after(int64_t ms);
 static void answer(void) {
-	if (!atomic_exchange(&g_asked, false)) return;
+	static double since;  // when this answer began to wait for a page
+	if (!atomic_load(&g_asked)) return;
+	if (on_its_way(since && ms_now() - since >= ARRIVES)) {
+		if (!since) {
+			since = ms_now();
+			answer_after(ARRIVES + 10);
+		}
+		return;  // the pass that ends the move comes here again
+	}
+	since = 0;
+	atomic_store(&g_asked, false);
 	if (is_webcontent()) dump_web();
 	// at the end of a pass Core Animation has drawn: what changes now is drawn at the end of the next one
 	else if (dump()) g_wake(atomic_load(&g_main_loop));
@@ -1422,18 +1462,20 @@ static void main_thread(void *observer, unsigned long activity, void *info) {
 // to run work queued for its main thread (its run loop did not wake for the main dispatch queue).
 static void (*g_perform)(void *, const void *, void (^)(void));
 static const void *g_common_modes;
+static void answer_after(int64_t ms) {  // unless it has answered by then
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ms * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		if (!atomic_load(&g_asked)) return;
+		g_perform(atomic_load(&g_main_loop), g_common_modes, ^{ answer(); });
+		g_wake(atomic_load(&g_main_loop));
+	});
+}
 static void asked(void *ctx) {
 	atomic_store(&g_asked, true);
 	void *loop = atomic_load(&g_main_loop);
 	if (!loop) return;  // answered at the end of its first pass
 	g_perform(loop, g_common_modes, ^{});
 	g_wake(loop);
-	// a run loop that always has work does not come to the end of a pass
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-		if (!atomic_load(&g_asked)) return;
-		g_perform(loop, g_common_modes, ^{ answer(); });
-		g_wake(loop);
-	});
+	answer_after(50);  // a run loop that always has work does not come to the end of a pass
 }
 static void main_loop_runs(void *ctx) {
 	void *(*get_main)(void) = dlsym(RTLD_DEFAULT, "CFRunLoopGetMain");

@@ -21,6 +21,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const FOCUS: Duration = Duration::from_millis(1200);
 /// The same while another field still has it: a busy page can take longer, and what is typed would go there.
 const ELSEWHERE: Duration = Duration::from_secs(5);
+/// How soon after the first one iOS takes a second tap for the other half of a double tap.
+const DOUBLE_TAP: Duration = Duration::from_millis(350);
 /// How long a key takes at most until the app has it. Text goes to the app by a shorter way and could overtake it.
 const KEY: Duration = Duration::from_millis(100);
 /// How long an app does nothing once it is done with the text it got: longer than from one step to the next of what it
@@ -118,6 +120,10 @@ struct Last {
 }
 
 impl Last {
+    fn just_touched(&self) -> bool {
+        self.kind == Kind::Touch && self.ended.elapsed().is_ok_and(|ago| ago < DOUBLE_TAP)
+    }
+
     fn to_bytes(&self) -> Vec<u8> {
         let ns = self
             .ended
@@ -146,6 +152,12 @@ impl Last {
 
 fn last(dev: &Device) -> Option<Last> {
     Last::from_bytes(&std::fs::read(file(dev, "last-action").ok()?).ok()?)
+}
+
+/// Whether the phone was touched a moment ago, and nobody has waited since: the next tap can be the second one of a
+/// double tap.
+pub fn just_touched(dev: &Device) -> bool {
+    last(dev).is_some_and(|l| l.just_touched())
 }
 
 /// Waits until the phone has settled since the last action. None when there was none in the last seconds, or another
@@ -373,5 +385,20 @@ mod tests {
         assert_eq!(Last::from_bytes(b""), None);
         assert_eq!(Last::from_bytes(b"\x00short"), None);
         assert_eq!(Last::from_bytes(b"\x0912345678"), None);
+    }
+
+    #[test]
+    fn a_tap_can_be_the_second_of_a_double_tap_only_soon_after_the_first() {
+        let after = |kind, ms| {
+            Last {
+                kind,
+                ended: SystemTime::now() - Duration::from_millis(ms),
+                before: Vec::new(),
+            }
+            .just_touched()
+        };
+        assert!(after(Kind::Touch, 0));
+        assert!(!after(Kind::Touch, 400));
+        assert!(!after(Kind::Typing, 0));
     }
 }
