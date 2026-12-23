@@ -1,0 +1,95 @@
+Idle programs also give the page tables of the files they no longer use back, on kernels before 6.14
+
+Every program of a phone reads the header of each library in iOS's shared cache as it starts, which maps about 800
+places across 1.6 GB, a 4 KB page table each. The translator drops those pages once the program is idle
+(file_trim_once), but only a kernel with CONFIG_PT_RECLAIM (Linux 6.14) frees the page tables with them. On older ones,
+Ubuntu 24.04's 6.8 among them, about 3.5 MB of page tables stayed for every program, which no memory figure of a process
+shows. They are now moved to a spare address with mremap (MREMAP_DONTUNMAP, Linux 5.13) and freed there; the mapping
+stays as it is. Newer kernels keep madvise, and one that refuses the mremap does too. agent-sim's own change to
+x86Sim's translator (GPL-3.0-or-later); it changes no translated code.
+
+--- a/linux/arm64jit/host.cpp
++++ b/linux/arm64jit/host.cpp
+@@ -1391,15 +1391,57 @@ static bool present_file_chunks(int pm, u64 a, u64 b, std::vector<u64> &out) {
+ }
+ std::shared_mutex g_cache_prot_mu;
+ bool with_shared_code_lock(void (*fn)(void *), void *arg);  // jit.cpp
+-static long rss_file_kb() {
++static long status_kb(const char *key) {
+     long v = -1;
++    const size_t n = strlen(key);
+     if (FILE *f = fopen("/proc/self/status", "r")) {
+         char l[256];
+-        while (fgets(l, sizeof l, f)) if (!strncmp(l, "RssFile:", 8)) { v = atol(l + 8); break; }
++        while (fgets(l, sizeof l, f)) if (!strncmp(l, key, n)) { v = atol(l + n); break; }
+         fclose(f);
+     }
+     return v;
+ }
++static long rss_file_kb() { return status_kb("RssFile:"); }
++// agent-sim: whether this kernel's MADV_DONTNEED frees the page table of a 2 MB chunk it empties (CONFIG_PT_RECLAIM,
++// Linux 6.14 and later), tried on a chunk of our own
++static bool dontneed_frees_tables() {
++    static const bool frees = [] {
++        void *m = mmap(nullptr, 0x400000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
++        if (m == MAP_FAILED) return true;
++        char *c = (char *)(((u64)m + 0x1fffff) & ~0x1fffffull);
++        madvise(c, 0x200000, MADV_NOHUGEPAGE);
++        bool r = false;
++        for (int i = 0; i < 3 && !r; i++) {  // again: another thread's new table can hide the one freed
++            *(volatile char *)c = 1;
++            const long before = status_kb("VmPTE:");
++            madvise(c, 0x200000, MADV_DONTNEED);
++            r = status_kb("VmPTE:") < before;
++        }
++        munmap(m, 0x400000);
++        return r;
++    }();
++    return frees;
++}
++// agent-sim: drops the pages of a whole 2 MB chunk of a file mapping that has none to keep, and its page table. Where
++// MADV_DONTNEED leaves the table, every process kept those of the whole dyld cache (it reads each library's header as
++// it starts): 3.5 MB each, 350 MB a phone. mremap moves the table, with any pages, to a spare address, where it is
++// freed. With MREMAP_DONTUNMAP (Linux 5.13 for files) the mapping itself never goes away: another thread that touches
++// it waits for the call and maps the file's page again. Called by the file trim thread only.
++static void drop_chunk(u64 s) {
++    static void *spare = [] {
++        void *m = dontneed_frees_tables() ? MAP_FAILED
++                  : mmap(nullptr, 0x400000, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
++        return m == MAP_FAILED ? nullptr : (void *)(((u64)m + 0x1fffff) & ~0x1fffffull);
++    }();
++    if (spare) {
++        constexpr int kDontUnmap = 4;  // MREMAP_DONTUNMAP
++        if (mremap((void *)s, 0x200000, 0x200000, MREMAP_MAYMOVE | MREMAP_FIXED | kDontUnmap, spare) == spare &&
++            mmap(spare, 0x200000, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == spare)
++            return;
++        spare = nullptr;  // refused, perhaps with the spare already unmapped: someone else may map there now
++    }
++    madvise((void *)s, 0x200000, MADV_DONTNEED);
++}
+ // file ranges [off, end) of a dyld cache file whose mappings have no write in their max protection; empty if not one
+ // (RAM 6: rw = the mappings whose max protection has write: __DATA_CONST / __AUTH_CONST, mapped read-only)
+ static std::vector<std::pair<u64, u64>> cache_ro_ranges(const char *path, bool rw = false) {
+@@ -1476,7 +1518,7 @@ static void file_trim_once() {
+         if (n == 0x200 && !(q.s & 0x1fffff)) {
+             bool keep = false;
+             for (u64 i = 0; i < n && !keep; i++) keep = ((ent[i] >> 63 & 1) && !(ent[i] >> 61 & 1)) || (ent[i] >> 62 & 1);
+-            if (!keep) { madvise((void *)q.s, 0x200000, MADV_DONTNEED); return; }
++            if (!keep) { drop_chunk(q.s); return; }
+         }
+         for (u64 i = 0; i < n;) {
+             if (!file(i)) { i++; continue; }
+@@ -1541,7 +1583,12 @@ static void file_trim_once() {
+     }
+     std::vector<u64> cs;
+     for (const V &m : v) {
+-        if (m.kind == 1) { madvise((void *)m.a, m.b - m.a, MADV_DONTNEED); continue; }
++        if (m.kind == 1) {
++            if (!dontneed_frees_tables() && present_file_chunks(pm, m.a, m.b, cs))
++                for (u64 s : cs) if (!(s & 0x1fffff) && s + 0x200000 <= m.b) drop_chunk(s);
++            madvise((void *)m.a, m.b - m.a, MADV_DONTNEED);
++            continue;
++        }
+         st.ok = true;
+         const bool scanned = present_file_chunks(pm, m.a, m.b, cs);
+         size_t k = 0;
