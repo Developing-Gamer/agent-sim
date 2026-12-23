@@ -201,7 +201,7 @@ impl Hid {
                     return Err(e).with_context(|| {
                         format!(
                             "connecting to {} (the phone's touch input, served by backboardd; \
-                             `agent-sim up` restarts the phone)",
+                             `agent-sim status` says how the phone is)",
                             self.path.display()
                         )
                     });
@@ -408,7 +408,7 @@ mod tests {
             .connect()
             .unwrap_err();
         assert!(t.elapsed() < Duration::from_secs(3));
-        assert!(format!("{e:#}").contains("agent-sim up"));
+        assert!(format!("{e:#}").contains("agent-sim status"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

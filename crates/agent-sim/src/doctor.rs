@@ -257,6 +257,7 @@ pub fn run(name: &str) -> Vec<Check> {
             let h = phone::health(&dev);
             let (level, detail) = match h {
                 phone::Health::Running => (Level::Ok, "running".to_string()),
+                phone::Health::Starting => (Level::Warn, "still starting".to_string()),
                 phone::Health::Stopped => (
                     Level::Warn,
                     "stopped (`agent-sim up` starts it)".to_string(),
@@ -277,6 +278,12 @@ pub fn run(name: &str) -> Vec<Check> {
                         "touch input",
                         "stopped; the watchdog is bringing the phone back",
                     ));
+                } else if phone::starting(&dev) {
+                    v.push(check(
+                        Level::Warn,
+                        "touch input",
+                        "not there yet: the phone is still starting",
+                    ));
                 } else {
                     v.push(check(
                         Level::Fail,
@@ -286,6 +293,11 @@ pub fn run(name: &str) -> Vec<Check> {
                 }
                 match phone::springboard_answers(&dev) {
                     Some(true) => v.push(check(Level::Ok, "SpringBoard", "answers")),
+                    Some(false) if phone::starting(&dev) => v.push(check(
+                        Level::Warn,
+                        "SpringBoard",
+                        "does not answer yet: the phone is still starting",
+                    )),
                     Some(false) => v.push(check(
                         Level::Fail,
                         "SpringBoard",

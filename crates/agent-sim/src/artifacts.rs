@@ -151,9 +151,11 @@ pub fn device_state(dev: &Device) -> String {
     let mut out = format!("phone: {}\n", dev.dir.display());
     let state = match phone::health(dev) {
         phone::Health::Running => match phone::springboard_answers(dev) {
+            Some(false) if phone::starting(dev) => "starting",
             Some(false) => "hung (SpringBoard does not answer)",
             _ => "running",
         },
+        phone::Health::Starting => "starting",
         phone::Health::Stopped => "stopped",
         phone::Health::Crashed => "crashed (Darling's server exited)",
     };
