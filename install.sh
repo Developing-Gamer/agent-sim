@@ -51,6 +51,9 @@ ln -sf "$HOME_DIR/src/bin/agent-sim" "$BIN/agent-sim"
 case ":$PATH:" in *":$BIN:"*) ;; *) say "Add $BIN to your PATH: export PATH=\"$BIN:\$PATH\"" ;; esac
 if [ "${AGENT_SIM_SETUP:-0}" = 1 ]; then
 	"$BIN/agent-sim" setup
+elif compgen -G "$HOME_DIR/x86sim-*/AppRun" >/dev/null; then # an update
+	say "Next: agent-sim setup     (again: it brings this version's fixes to x86Sim, and keeps your phones)"
+	say "Then: agent-sim up"
 else
 	say "Next: agent-sim setup     (once: x86Sim, Apple's iOS runtime and a first phone)"
 	say "Then: agent-sim up && agent-sim snapshot"

@@ -41,6 +41,8 @@ agent-sim up         # boot it: 12-30 s, depending on the CPU
 agent-sim snapshot
 ```
 
+To update, run the first three commands again: setup brings the new version's fixes to x86Sim and keeps your phones.
+
 From a checkout instead: `cargo build --release`, then `scripts/setup-vm.sh` and `target/release/agent-sim`. Install
 `nasm` first: without it the browser stream's encoder is built without its assembly and takes twice the time.
 
