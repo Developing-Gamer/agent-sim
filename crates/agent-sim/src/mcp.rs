@@ -3,12 +3,15 @@
 //!
 //! Actions that change the screen (tap, type, scroll, swipe, press, launch, open) answer with a fresh snapshot once the
 //! screen settles (it stops moving, read from the frame ring: no fixed sleep), so an agent sees the result without
-//! another call. A snapshot whose elements are the ones this session last showed is answered in one line.
+//! another call. When the elements are the ones this session last showed, the answer says so and lists only those that
+//! changed, if they are few; with `agent-sim mcp --diff` it also is only what changed where some elements are new or gone.
+//! An element keeps its reference (`@e3`) from one snapshot to the next.
 
 use crate::ax;
 use crate::cmd;
 use crate::device::Device;
 use crate::last;
+use crate::refs;
 use crate::ring::{Ring, Settle, Settled};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -43,7 +46,8 @@ fn tools() -> Value {
             "snapshot",
             "Read the screen as text: one line per element (role, label, value, id, center) with a reference like @e3 for tap. Covers the app in front, system alerts, the home screen and the status bar.",
             json!({
-                "no_occlusion": {"type": "boolean", "description": "Also list elements hidden behind opaque views"}
+                "no_occlusion": {"type": "boolean", "description": "Also list elements hidden behind opaque views"},
+                "diff": {"type": "boolean", "description": "Only what changed since your last snapshot"}
             }),
             &[]
         ),
@@ -360,28 +364,39 @@ fn b64(data: &[u8]) -> String {
     out
 }
 
-/// What a session remembers between calls: the snapshot text it last showed, per phone.
+/// What a session remembers between calls: the snapshot it last showed, per phone.
 #[derive(Default)]
 pub struct Session {
-    shown: HashMap<PathBuf, String>,
+    shown: HashMap<PathBuf, ax::Snapshot>,
     /// Inside a batch: actions settle but do not read the screen (the batch reads it once at the end).
     quiet: bool,
+    /// Actions answer with what changed since the last snapshot this session showed (`agent-sim mcp --diff`).
+    diff: bool,
 }
 
 impl Session {
-    /// The snapshot to show: the text, or one line when this session last showed the same elements (`moved`: the
-    /// screen moved since the action, so something did happen).
-    fn show(&mut self, dev: &Device, snap: String, moved: bool) -> String {
-        if self.shown.get(&dev.dir) == Some(&snap) {
-            if moved {
+    /// What an action answers with: the snapshot, or what changed since the last one shown, or one line when this
+    /// session last showed the same elements (`moved`: the screen moved since the action, so something did happen).
+    fn show(&mut self, dev: &Device, snap: ax::Snapshot, moved: bool) -> String {
+        let last = self.shown.get(&dev.dir);
+        if last.is_some_and(|l| ax::format(l) == ax::format(&snap)) {
+            return if moved {
                 "Same elements as the last snapshot (its @e references still hold).".into()
             } else {
                 "The screen did not change: same elements as the last snapshot (its @e references still hold).".into()
-            }
-        } else {
-            self.shown.insert(dev.dir.clone(), snap.clone());
-            snap
+            };
         }
+        let text = match last
+            .filter(|_| !self.diff)
+            .and_then(|l| refs::except(&snap, l))
+        {
+            Some(lines) => format!(
+                "Same elements as the last snapshot (its @e references still hold), except:\n{lines}"
+            ),
+            None => refs::since(&snap, last.filter(|_| self.diff)),
+        };
+        self.shown.insert(dev.dir.clone(), snap);
+        text
     }
 }
 
@@ -428,11 +443,7 @@ fn then_snapshot(
         ));
     }
     let snap = match snap {
-        Ok(s) => sess.show(
-            dev,
-            ax::format(&s).trim_end().to_string(),
-            settled.is_none_or(|s| s.changed),
-        ),
+        Ok(s) => sess.show(dev, s, settled.is_none_or(|s| s.changed)),
         Err(e) => format!("(no snapshot: {e:#})"),
     };
     Ok(json!([{"type": "text", "text": format!("{out}\n\n{snap}")}]))
@@ -636,13 +647,16 @@ fn call(sess: &mut Session, default_device: &str, name: &str, args: &Value) -> R
     let text = |t: String| Ok(json!([{"type": "text", "text": t}]));
     match name {
         "snapshot" => {
-            let no_occ = args
-                .get("no_occlusion")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let snap = cmd::snapshot(&dev, false, no_occ)?;
-            sess.shown.insert(dev.dir.clone(), snap.clone());
-            text(snap)
+            let set = |k: &str| args.get(k).and_then(Value::as_bool).unwrap_or(false);
+            let how = ax::Options {
+                no_occlusion: set("no_occlusion"),
+                ..Default::default()
+            };
+            let snap = cmd::settled(&dev, how)?;
+            let last = sess.shown.get(&dev.dir).filter(|_| set("diff"));
+            let out = refs::since(&snap, last);
+            sess.shown.insert(dev.dir.clone(), snap);
+            text(out)
         }
         "screenshot" => {
             let jpeg = match args.get("format").and_then(Value::as_str) {
@@ -929,8 +943,11 @@ fn reply(out: &mut impl Write, id: &Value, result: Result<Value, (i64, String)>)
     Ok(())
 }
 
-pub fn run(default_device: &str) -> Result<()> {
-    let mut sess = Session::default();
+pub fn run(default_device: &str, diff: bool) -> Result<()> {
+    let mut sess = Session {
+        diff,
+        ..Session::default()
+    };
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -964,7 +981,11 @@ pub fn run(default_device: &str) -> Result<()> {
                     "protocolVersion": version,
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "agent-sim", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": "agent-sim drives an iOS simulator. Read the screen with snapshot (text, with @e references), act with tap/type/scroll/press, and install, launch and stop apps. Actions return the screen that follows.",
+                    "instructions": if diff {
+                        "agent-sim drives an iOS simulator. Read the screen with snapshot (text, with @e references), act with tap/type/scroll/press, and install, launch and stop apps. Actions return what changed on the screen since the last answer; snapshot returns all of it."
+                    } else {
+                        "agent-sim drives an iOS simulator. Read the screen with snapshot (text, with @e references), act with tap/type/scroll/press, and install, launch and stop apps. Actions return the screen that follows, or when its elements are the same as before only those that changed; snapshot returns all of it."
+                    },
                 }))
             }
             "ping" => Ok(json!({})),

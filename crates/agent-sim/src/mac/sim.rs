@@ -244,6 +244,7 @@ fn parse_snapshot(json: &str) -> Result<Snapshot> {
         orientation: None,
         elements,
         seen: None,
+        numbering: 0,
     })
 }
 
