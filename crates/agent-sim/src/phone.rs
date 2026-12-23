@@ -825,7 +825,11 @@ mod tests {
             std::fs::create_dir_all(d).unwrap();
         }
         std::fs::write(x86sim.join("libexec/darling/libarm64jit.so"), "").unwrap();
-        for f in ["scripts/patch-x86sim.sh", "scripts/x86sim-version.sh"] {
+        for f in [
+            "scripts/patch-x86sim.sh",
+            "scripts/x86sim-version.sh",
+            "scripts/apt.sh",
+        ] {
             std::fs::copy(repo.join(f), home.join("src").join(f)).unwrap();
         }
         let patch = |n: u32, from: &str, to: &str| {

@@ -28,6 +28,7 @@ export GIT_TERMINAL_PROMPT=0
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$HERE/x86sim-version.sh"
+. "$HERE/apt.sh"
 X86SIM_VERSION=${X86SIM_VERSION:-$X86SIM_DEFAULT}
 ROOT=${AGENT_SIM_HOME:-$HOME/.local/share/agent-sim}
 PATCHES=$HERE/../patches/x86sim
@@ -262,8 +263,8 @@ have_build_packages() {
 
 if ! have_build_packages; then
 	if command -v apt-get >/dev/null; then
-		sudo apt-get update -qq
-		sudo DEBIAN_FRONTEND=noninteractive apt-get install -yqq --no-install-recommends clang cmake ninja-build git \
+		apt_get update -qq
+		apt_get install -yqq --no-install-recommends clang cmake ninja-build git \
 			libboost-dev lld bison flex pkg-config libssl-dev libxml2-dev >/dev/null
 	elif command -v pacman >/dev/null; then
 		sudo pacman -S --needed --noconfirm clang cmake ninja git boost lld bison flex openssl libxml2 >/dev/null
@@ -417,7 +418,7 @@ if [ -n "$DIST" ]; then
 	EOF
 	tar -C "$ROOT/src" --exclude-vcs -cf - \
 		"x86sim-$X86SIM_VERSION"/{LICENSE,NOTICE,linux/arm64jit,external/dynarmic,external/darling} \
-		-C "$(readlink -f "$HERE/..")" scripts/patch-x86sim.sh scripts/x86sim-version.sh patches/x86sim |
+		-C "$(readlink -f "$HERE/..")" scripts/patch-x86sim.sh scripts/x86sim-version.sh scripts/apt.sh patches/x86sim |
 		xz -T0 >"$DIST/../x86sim-components-source.tar.xz"
 	ls -l "$DIST" "$DIST/.."
 fi

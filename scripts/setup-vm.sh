@@ -39,6 +39,7 @@ X=$ROOT/x86sim-$X86SIM_VERSION/AppRun
 DATA=${X86SIM_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/x86sim}
 CACHE=${X86SIM_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/x86sim}
 . "$HERE/prefix-fs.sh"
+. "$HERE/apt.sh"
 
 log() { printf '\n==> %s  (%d:%02d)\n' "$*" $((SECONDS / 60)) $((SECONDS % 60)); }
 die() { printf 'setup-vm.sh: %s\n' "$*" >&2; exit 1; }
@@ -143,10 +144,8 @@ install_runtime_packages() {
 		return 0
 	fi
 	if command -v apt-get >/dev/null; then
-		# needrestart, which Ubuntu Server runs after every install, would restart the machine's services over these
-		local apt=(sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get)
-		"${apt[@]}" update -qq
-		"${apt[@]}" install -yqq \
+		apt_get update -qq
+		apt_get install -yqq \
 			python3 python3-pil python3-dnspython curl openssl jq mesa-vulkan-drivers ffmpeg patch >/dev/null
 	elif command -v pacman >/dev/null; then
 		local pkgs=(python python-pillow python-dnspython curl openssl jq vulkan-swrast ffmpeg patch)
