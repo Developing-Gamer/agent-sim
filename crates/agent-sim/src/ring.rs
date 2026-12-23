@@ -390,6 +390,42 @@ impl Ring {
 
     /// The same for an action that was over at `start`, a while ago: the times count from then.
     pub fn settle_since(&mut self, before: Option<&[u32]>, start: Instant, w: Settle) -> Settled {
+        self.settle_with(before, start, w, |_| {}).0
+    }
+
+    /// The same, with the screen as `read` gives it once it has settled. It is read in the last moments of the wait, so
+    /// that nobody waits for it after that, and again only if it may be another one by then: something was drawn since,
+    /// and what was read does not say that it `holds`.
+    pub fn settle_reading<T>(
+        &mut self,
+        before: Option<&[u32]>,
+        start: Instant,
+        w: Settle,
+        mut read: impl FnMut() -> T,
+        holds: impl Fn(&T) -> bool,
+    ) -> (Settled, T) {
+        let mut last = None;
+        let (settled, since_it_moved) = self.settle_with(before, start, w, |ring| {
+            let drawn = ring.drawn();
+            last = Some((drawn, read()));
+        });
+        let held_back = |drawn: (u64, bool)| drawn.1;
+        let last = last
+            .filter(|_| since_it_moved)
+            .filter(|(drawn, t)| (!held_back(*drawn) && *drawn == self.drawn()) || holds(t))
+            .map(|(_, t)| t);
+        (settled, last.unwrap_or_else(read))
+    }
+
+    /// `settle_since`, which calls `soon` each time the screen has been still for so long that half of `quiet` is left
+    /// to wait. Also whether it did since the screen last moved (not if this process was held up for that long).
+    fn settle_with(
+        &mut self,
+        before: Option<&[u32]>,
+        start: Instant,
+        w: Settle,
+        mut soon: impl FnMut(&mut Self),
+    ) -> (Settled, bool) {
         let mut prev = self.sample();
         let mut changed = matches!((before, &prev), (Some(b), Some((_, p))) if moved(b, p));
         // it moved before this look at it, and not after its newest frame came
@@ -399,6 +435,8 @@ impl Ring {
                 .map_or(now, |t| t.max(start))
         });
         let mut first_move = None;
+        // `soon` was called since the screen last moved
+        let mut told = false;
         // the screen as it was when it last moved, to add up changes too small to see from frame to frame
         let mut anchor = before
             .map(<[u32]>::to_vec)
@@ -406,13 +444,14 @@ impl Ring {
         loop {
             let now = start.elapsed();
             if now >= w.cap {
-                return Settled {
+                let settled = Settled {
                     changed,
                     quiet: false,
                     waited: now,
                     first_move,
                     seen: prev.is_some(),
                 };
+                return (settled, told);
             }
             let still = last_move.map_or(now, |t| t.elapsed());
             let left = if changed {
@@ -422,7 +461,7 @@ impl Ring {
             }
             .max(w.min.saturating_sub(now));
             if left.is_zero() {
-                return Settled {
+                let settled = Settled {
                     changed,
                     // nothing read: not known to be still
                     quiet: prev.is_some(),
@@ -430,9 +469,17 @@ impl Ring {
                     first_move,
                     seen: prev.is_some(),
                 };
+                return (settled, told);
             }
             let seen = prev.as_ref().map_or_else(|| self.seq(), |(s, _)| *s);
-            self.wait(seen, left.min(w.cap - now).max(Duration::from_millis(1)));
+            let ahead = w.quiet / 2;
+            if told || left > ahead {
+                let left = if told { left } else { left - ahead };
+                self.wait(seen, left.min(w.cap - now).max(Duration::from_millis(1)));
+            } else {
+                told = true;
+                soon(self);
+            }
             let cur = self.sample();
             if let (Some((s0, a)), Some((s1, b))) = (&prev, &cur) {
                 if s0 != s1 && (moved(a, b) || anchor.as_deref().is_some_and(|g| moved(g, b))) {
@@ -441,15 +488,18 @@ impl Ring {
                     }
                     changed = true;
                     last_move = Some(Instant::now());
+                    told = false;
                     anchor = Some(b.clone());
                 } else if s0 != s1 && changed && drifted(a, b) {
                     // still fading after it moved
                     last_move = Some(Instant::now());
+                    told = false;
                 }
             } else if prev.is_none() && cur.is_some() {
                 // the first frame of a phone that just started drawing
                 changed = true;
                 last_move = Some(Instant::now());
+                told = false;
                 anchor = cur.as_ref().map(|(_, g)| g.clone());
             }
             if cur.is_some() {
@@ -606,6 +656,13 @@ mod tests {
         cap: Duration::from_millis(1500),
     };
 
+    /// For what has to happen within the wait: on a busy machine a thread can be late by more than QUICK waits.
+    const PATIENT: Settle = Settle {
+        react: Duration::from_millis(500),
+        quiet: Duration::from_millis(500),
+        ..QUICK
+    };
+
     #[test]
     fn small_changes_do_not_count_as_movement() {
         let a: Vec<u32> = vec![0; 1000];
@@ -643,12 +700,12 @@ mod tests {
             }
             fake
         });
-        let s = ring.settle(before.as_deref(), QUICK);
+        let s = ring.settle(before.as_deref(), PATIENT);
         let _fake = t.join().unwrap();
         let _ = path;
-        assert!(s.quiet && s.changed);
-        assert!(s.waited >= Duration::from_millis(500), "{:?}", s.waited);
-        assert!(s.waited < Duration::from_millis(1200), "{:?}", s.waited);
+        assert!(s.quiet && s.changed, "{s:?}");
+        assert!(s.waited >= Duration::from_millis(850), "{:?}", s.waited);
+        assert!(s.waited < Duration::from_millis(1500), "{:?}", s.waited);
     }
 
     #[test]
@@ -704,6 +761,87 @@ mod tests {
     }
 
     #[test]
+    fn the_screen_is_read_before_the_wait_is_over() {
+        let mut fake = Fake::new("reading");
+        let mut ring = Ring::new(&fake.path);
+        let before = ring.mark();
+        let start = Instant::now();
+        // nothing moves: read once, in time for the end
+        let mut reads = Vec::new();
+        let read = |reads: &mut Vec<Duration>| {
+            std::thread::sleep(Duration::from_millis(20));
+            reads.push(start.elapsed());
+            reads.len()
+        };
+        let (s, n) = ring.settle_reading(
+            before.as_deref(),
+            start,
+            PATIENT,
+            || read(&mut reads),
+            |_| false,
+        );
+        assert!(s.quiet && !s.changed && n == 1, "{s:?} {n}");
+        assert!(reads[0] < s.waited, "{reads:?} {s:?}");
+        // something small is drawn after that: read again unless what was read holds
+        for (holds, want) in [(true, 1), (false, 2)] {
+            let mut n = 0;
+            let (s, got) = ring.settle_reading(
+                None,
+                Instant::now(),
+                PATIENT,
+                || {
+                    n += 1;
+                    fake.publish(0, n);
+                    n
+                },
+                |_| holds,
+            );
+            assert!(!s.changed && got == want, "{s:?} {got}");
+        }
+        // it moves after it was read: what was read before is of no use, whatever it says
+        let mut n = 0;
+        let (s, got) = ring.settle_reading(
+            None,
+            Instant::now(),
+            PATIENT,
+            || {
+                n += 1;
+                if n == 1 {
+                    fake.publish(200, 0);
+                }
+                n
+            },
+            |_| true,
+        );
+        assert!(s.changed && s.quiet && got == 2, "{s:?} {got}");
+    }
+
+    #[test]
+    fn a_wait_says_whether_it_told_since_the_screen_moved() {
+        let mut fake = Fake::new("told");
+        let mut ring = Ring::new(&fake.path);
+        let mut times = 0;
+        let (s, told) = ring.settle_with(None, Instant::now(), PATIENT, |_| {
+            times += 1;
+            // it moves meanwhile, once
+            if times == 1 {
+                fake.publish(200, 0);
+            }
+        });
+        assert!(s.quiet && s.changed && told && times == 2, "{s:?} {times}");
+        // the movement is seen as the time is over: nobody was told since
+        let cap = Settle {
+            cap: PATIENT.react,
+            ..PATIENT
+        };
+        let (s, told) = ring.settle_with(None, Instant::now(), cap, |_| {
+            std::thread::sleep(PATIENT.react);
+            fake.publish(40, 0);
+        });
+        assert!(!s.quiet && s.changed && !told, "{s:?}");
+    }
+
+    #[test]
     fn no_frames_is_not_a_still_screen() {
         let mut ring = Ring::new(&std::env::temp_dir().join("agent-sim-ring-none"));
         let before = ring.mark();
@@ -726,11 +864,11 @@ mod tests {
                 fake.publish(i, 0);
             }
         });
-        let s = ring.settle(before.as_deref(), QUICK);
+        let s = ring.settle(before.as_deref(), PATIENT);
         stop.store(true, Ordering::Relaxed);
         t.join().unwrap();
-        assert!(!s.quiet && s.changed);
-        assert!(s.waited >= QUICK.cap);
+        assert!(!s.quiet && s.changed, "{s:?}");
+        assert!(s.waited >= PATIENT.cap);
     }
 
     #[test]

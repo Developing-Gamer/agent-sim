@@ -403,28 +403,27 @@ impl Session {
 /// Runs an action, waits for the screen to settle, and answers with the action's result and the screen it led to.
 fn act(sess: &mut Session, dev: &Device, action: impl FnOnce() -> Result<String>) -> Result<Value> {
     let done = action()?;
-    let settled = last::settle(dev);
-    then_snapshot(sess, dev, done, settled)
+    if sess.quiet {
+        return Ok(in_batch(done, last::settle(dev)));
+    }
+    let (settled, snap) = last::settle_reading(dev, || read_screen(dev));
+    then_show(sess, dev, done, settled, snap)
 }
 
-/// The result of an action, then the screen it led to.
-fn then_snapshot(
-    sess: &mut Session,
-    dev: &Device,
-    done: String,
-    settled: Option<Settled>,
-) -> Result<Value> {
-    if sess.quiet {
-        let mut out = done;
-        if let Some(s) = settled.filter(|s| s.seen && !s.quiet) {
-            out.push_str(&format!(
-                " (still changing after {:.1} s)",
-                s.waited.as_secs_f64()
-            ));
-        }
-        return Ok(json!([{"type": "text", "text": out}]));
+/// The result of a batch's step, without the screen.
+fn in_batch(done: String, settled: Option<Settled>) -> Value {
+    let mut out = done;
+    if let Some(s) = settled.filter(|s| s.seen && !s.quiet) {
+        out.push_str(&format!(
+            " (still changing after {:.1} s)",
+            s.waited.as_secs_f64()
+        ));
     }
-    // an app that is still starting does not answer yet: ask it again for a moment
+    json!([{"type": "text", "text": out}])
+}
+
+/// The screen, for an answer: an app that is still starting does not answer yet and is asked again for a moment.
+fn read_screen(dev: &Device) -> Result<ax::Snapshot> {
     let mut snap = ax::snapshot(dev);
     for _ in 0..4 {
         match &snap {
@@ -435,6 +434,30 @@ fn then_snapshot(
             _ => break,
         }
     }
+    snap
+}
+
+/// The result of something that was waited for, then the screen.
+fn then_snapshot(
+    sess: &mut Session,
+    dev: &Device,
+    done: String,
+    settled: Option<Settled>,
+) -> Result<Value> {
+    if sess.quiet {
+        return Ok(in_batch(done, settled));
+    }
+    then_show(sess, dev, done, settled, read_screen(dev))
+}
+
+/// The result of an action, then the screen it led to.
+fn then_show(
+    sess: &mut Session,
+    dev: &Device,
+    done: String,
+    settled: Option<Settled>,
+    snap: Result<ax::Snapshot>,
+) -> Result<Value> {
     let mut out = done;
     if let Some(s) = settled.filter(|s| s.seen && !s.quiet) {
         out.push_str(&format!(
