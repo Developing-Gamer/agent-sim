@@ -264,8 +264,8 @@ pub fn encode(bgra: &[u8], w: usize, h: usize, quality: u8) -> Vec<u8> {
         for (y, line) in px.chunks_exact_mut(wide).enumerate() {
             // edge pixels repeat past the image's right and bottom, so partial blocks do not ring
             let row = &bgra[(my + y).min(h - 1) * w * 4..][..w * 4];
-            for (p, b) in line.iter_mut().zip(row.chunks_exact(4)) {
-                *p = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            for (p, b) in line.iter_mut().zip(row.as_chunks().0) {
+                *p = u32::from_le_bytes(*b);
             }
             let edge = line[w - 1];
             line[w..].fill(edge);
@@ -276,7 +276,7 @@ pub fn encode(bgra: &[u8], w: usize, h: usize, quality: u8) -> Vec<u8> {
         }
         for y in 0..8 {
             let (top, bottom) = px[2 * y * wide..][..2 * wide].split_at(wide);
-            let pairs = top.chunks_exact(2).zip(bottom.chunks_exact(2));
+            let pairs = (top.as_chunks::<2>().0.iter()).zip(bottom.as_chunks::<2>().0);
             let out = cbs[y * half..].iter_mut().zip(&mut crs[y * half..]);
             for ((cb, cr), (t, u)) in out.zip(pairs) {
                 let sum = |shift: u32| {

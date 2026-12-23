@@ -160,7 +160,7 @@ pub fn kcpassword(password: &str) -> Vec<u8> {
     ];
     let mut b = password.as_bytes().to_vec();
     b.push(0);
-    while b.len() % 12 != 0 {
+    while !b.len().is_multiple_of(12) {
         b.push(0);
     }
     b.iter()

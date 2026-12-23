@@ -375,10 +375,8 @@ impl<'a> Image<'a> {
         );
         let base = at + data + be(&table[24..32]);
         let mut runs = Vec::new();
-        for r in table[204..]
-            .chunks_exact(40)
-            .take(be(&table[200..204]) as usize)
-        {
+        let (entries, _) = table[204..].as_chunks::<40>();
+        for r in entries.iter().take(be(&table[200..204]) as usize) {
             let how = match be(&r[..4]) {
                 0 | 2 => Stored::Zero,
                 1 => Stored::Raw,

@@ -93,10 +93,10 @@ fn output(cmd: &str, args: &[&str]) -> Option<String> {
 }
 
 fn vulkan_icd() -> Option<PathBuf> {
-    if let Some(list) = std::env::var_os("VK_ICD_FILENAMES") {
-        if let Some(p) = std::env::split_paths(&list).find(|p| p.is_file()) {
-            return Some(p);
-        }
+    if let Some(list) = std::env::var_os("VK_ICD_FILENAMES")
+        && let Some(p) = std::env::split_paths(&list).find(|p| p.is_file())
+    {
+        return Some(p);
     }
     ["/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d"]
         .iter()

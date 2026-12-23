@@ -621,12 +621,11 @@ impl Server {
         });
         // the session ends whatever becomes of its app: a phone that crashed must not keep it
         self.leave(&session);
-        if let Some(app) = turn.state.app.take() {
-            if self.phone(&session.phone).is_ok_and(|p| p.running) {
-                if let Err(f) = turn.act(Act::Terminate(app)) {
-                    out["warnings"] = json!([f.message]);
-                }
-            }
+        if let Some(app) = turn.state.app.take()
+            && self.phone(&session.phone).is_ok_and(|p| p.running)
+            && let Err(f) = turn.act(Act::Terminate(app))
+        {
+            out["warnings"] = json!([f.message]);
         }
         if call.flag("shutdown").is_some() {
             self.phones.down(&session.phone)?;

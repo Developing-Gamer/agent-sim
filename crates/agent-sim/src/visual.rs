@@ -24,13 +24,11 @@ impl Image {
         let px = &buf[..info.buffer_size()];
         let rgb = match info.color_type {
             png::ColorType::Rgb => px.to_vec(),
-            png::ColorType::Rgba => px
-                .chunks_exact(4)
+            png::ColorType::Rgba => (px.as_chunks::<4>().0.iter())
                 .flat_map(|p| [p[0], p[1], p[2]])
                 .collect(),
             png::ColorType::Grayscale => px.iter().flat_map(|&g| [g, g, g]).collect(),
-            png::ColorType::GrayscaleAlpha => px
-                .chunks_exact(2)
+            png::ColorType::GrayscaleAlpha => (px.as_chunks::<2>().0.iter())
                 .flat_map(|p| [p[0], p[0], p[0]])
                 .collect(),
             png::ColorType::Indexed => bail!("indexed PNG left unexpanded"),

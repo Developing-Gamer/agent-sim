@@ -296,7 +296,7 @@ impl Ring {
 
     /// One of the header's 64-bit words, which simfb and the hook write whole.
     fn u64_at(map: &Mmap, off: usize) -> u64 {
-        assert!(off % 8 == 0 && off + 8 <= HEADER);
+        assert!(off.is_multiple_of(8) && off + 8 <= HEADER);
         // SAFETY: the map is page-aligned and at least a header long, and `off` is 8-byte aligned and inside the header.
         #[allow(unsafe_code)]
         unsafe {
