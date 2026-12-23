@@ -26,6 +26,10 @@ pub fn down(name: &str) -> Result<()> {
 /// What `status` says of a phone nobody uses (`agent-sim watch`).
 const PAUSED: &str = "running (paused while nobody uses it; the next command wakes it)";
 
+/// And of one that is booting: parts of it are missing or silent, as when it broke, until its home screen is up.
+const STARTING: &str =
+    "starting (ready within half a minute or so; `agent-sim up` would start it over)";
+
 pub fn status() -> Result<()> {
     let var = crate::device::data_dir()?.join("var");
     let mut found = false;
@@ -54,19 +58,20 @@ pub fn status() -> Result<()> {
             phone::Health::Running => match phone::springboard_answers(&dev) {
                 // (paused while it was asked)
                 Some(false) if dev.paused() => PAUSED,
+                Some(false) | None if phone::starting(&dev) => STARTING,
                 Some(false) => "hung (SpringBoard does not answer; `agent-sim up` restarts it)",
                 _ if dev.healing_marker().exists() => {
                     "recovering (its touch input stopped; the watchdog is bringing it back)"
                 }
-                _ if !phone::touch_answers(&dev) => {
-                    "touch input down (backboardd stopped; `agent-sim up` restarts it)"
-                }
-                _ => "running",
+                _ if phone::touch_answers(&dev) => "running",
+                _ if phone::starting(&dev) => STARTING,
+                _ => "touch input down (backboardd stopped; `agent-sim up` restarts it)",
             },
             phone::Health::Stopped => "stopped",
-            phone::Health::Crashed if dev.healing_marker().exists() => {
+            phone::Health::Starting | phone::Health::Crashed if dev.healing_marker().exists() => {
                 "recovering (Darling's server exited; the watchdog is restarting the phone)"
             }
+            phone::Health::Starting => STARTING,
             phone::Health::Crashed => {
                 "crashed (Darling's server exited; `agent-sim up` restarts it)"
             }

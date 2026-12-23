@@ -504,14 +504,19 @@ pub fn pick_device(name: Option<&str>) -> String {
         .unwrap_or_else(|| "p".into())
 }
 
-/// Whether a phone is up, down, or down without having been stopped.
+/// Whether a phone is up, on its way there, down, or down without having been stopped.
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 pub enum Health {
     Running,
+    /// its unit started less than a minute ago and its home screen's process is not there yet
+    Starting,
     Stopped,
     /// Darling's server exited while the phone ran: every process left freezes or goes, and no frame is drawn
     Crashed,
 }
+
+/// How long after its start a phone counts as starting while a part of it is missing.
+const BOOT: Duration = Duration::from_secs(60);
 
 /// Whether the device's Darling server runs (`darlingserver <prefix> ...`).
 pub fn server_running(dev: &Device) -> bool {
@@ -530,27 +535,68 @@ pub fn server_running(dev: &Device) -> bool {
     })
 }
 
+/// How long the phone's unit has been running, by systemd's count; None when it does not run.
+fn unit_age(dev: &Device) -> Option<Duration> {
+    let out = Command::new("systemctl")
+        .args(["--user", "show"])
+        .args(["-p", "ActiveState,ActiveEnterTimestampMonotonic"])
+        .arg(format!("agent-sim-phone-{}", dev.name()))
+        .output()
+        .ok()?;
+    let uptime = std::fs::read_to_string("/proc/uptime").unwrap_or_default();
+    age(&String::from_utf8_lossy(&out.stdout), &uptime)
+}
+
+/// The age of a unit in `systemctl show`'s words, where its start is given in microseconds since the machine's.
+fn age(unit: &str, uptime: &str) -> Option<Duration> {
+    let value = |k: &str| {
+        unit.lines()
+            .find_map(|l| l.strip_prefix(k)?.strip_prefix('='))
+    };
+    if value("ActiveState") != Some("active") {
+        return None;
+    }
+    let start = value("ActiveEnterTimestampMonotonic").and_then(|v| v.parse().ok());
+    let now = uptime
+        .split_whitespace()
+        .next()
+        .and_then(|v| v.parse().ok());
+    // (what cannot be read counts as old)
+    let (Some(start), Some(now)) = (start, now) else {
+        return Some(Duration::MAX);
+    };
+    Some(Duration::from_secs_f64(now).saturating_sub(Duration::from_micros(start)))
+}
+
 /// Whether systemd counts the phone's unit as running.
 pub fn unit_runs(dev: &Device) -> bool {
-    Command::new("systemctl")
-        .args(["--user", "is-active", "--quiet"])
-        .arg(format!("agent-sim-phone-{}", dev.name()))
-        .status()
-        .is_ok_and(|s| s.success())
+    unit_age(dev).is_some()
+}
+
+/// Whether the phone started so lately that what is missing is still to come.
+pub fn starting(dev: &Device) -> bool {
+    unit_age(dev).is_some_and(|a| a < BOOT)
 }
 
 pub fn health(dev: &Device) -> Health {
     let springboard = processes(dev, |_, exe| exe == "SpringBoard")
         .map(|v| !v.is_empty())
         .unwrap_or(false);
-    let server = server_running(dev);
-    if springboard && server {
-        return Health::Running;
+    judge(springboard, server_running(dev), || unit_age(dev))
+}
+
+fn judge(springboard: bool, server: bool, unit: impl FnOnce() -> Option<Duration>) -> Health {
+    if springboard {
+        return if server {
+            Health::Running
+        } else {
+            Health::Crashed
+        };
     }
-    if (springboard || unit_runs(dev)) && !server {
-        Health::Crashed
-    } else {
-        Health::Stopped
+    match unit() {
+        Some(age) if age < BOOT => Health::Starting,
+        Some(_) if !server => Health::Crashed,
+        _ => Health::Stopped,
     }
 }
 
@@ -569,6 +615,9 @@ pub fn not_running(dev: &Device) -> anyhow::Error {
         Health::Crashed if healing => anyhow::anyhow!(
             "the phone stopped (its Darling server exited) and its watchdog is restarting it; try again in a minute"
         ),
+        Health::Starting => {
+            anyhow::anyhow!("the phone is still starting; try again in a few seconds")
+        }
         Health::Crashed => anyhow::anyhow!(
             "the phone stopped: its Darling server exited (a known x86Sim/Darling issue, docs/KNOWN_ISSUES.md); \
              `agent-sim up` restarts it"
@@ -607,6 +656,29 @@ mod tests {
             std::fs::write(d.join("AppRun"), "").unwrap();
         }
         home
+    }
+
+    #[test]
+    fn a_phone_that_just_started_is_not_a_broken_one() {
+        let since = |s: u64| move || Some(Duration::from_secs(s));
+        // SpringBoard, Darling's server, its unit
+        assert_eq!(judge(true, true, || None), Health::Running);
+        assert_eq!(judge(false, false, since(1)), Health::Starting);
+        assert_eq!(judge(false, true, since(5)), Health::Starting);
+        assert_eq!(judge(false, false, since(100)), Health::Crashed);
+        assert_eq!(judge(false, true, since(100)), Health::Stopped);
+        assert_eq!(judge(true, false, since(5)), Health::Crashed);
+        assert_eq!(judge(false, false, || None), Health::Stopped);
+
+        let unit = "ActiveState=active\nActiveEnterTimestampMonotonic=60000000\n";
+        assert_eq!(
+            age(unit, "72.50 500.00\n"),
+            Some(Duration::from_millis(12500))
+        );
+        assert_eq!(age(unit, ""), Some(Duration::MAX));
+        let gone = "ActiveState=inactive\nActiveEnterTimestampMonotonic=0\n";
+        assert_eq!(age(gone, "72.50 500.00\n"), None);
+        assert_eq!(age("", "72.50 500.00\n"), None);
     }
 
     #[test]
