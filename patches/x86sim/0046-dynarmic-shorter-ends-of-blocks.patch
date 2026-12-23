@@ -1,0 +1,719 @@
+Shorter ends of blocks, and none where the next block follows
+
+Translated code consists of small blocks, four ARM instructions on average in the code that runs most, and half of a
+block's code was its end, where it goes on to the next one. While an app starts, the CPU waits for code from its
+second-level cache again and again, so shorter code is faster code.
+
+- A jump to another block took 15 bytes and now takes 10, when its target lies below 0x3'0000'0000, as all of iOS's shared
+  cache and the own code of apps and most services do.
+- A conditional branch jumped to a second jump. Now one that goes forward jumps straight to its target.
+- Where the next block lies directly behind, as it does for two of five blocks since 0044, there is no jump at all: linking
+  makes a nop of it. The program that builds the pre-translated image says which block it translates next, so that the way
+  there comes last.
+- A return takes 13 instructions instead of 17. A call stores the return address once, not twice, and a linker's stub
+  neither the page of its slot nor, when it goes on where the block is linked to, the PC.
+
+As before, linking replaces bytes that lie within 8 aligned ones, at once, and never those that a thread may be in the
+middle of.
+
+New here: x86Sim 0.19.1 has the longer ends. The codegen version comes with 0047.
+
+diff --git a/src/dynarmic/backend/x64/a64_emit_x64.cpp b/src/dynarmic/backend/x64/a64_emit_x64.cpp
+index cc01a09..b24fb0f 100644
+--- a/src/dynarmic/backend/x64/a64_emit_x64.cpp
++++ b/src/dynarmic/backend/x64/a64_emit_x64.cpp
+@@ -679,9 +679,32 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
+     // x86Sim: the block ends in a CheckBit terminal right after its last instruction (nothing emitted in between)
+     const bool ends_in_check_bit = boost::get<IR::Term::CheckBit>(&block.TerminalRef()) != nullptr && !conf.enable_cycle_counting &&
+                                    !conf.very_verbose_debugging_output;
++    // agent-sim: RET leaves the PC in rax, too, where its terminal compares it. Only with the usual FPCR: it adds nothing to a
++    // location descriptor, so the PC is one.
++    const bool returns = boost::get<IR::Term::PopRSBHint>(&block.TerminalRef()) != nullptr && conf.shared_translations &&
++                         conf.HasOptimization(OptimizationFlag::ReturnStackBuffer) && conf.HasOptimization(OptimizationFlag::FastDispatch) &&
++                         !ctx.IsSingleStep() && !conf.enable_cycle_counting && !conf.very_verbose_debugging_output &&
++                         (A64::LocationDescriptor{ctx.Location()}.FPCR().Value() & A64::LocationDescriptor::fpcr_mask) == 0 &&
++                         std::none_of(block.begin(), block.end(), [](const IR::Inst& i) { return i.GetOpcode() == IR::Opcode::A64SetFPCR; });
++    exit_pc_in_rax = false;
++    exit_pc_reg = -1;
++    host_flags_from = nullptr;
++    last_site_end = nullptr;
+     for (auto iter = block.begin(); iter != block.end(); ++iter) {
+         IR::Inst* inst = &*iter;
+         const IR::Opcode op = inst->GetOpcode();
++        exit_pc_in_rax = returns && op == IR::Opcode::A64SetPC && std::next(iter) == block.end();
++        // agent-sim: BL: the return address is also what PushRSB right behind keeps: that stores both
++        bool stored_by_next = false;
++        if (const auto next = std::next(iter); op == IR::Opcode::A64SetX && next != block.end() && next->GetOpcode() == IR::Opcode::PushRSB &&
++                                               conf.HasOptimization(OptimizationFlag::ReturnStackBuffer) && inst->GetArg(1).IsImmediate() &&
++                                               inst->GetArg(1).GetU64() == next->GetArg(0).GetU64()) {
++            const int reg = static_cast<int>(inst->GetArg(0).GetA64RegRef());
++            if (!PinnedHost(reg)) {
++                rsb_stores_at = GuestRegOffset(reg);
++                stored_by_next = true;
++            }
++        }
+ 
+         // x86Sim Perf 21: SetNZCV of GetNZCVFromOp(op) right after op and its pseudo-op leaves the host flags = NZCV
+         bool flags_after = false;
+@@ -703,7 +726,8 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
+         ctx.reg_alloc.preserve_flags = flags_before && keeps_flags;
+         // x86Sim Perf 22: SetCheckBit(IsZero(x)) right after the IsZero: its test left ZF = the bit (TestBit: CF)
+         const bool check_of_prev = op == IR::Opcode::A64SetCheckBit && !inst->GetArg(0).IsImmediate() && inst->GetArg(0).GetInst() == prev_inst;
+-        const bool zf_after = check_of_prev && (prev_inst->GetOpcode() == IR::Opcode::IsZero32 || prev_inst->GetOpcode() == IR::Opcode::IsZero64);
++        const bool zf_after = (check_of_prev && (prev_inst->GetOpcode() == IR::Opcode::IsZero32 || prev_inst->GetOpcode() == IR::Opcode::IsZero64)) ||
++                              op == IR::Opcode::A64CheckTarget;
+         const bool cf_after = check_of_prev && prev_inst->GetOpcode() == IR::Opcode::TestBit;
+         // x86Sim: ... and when that SetCheckBit is the last instruction before a CheckBit terminal, the IsZero / TestBit
+         // sets the flag only and the SetCheckBit stores nothing (EmitX64::check_bit_flag_only)
+@@ -725,8 +749,9 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
+                               prev_inst && inst->GetArg(0).GetInst() == prev_inst &&
+                               (prev_inst->GetOpcode() == IR::Opcode::IsZero32 || prev_inst->GetOpcode() == IR::Opcode::IsZero64);
+ 
++        const void* const starts_at = code.getCurr();
+         // Call the relevant Emit* member function.
+-        switch (inst->GetOpcode()) {
++        if (!stored_by_next) switch (inst->GetOpcode()) {
+ #define OPCODE(name, type, ...)            \
+     case IR::Opcode::name:                 \
+         A64EmitX64::Emit##name(ctx, inst); \
+@@ -753,6 +778,12 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
+         host_cf_is_borrow = flags_after ? unsaved && IsSubtraction(op) : host_flags_hold_nzcv && host_cf_is_borrow;
+         host_zf_is_check_bit = zf_after;
+         host_cf_is_check_bit = cf_after;
++        // agent-sim: the code that EmitDirectBranch moves: what set the flags, and the moves since
++        if (unsaved || op == IR::Opcode::IsZero32 || op == IR::Opcode::IsZero64 || op == IR::Opcode::TestBit || op == IR::Opcode::A64CheckTarget) {
++            host_flags_from = starts_at;
++        } else if (op != IR::Opcode::A64SetCheckBit && !(host_flags_hold_nzcv && !flags_after)) {
++            host_flags_from = nullptr;
++        }
+         prev_prev_inst = prev_inst;
+         prev_inst = inst;
+ 
+@@ -779,7 +810,11 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
+     host_cf_is_borrow = false;
+     host_zf_is_check_bit = false;
+     host_cf_is_check_bit = false;
+-    code.int3();
++    if (code.getCurr<const void*>() == last_site_end && ctx.deferred_emits.empty()) {
++        code.align(4);  // agent-sim: it may run on into the next block (LiesBehind): no int3, and the nops up to there belong to it
++    } else {
++        code.int3();
++    }
+ 
+     for (auto& deferred_emit : ctx.deferred_emits) {
+         deferred_emit();
+@@ -1228,8 +1263,14 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
+         for_each_site([&](u64 target, PatchInformation::Kind kind, CodePtr site) {
+             const u64 site_addr = reinterpret_cast<u64>(site);
+             if (kind != PatchInformation::MOV_RCX && site_addr >= begin_u + base_off && site_addr + 8 <= end_u && in_persisted[site_addr - begin_u - base_off]) {
+-                const u64 head = UnlinkedHead(IR::LocationDescriptor{target});
+-                std::memcpy(slab.data() + (site_addr - begin_u - base_off), &head, 8);
++                if (kind == PatchInformation::JG && !conf.enable_cycle_counting) {
++                    const u32 rel = UnlinkedBranch;
++                    std::memcpy(slab.data() + (site_addr + 2 - begin_u - base_off), &rel, 4);
++                    return;
++                }
++                const bool is_short = IsShortSite(static_cast<int>(kind), IR::LocationDescriptor{target});
++                const u64 head = is_short ? ShortUnlinkedHead(IR::LocationDescriptor{target}) : UnlinkedHead(IR::LocationDescriptor{target});
++                std::memcpy(slab.data() + (site_addr - begin_u - base_off), &head, is_short ? 5 : 8);
+             }
+         });
+     }
+@@ -2837,6 +2878,15 @@ void A64EmitX64::GenTerminalHandlers() {
+     } else {
+         code.jmp(code.GetReturnFromRunCodeAddress());
+     }
++    for (int upper = 1; upper <= 2; upper++) {
++        terminal_handler_store_pc_dispatch_short[upper - 1] = code.getCurr<const void*>();
++        code.bts(rax, 31 + upper);
++        code.jmp(terminal_handler_store_pc_dispatch);
++        terminal_handler_store_pc_force_return_short[upper - 1] = code.getCurr<const void*>();
++        code.bts(rax, 31 + upper);
++        code.mov(qword[r15 + JSO(pc)], rax);
++        code.jmp(code.GetForceReturnFromRunCodeAddress());
++    }
+ }
+ 
+ void A64EmitX64::EmitPushRSB(EmitContext& ctx, IR::Inst* inst) {
+@@ -2902,6 +2952,20 @@ void A64EmitX64::EmitSideExitLink(A64EmitContext& ctx, IR::LocationDescriptor ta
+     EmitTerminal(IR::Term::LinkBlock{target}, ctx.Location().SetSingleStepping(false), false);
+ }
+ 
++// agent-sim: the end of a linker's stub: ZF (the check bit) says whether it goes on where the block is linked to. Its terminal
++// takes the PC from the guest register when not.
++void A64EmitX64::EmitA64CheckTarget(A64EmitContext& ctx, IR::Inst* inst) {
++    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    const Xbyak::Reg64 target = ctx.reg_alloc.UseGpr(args[1]);
++    const Xbyak::Reg64 expected = ctx.reg_alloc.ScratchGpr();
++    code.mov(expected, args[2].GetImmediateU64());
++    code.cmp(target, expected);
++    if (conf.enable_cycle_counting || conf.very_verbose_debugging_output) {  // more code comes before the terminal
++        code.sete(code.byte[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, check_bit)]);
++    }
++    exit_pc_reg = static_cast<int>(inst->GetArg(0).GetA64RegRef());
++}
++
+ void A64EmitX64::EmitA64SideExitIf(A64EmitContext& ctx, IR::Inst* inst) {
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+     const IR::Cond cond = args[0].GetImmediateCond();
+@@ -3215,6 +3279,11 @@ void A64EmitX64::EmitA64SetFPSR(A64EmitContext& ctx, IR::Inst* inst) {
+ 
+ void A64EmitX64::EmitA64SetPC(A64EmitContext& ctx, IR::Inst* inst) {
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    if (exit_pc_in_rax) {
++        ctx.reg_alloc.Use(args[0], HostLoc::RAX);
++        code.mov(qword[r15 + JSO(pc)], rax);  // an entry of the RSB that is not linked goes to a handler that reads it there
++        return;
++    }
+     const auto addr = qword[r15 + JSO(pc)];
+     if (args[0].FitsInImmediateS32()) {
+         code.mov(addr, args[0].GetImmediateS32());
+@@ -3445,6 +3514,19 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::LinkBlock terminal, IR::LocationDesc
+         return;
+     }
+ 
++    if (!conf.enable_cycle_counting && conf.shared_translations && IsShortSite(2, terminal.next)) {
++        // agent-sim: a short jmp site, and behind it the way out for a thread that is to stop
++        Xbyak::Label halted;
++        code.cmp(dword[r15 + JSO(halt_reason)], 0);
++        code.jne(halted);
++        EmitTerminalImpl(IR::Term::LinkBlockFast{terminal.next}, initial_location, is_single_step);
++        code.L(halted);
++        const u64 pc = A64::LocationDescriptor{terminal.next}.PC();
++        code.mov(eax, static_cast<u32>(pc));
++        code.jmp(terminal_handler_store_pc_force_return_short[(pc >> 32) - 1]);
++        return;
++    }
++
+     if (conf.enable_cycle_counting) {
+         code.cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
+ 
+@@ -3485,7 +3567,7 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::LinkBlockFast terminal, IR::Location
+     }
+ 
+     if (conf.shared_translations) {
+-        code.align(8);
++        AlignPatchSite(2, terminal.next);
+     }
+     patch_information.Add(terminal.next, PatchInformation::JMP, code.getCurr());
+     if (auto next_bb = GetBasicBlock(terminal.next)) {
+@@ -3493,6 +3575,9 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::LinkBlockFast terminal, IR::Location
+     } else {
+         EmitPatchJmp(terminal.next);
+     }
++    if (conf.shared_translations && IsShortSite(2, terminal.next)) {
++        last_site_end = code.getCurr();
++    }
+ }
+ 
+ void A64EmitX64::EmitTerminalImpl(IR::Term::PopRSBHint, IR::LocationDescriptor initial_location, bool is_single_step) {
+@@ -3501,6 +3586,24 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::PopRSBHint, IR::LocationDescriptor i
+         return;
+     }
+ 
++    if (exit_pc_in_rax) {
++        // agent-sim: as below, with the PC in rax and nothing to add to it: 13 instructions instead of 17. A PC with
++        // something in its top byte matches no entry, and the handler takes that off.
++        exit_pc_in_rax = false;
++        code.mov(rcx, qword[r15 + JSO(invalidate_gen_ptr)]);
++        code.mov(rcx, qword[rcx]);
++        code.cmp(rcx, qword[r15 + JSO(rsb_gen)]);
++        code.jne(terminal_handler_pop_rsb_hint);
++        code.mov(ecx, dword[r15 + JSO(rsb_ptr)]);
++        code.sub(ecx, 1);
++        code.and_(ecx, u32(A64JitState::RSBPtrMask));
++        code.mov(dword[r15 + JSO(rsb_ptr)], ecx);
++        code.cmp(rax, qword[r15 + JSO(rsb_location_descriptors) + rcx * sizeof(u64)]);
++        code.jne(terminal_handler_fast_dispatch_hint);
++        code.jmp(qword[r15 + JSO(rsb_codeptrs) + rcx * sizeof(u64)]);
++        return;
++    }
++
+     // x86Sim Perf 7: the shared pop handler's hit path inline, so every return site has its own indirect jump
+     // (the host's predictor keys on the jump's address: one shared `jmp rax` for every guest return mispredicted 39%
+     // of the time, a third of all mispredicts in a cold Settings launch). Same steps as GenTerminalHandlers'
+@@ -3538,12 +3641,18 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::PopRSBHint, IR::LocationDescriptor i
+ }
+ 
+ void A64EmitX64::EmitTerminalImpl(IR::Term::FastDispatchHint, IR::LocationDescriptor initial_location, bool is_single_step) {
++    const bool pc_in_rax = exit_pc_reg >= 0;
++    if (pc_in_rax) {  // agent-sim: a linker's stub that goes on somewhere else than expected
++        LoadGuestX(rax, exit_pc_reg);
++        code.mov(qword[r15 + JSO(pc)], rax);
++        exit_pc_reg = -1;
++    }
+     if (!conf.HasOptimization(OptimizationFlag::FastDispatch) || is_single_step) {
+         code.ReturnFromRunCode();
+         return;
+     }
+     if (InlineFastDispatch()) {
+-        EmitInlineFastDispatch(initial_location, false);
++        EmitInlineFastDispatch(initial_location, pc_in_rax);
+         return;
+     }
+ 
+@@ -3611,6 +3720,9 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::If terminal, IR::LocationDescriptor
+         EmitTerminal(terminal.then_, initial_location, is_single_step);
+         break;
+     default:
++        if (const auto condition = HostCondition(terminal.if_); condition && EmitDirectBranch(*condition, terminal.then_, terminal.else_, initial_location, is_single_step)) {
++            break;
++        }
+         Xbyak::Label pass = EmitCond(terminal.if_);
+         EmitTerminal(terminal.else_, initial_location, is_single_step);
+         code.L(pass);
+@@ -3620,6 +3732,15 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::If terminal, IR::LocationDescriptor
+ }
+ 
+ void A64EmitX64::EmitTerminalImpl(IR::Term::CheckBit terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
++    if (host_zf_is_check_bit || host_cf_is_check_bit) {
++        // agent-sim: jnz or jnc
++        if (EmitDirectBranch(host_zf_is_check_bit ? 0x5 : 0x3, terminal.else_, terminal.then_, initial_location, is_single_step)) {
++            host_flags_hold_nzcv = false;
++            host_zf_is_check_bit = false;
++            host_cf_is_check_bit = false;
++            return;
++        }
++    }
+     Xbyak::Label fail;
+     if (host_zf_is_check_bit) {  // x86Sim Perf 22: ZF is the bit (0: fail)
+         code.jnz(fail);
+@@ -3644,12 +3765,144 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::CheckHalt terminal, IR::LocationDesc
+     EmitTerminal(terminal.else_, initial_location, is_single_step);
+ }
+ 
++// agent-sim: a short site as it is while it is not linked
++void A64EmitX64::EmitShortSiteUnlinked(const IR::LocationDescriptor& target_desc) {
++    const u8* const start = code.getCurr();
++    const u64 pc = A64::LocationDescriptor{target_desc}.PC();
++    code.db(0xB8);  // mov eax, imm32
++    code.dd(static_cast<u32>(pc));
++    code.jmp(terminal_handler_store_pc_dispatch_short[(pc >> 32) - 1], code.T_NEAR);
++    ASSERT(static_cast<size_t>(code.getCurr() - start) == ShortSiteSize);
++}
++
++// Whether a short site that is a nop runs on into the block at target: nothing comes between but nops and the way out of a
++// conditional jump.
++bool A64EmitX64::LiesBehind(const u8* site, const u8* target) {
++    const u8* at = site + ShortSiteSize;
++    if (target < at || target > at + ShortSiteSize + 3) {
++        return false;
++    }
++    if (target >= at + ShortSiteSize) {
++        if (at[0] != 0x48 || at[1] != 0xB9) {
++            return false;
++        }
++        at += ShortSiteSize;
++    }
++    switch (target - at) {
++    case 0: return true;
++    case 1: return at[0] == 0x90;
++    case 2: return at[0] == 0x66 && at[1] == 0x90;
++    case 3: return at[0] == 0x0F && at[1] == 0x1F && at[2] == 0x00;
++    default: return false;
++    }
++}
++
++// Emits a terminal with two ways, both links that need no look whether to stop, as a jump straight to the target of one of
++// them, and then the other. False: nothing is emitted, it needs the old form, in which the jump goes to a jmp.
++bool A64EmitX64::EmitDirectBranch(u8 condition, IR::Terminal taken, IR::Terminal other, IR::LocationDescriptor initial_location, bool is_single_step) {
++    if (!conf.shared_translations || conf.enable_cycle_counting || conf.halt_check_all_links || is_single_step || !conf.HasOptimization(OptimizationFlag::BlockLinking)) {
++        return false;
++    }
++    const auto forward = [&](const IR::Terminal& terminal) -> std::optional<IR::LocationDescriptor> {
++        const auto* link = boost::get<IR::Term::LinkBlock>(&terminal);
++        if (link && IsShortSite(2, link->next) && A64::LocationDescriptor{link->next}.PC() > A64::LocationDescriptor{initial_location}.PC()) {
++            return link->next;
++        }
++        return std::nullopt;
++    };
++    auto target = forward(taken);
++    auto next = forward(other);
++    if (!target || !next || (A64::LocationDescriptor{*target}.PC() ^ A64::LocationDescriptor{*next}.PC()) >> 32) {
++        return false;
++    }
++    // The way to the block that comes to lie behind this one goes last. The static builder names that block; else it is most
++    // likely the one with the lower address, which the guest runs when it does not branch.
++    if (target->Value() == aot_next || (next->Value() != aot_next && A64::LocationDescriptor{*target}.PC() < A64::LocationDescriptor{*next}.PC())) {
++        std::swap(target, next);
++        condition ^= 1;
++    }
++
++    // The jump starts 2 bytes behind a multiple of 8: then its distance can be replaced at once, the site behind it is in its
++    // place, and the block ends where the next one can start. The nop for that comes before the code that sets the flags, as
++    // the CPU makes a compare and a jump right behind it one operation. That code only computes in registers and can be moved.
++    if (const size_t n = (2 - reinterpret_cast<uintptr_t>(code.getCurr())) & 7) {
++        const u8* const end = code.getCurr<const u8*>();
++        const u8* const from = host_flags_from ? static_cast<const u8*>(host_flags_from) : end;
++        const std::vector<u8> moved(from, end);
++        code.SetCodePtr(from);
++        code.nop(n);
++        for (const u8 byte : moved) {
++            code.db(byte);
++        }
++    }
++    const u8* const site = code.getCurr();
++    code.db(0x0F);  // jcc rel32
++    code.db(0x80 | condition);
++    code.dd(UnlinkedBranch);
++    patch_information.Add(*target, PatchInformation::JG, site);
++    if (const auto block = GetBasicBlock(*target)) {
++        WriteSharedLinkHead(0, site, *target, block->entrypoint);
++    }
++    EmitTerminalImpl(IR::Term::LinkBlockFast{*next}, initial_location, is_single_step);
++    ASSERT(static_cast<size_t>(code.getCurr() - site) == 6 + ShortSiteSize);
++    code.db(0x48);  // mov rcx, imm64: rcx is free between blocks
++    code.db(0xB9);
++    code.db(0xB8);  // mov eax, imm32
++    code.dd(static_cast<u32>(A64::LocationDescriptor{*target}.PC()));
++    code.db(0xEB);  // jmp short: to the site's jmp
++    code.db(static_cast<u8>(-14));
++    code.nop();
++    last_site_end = code.getCurr();
++    return true;
++}
++
++void A64EmitX64::AlignPatchSite(int kind, const IR::LocationDescriptor& target_desc) {
++    if (!IsShortSite(kind, target_desc)) {
++        code.align(8);
++    } else if (const size_t at = reinterpret_cast<uintptr_t>(code.getCurr()) & 7; at > 3) {
++        code.nop(8 - at);
++    }
++}
++
+ // x86Sim shared translations. A jg/jz/jmp site always holds its unlinked form (mov rax, pc; mov [r15+pc], rax;
+ // jcc/jmp dispatcher; 23/22 bytes) and starts 8-byte aligned. Linking replaces only the first 8 bytes, atomically:
+ // `jcc rel32; jmp short <site end>` or `jmp rel32`. A thread inside the site sees either head, and the tail it may
+ // be executing never changes. kind: 0 jg, 1 jz, 2 jmp.
+ void A64EmitX64::WriteSharedLinkHead(int kind, CodePtr site, const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr) {
+     const u64 site_addr = reinterpret_cast<u64>(site);
++    if (kind == 0 && !conf.enable_cycle_counting) {
++        // agent-sim: a conditional jump (EmitDirectBranch): its distance alone changes
++        ASSERT((site_addr & 7) == 2);
++        u32* const where = reinterpret_cast<u32*>(site_addr + 2);
++        u32 rel = UnlinkedBranch;
++        if (target_code_ptr && BlockOfCode::InRel32Reach(reinterpret_cast<const u8*>(site) + 6, target_code_ptr)) {
++            rel = static_cast<u32>(reinterpret_cast<u64>(target_code_ptr) - (site_addr + 6));
++        }
++        if (__atomic_load_n(where, __ATOMIC_RELAXED) != rel) {
++            __atomic_store_n(where, rel, __ATOMIC_RELEASE);
++        }
++        return;
++    }
++    if (IsShortSite(kind, target_desc)) {
++        // agent-sim: the other three bytes belong to the instructions around it and stay as they are
++        ASSERT((site_addr & 7) <= 3);
++        u64* const bytes = reinterpret_cast<u64*>(site_addr & ~u64(7));
++        const int shift = static_cast<int>(site_addr & 7) * 8;
++        u64 insn = ShortUnlinkedHead(target_desc);
++        if (target_code_ptr && LiesBehind(reinterpret_cast<const u8*>(site), reinterpret_cast<const u8*>(target_code_ptr))) {
++            insn = FallThroughHead;
++        } else if (target_code_ptr && BlockOfCode::InRel32Reach(reinterpret_cast<const u8*>(site) + 5, target_code_ptr)) {
++            const s64 rel = static_cast<s64>(reinterpret_cast<u64>(target_code_ptr)) - static_cast<s64>(site_addr + 5);
++            ASSERT(rel == static_cast<s32>(rel));
++            insn = 0xE9u | static_cast<u64>(static_cast<u32>(rel)) << 8;
++        }
++        const u64 before = __atomic_load_n(bytes, __ATOMIC_RELAXED);
++        const u64 after = (before & ~(0xFF'FFFF'FFFFull << shift)) | insn << shift;
++        if (after != before) {
++            __atomic_store_n(bytes, after, __ATOMIC_RELEASE);
++        }
++        return;
++    }
+     ASSERT((site_addr & 7) == 0);
+     u64 head;
+     if (target_code_ptr && !BlockOfCode::InRel32Reach(reinterpret_cast<const u8*>(site) + 8, target_code_ptr)) {
+@@ -3688,6 +3941,13 @@ void A64EmitX64::EmitSharedPatchSite(int kind, const IR::LocationDescriptor& tar
+         WriteSharedLinkHead(kind, site, target_desc, target_code_ptr);
+         return;
+     }
++    if (IsShortSite(kind, target_desc)) {
++        EmitShortSiteUnlinked(target_desc);
++        if (target_code_ptr) {
++            WriteSharedLinkHead(kind, site, target_desc, target_code_ptr);
++        }
++        return;
++    }
+     // always the 10-byte `mov rax, imm64` (48 B8 imm64): no instruction may start inside the 8-byte head
+     code.db(0x48);
+     code.db(0xB8);
+diff --git a/src/dynarmic/backend/x64/a64_emit_x64.h b/src/dynarmic/backend/x64/a64_emit_x64.h
+index 66f6948..b18906b 100644
+--- a/src/dynarmic/backend/x64/a64_emit_x64.h
++++ b/src/dynarmic/backend/x64/a64_emit_x64.h
+@@ -92,6 +92,8 @@ public:
+     /// x86Sim Speed 18 (chunked AOT image): when set, Emit appends the block's direct successors (link targets, call
+     /// return addresses) here, so a static builder can follow them.
+     std::vector<u64>* aot_successors = nullptr;
++    /// agent-sim: the block the static builder translates next (0: not known), which comes to lie directly behind this one
++    u64 aot_next = 0;
+     /// Save only the code from code_off on (one chunk's slot) as an "A64CK01" chunk file; offsets stay slab-absolute.
+     size_t SaveChunk(const std::string& path, const u8 cache_uuid[16], u64 build_id, u64 cache_lo, u64 cache_hi, u64 code_off);
+     /// Start a chunk: drop every registered block and emit from code_off on.
+@@ -194,6 +196,17 @@ protected:
+     static u64 UnlinkedHead(const IR::LocationDescriptor& target_desc) {
+         return 0xB848u | (A64::LocationDescriptor{target_desc}.PC() << 16);
+     }
++    // agent-sim: a jmp site is short when its target lies below 0x3'0000'0000, as all of iOS's shared cache and the own
++    // code of apps and most services do: `mov eax, <the lower half of the PC>` and a jmp to the prelude's entry for the
++    // upper half (1 or 2), 10 bytes instead of 15. Linking replaces the `mov` alone: 5 bytes, which have to lie within 8 aligned ones.
++    static bool IsShortSite(int kind, const IR::LocationDescriptor& target_desc) {
++        const u64 upper = A64::LocationDescriptor{target_desc}.PC() >> 32;
++        return kind == 2 && (upper == 1 || upper == 2);
++    }
++    static u64 ShortUnlinkedHead(const IR::LocationDescriptor& target_desc) {
++        return 0xB8u | (A64::LocationDescriptor{target_desc}.PC() & 0xFFFF'FFFF) << 8;
++    }
++    void AlignPatchSite(int kind, const IR::LocationDescriptor& target_desc);
+     void ClearFastDispatchTable();
+     // x86Sim Perf 14: pinned guest registers (UserConfig::pinned_regs) in r12/r13/r14
+     static size_t GuestRegOffset(int guest) {
+@@ -232,8 +245,27 @@ protected:
+     // x86Sim Load 1: unlinked shared link sites jump here with the guest PC in rax (EmitSharedPatchSite)
+     const void* terminal_handler_store_pc_dispatch = nullptr;
+     const void* terminal_handler_store_pc_return = nullptr;
++    const void* terminal_handler_store_pc_dispatch_short[2] = {};  // agent-sim: by the upper half of the PC, 1 or 2 (IsShortSite)
++    const void* terminal_handler_store_pc_force_return_short[2] = {};
++    // agent-sim: what the last instructions of a block leave to its terminal
++    bool exit_pc_in_rax = false;  // RET: the PC is in rax, too
++    int exit_pc_reg = -1;         // a linker's stub: the PC is what this guest register holds (EmitA64CheckTarget)
+     // a shared link site: 10-byte `mov rax, pc` head + jcc (6) / jmp (5)
+     static constexpr size_t SharedSiteSize(int kind) { return kind == 2 ? 15 : 16; }
++    static constexpr size_t ShortSiteSize = 10;
++    void EmitShortSiteUnlinked(const IR::LocationDescriptor& target_desc);
++    // agent-sim: a block that goes on in the one directly behind it needs no jump. A short site that is linked to that block
++    // becomes one nop of 10 bytes: these five, and the site's jmp to the prelude, which stays as it is, as the nop's address.
++    static constexpr u64 FallThroughHead = 0x84'1F0F'2E66;  // nop word cs:[rcx + rbp * 8 + disp32]
++    static bool LiesBehind(const u8* site, const u8* target);
++    const void* last_site_end = nullptr;  // where the last short site ends
++    // agent-sim: a conditional jump that goes straight to its target (kind 0, which nothing else has in shared translations):
++    // `jcc rel32`, of which linking replaces the distance; a short site for the other way; and the way out, where the jump
++    // goes while it is not linked: `mov eax, <the lower half of its target>` and a short jmp to the jmp that the site ends
++    // in. The way out is the constant of a `mov rcx, imm64`, so that a site which is a nop runs on over it.
++    bool EmitDirectBranch(u8 condition, IR::Terminal taken, IR::Terminal other, IR::LocationDescriptor initial_location, bool is_single_step);
++    static constexpr u32 UnlinkedBranch = ShortSiteSize + 2;  // the distance of the way out
++    const void* host_flags_from = nullptr;  // where the code starts that sets the host's flags for the terminal
+     // x86Sim Perf 1: the code pointer of an RSB entry whose target is not linked (not translated yet, or a site in
+     // the mapped AOT image, whose sites are only linked at load to blocks of the image). It was ReturnFromRunCode:
+     // the dispatcher's C++ LookupBlock on every such return, even when the RSB predicted it (cold Settings: ~77M
+diff --git a/src/dynarmic/backend/x64/a64_interface.cpp b/src/dynarmic/backend/x64/a64_interface.cpp
+index 0d8c2b6..82858ab 100644
+--- a/src/dynarmic/backend/x64/a64_interface.cpp
++++ b/src/dynarmic/backend/x64/a64_interface.cpp
+@@ -281,13 +281,15 @@ public:
+         GetBlock(IR::LocationDescriptor{location_descriptor});
+         pretranslating = false;
+     }
+-    bool PretranslateCollect(u64 location_descriptor, std::vector<u64>& successors) {
++    bool PretranslateCollect(u64 location_descriptor, std::vector<u64>& successors, u64 next) {
+         const u64 before = shared ? shared->stats.blocks : 0;
+         emitter.aot_successors = &successors;
++        emitter.aot_next = next;
+         pretranslating = true;
+         GetBlock(IR::LocationDescriptor{location_descriptor});
+         pretranslating = false;
+         emitter.aot_successors = nullptr;
++        emitter.aot_next = 0;
+         return !shared || shared->stats.blocks != before;
+     }
+ 
+@@ -1070,8 +1072,8 @@ void Jit::Pretranslate(std::uint64_t location_descriptor) {
+     impl->Pretranslate(location_descriptor);
+ }
+ 
+-bool Jit::PretranslateCollect(std::uint64_t location_descriptor, std::vector<std::uint64_t>& successors) {
+-    return impl->PretranslateCollect(location_descriptor, successors);
++bool Jit::PretranslateCollect(std::uint64_t location_descriptor, std::vector<std::uint64_t>& successors, std::uint64_t next) {
++    return impl->PretranslateCollect(location_descriptor, successors, next);
+ }
+ 
+ void Jit::BeginChunk(SharedCode& shared, std::uint64_t code_off) {
+diff --git a/src/dynarmic/backend/x64/emit_x64.cpp b/src/dynarmic/backend/x64/emit_x64.cpp
+index f164e32..de90e30 100644
+--- a/src/dynarmic/backend/x64/emit_x64.cpp
++++ b/src/dynarmic/backend/x64/emit_x64.cpp
+@@ -344,6 +344,10 @@ void EmitX64::PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, I
+     code.mov(index_reg.cvt32(), dword[r15 + code.GetJitStateInfo().offsetof_rsb_ptr]);
+ 
+     code.mov(loc_desc_reg, target.Value());
++    if (rsb_stores_at) {
++        code.mov(qword[r15 + *rsb_stores_at], loc_desc_reg);
++        rsb_stores_at.reset();
++    }
+ 
+     if (atomic_patch_sites) {
+         // the imm64 of `mov rcx, imm64` (bytes 2-9) must be 8-byte aligned
+@@ -540,6 +544,29 @@ void EmitX64::EmitAddCycles(size_t cycles) {
+     code.sub(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], static_cast<u32>(cycles));
+ }
+ 
++std::optional<u8> EmitX64::HostCondition(IR::Cond cond) const {
++    if (!host_flags_hold_nzcv || !HostFlagsCover(cond)) {
++        return std::nullopt;
++    }
++    switch (cond) {
++    case IR::Cond::EQ: return 0x4;
++    case IR::Cond::NE: return 0x5;
++    case IR::Cond::CS: return host_cf_is_borrow ? 0x3 : 0x2;
++    case IR::Cond::CC: return host_cf_is_borrow ? 0x2 : 0x3;
++    case IR::Cond::MI: return 0x8;
++    case IR::Cond::PL: return 0x9;
++    case IR::Cond::VS: return 0x0;
++    case IR::Cond::VC: return 0x1;
++    case IR::Cond::HI: return 0x7;
++    case IR::Cond::LS: return 0x6;
++    case IR::Cond::GE: return 0xD;
++    case IR::Cond::LT: return 0xC;
++    case IR::Cond::GT: return 0xF;
++    case IR::Cond::LE: return 0xE;
++    default: return std::nullopt;
++    }
++}
++
+ Xbyak::Label EmitX64::EmitCond(IR::Cond cond) {
+     Xbyak::Label pass;
+ 
+diff --git a/src/dynarmic/backend/x64/emit_x64.h b/src/dynarmic/backend/x64/emit_x64.h
+index 189e078..d45960a 100644
+--- a/src/dynarmic/backend/x64/emit_x64.h
++++ b/src/dynarmic/backend/x64/emit_x64.h
+@@ -201,6 +201,7 @@ protected:
+     Xbyak::Label EmitCond(IR::Cond cond);
+     BlockDescriptor RegisterBlock(const IR::LocationDescriptor& location_descriptor, CodePtr entrypoint, size_t size);
+     void PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, IR::LocationDescriptor target);
++    std::optional<size_t> rsb_stores_at;  // agent-sim: where in the JIT state PushRSB stores its location, too: BL's x30
+     // x86Sim Perf 14: the guest NZCV (x64 flag layout) kept in a host register (UserConfig::pinned_regs entry 32)
+     std::optional<Xbyak::Reg32> nzcv_pinned;
+     // x86Sim Perf 21: the host flags still are the guest NZCV just stored (SetNZCV of the flags captured right after
+@@ -221,6 +222,8 @@ protected:
+     bool HostFlagsCover(IR::Cond cond) const {
+         return host_cf_is_borrow || (cond != IR::Cond::HI && cond != IR::Cond::LS);
+     }
++    // agent-sim: ... and when they do, the number of the jcc for it
++    std::optional<u8> HostCondition(IR::Cond cond) const;
+ 
+     void EmitVerboseDebuggingOutput(RegAlloc& reg_alloc);
+ 
+diff --git a/src/dynarmic/frontend/A64/a64_ir_emitter.cpp b/src/dynarmic/frontend/A64/a64_ir_emitter.cpp
+index 4b0706e..6d1e327 100644
+--- a/src/dynarmic/frontend/A64/a64_ir_emitter.cpp
++++ b/src/dynarmic/frontend/A64/a64_ir_emitter.cpp
+@@ -34,6 +34,12 @@ void IREmitter::SideExitIfBit(const IR::U1& bit, bool when, const LocationDescri
+     Inst(Opcode::A64SideExitIfBit, bit, Imm1(when), Imm64(IR::LocationDescriptor{target}.Value()));
+ }
+ 
++// agent-sim: the end of a linker's stub, which goes on at `target`, the value of `reg` (A64StubLinkPass): the check bit says
++// whether that is `expected`
++void IREmitter::CheckTarget(Reg reg, const IR::U64& target, u64 expected) {
++    Inst(Opcode::A64CheckTarget, IR::Value{reg}, target, Imm64(expected));
++}
++
+ IR::U1 IREmitter::GetCFlag() {
+     return Inst<IR::U1>(Opcode::A64GetCFlag);
+ }
+diff --git a/src/dynarmic/frontend/A64/a64_ir_emitter.h b/src/dynarmic/frontend/A64/a64_ir_emitter.h
+index dd487ba..d6d3842 100644
+--- a/src/dynarmic/frontend/A64/a64_ir_emitter.h
++++ b/src/dynarmic/frontend/A64/a64_ir_emitter.h
+@@ -39,6 +39,7 @@ public:
+     void SideExitIf(IR::Cond cond, const LocationDescriptor& target);
+     // x86Sim: ... when bit == when
+     void SideExitIfBit(const IR::U1& bit, bool when, const LocationDescriptor& target);
++    void CheckTarget(Reg reg, const IR::U64& target, u64 expected);
+     IR::U1 GetCFlag();
+     IR::U32 GetNZCVRaw();
+     void SetNZCVRaw(IR::U32 value);
+diff --git a/src/dynarmic/interface/A64/a64.h b/src/dynarmic/interface/A64/a64.h
+index e66ca49..c876cfd 100644
+--- a/src/dynarmic/interface/A64/a64.h
++++ b/src/dynarmic/interface/A64/a64.h
+@@ -109,8 +109,8 @@ public:
+     void Pretranslate(std::uint64_t location_descriptor);
+ 
+     /// x86Sim Speed 18 (chunked AOT image). Translate a block and append its direct successors (link targets, call
+-    /// return addresses); false if it was already translated.
+-    bool PretranslateCollect(std::uint64_t location_descriptor, std::vector<std::uint64_t>& successors);
++    /// return addresses); false if it was already translated. agent-sim: next is the block that is translated after it (0: not known).
++    bool PretranslateCollect(std::uint64_t location_descriptor, std::vector<std::uint64_t>& successors, std::uint64_t next = 0);
+     /// Drop every registered block and emit from this offset (from the code begin) on.
+     static void BeginChunk(SharedCode& shared, std::uint64_t code_off);
+     /// Current emit offset from the code begin; total slab capacity.
+diff --git a/src/dynarmic/ir/microinstruction.cpp b/src/dynarmic/ir/microinstruction.cpp
+index c8f7920..4eecccf 100644
+--- a/src/dynarmic/ir/microinstruction.cpp
++++ b/src/dynarmic/ir/microinstruction.cpp
+@@ -576,6 +576,7 @@ bool Inst::MayHaveSideEffects() const {
+         || op == Opcode::CallHostFunction
+         || op == Opcode::A64SideExitIf
+         || op == Opcode::A64SideExitIfBit
++        || op == Opcode::A64CheckTarget
+         || op == Opcode::A64DataCacheOperationRaised
+         || op == Opcode::A64InstructionCacheOperationRaised
+         || IsSetCheckBitOperation()
+diff --git a/src/dynarmic/ir/opcodes.inc b/src/dynarmic/ir/opcodes.inc
+index 7855327..a693cc9 100644
+--- a/src/dynarmic/ir/opcodes.inc
++++ b/src/dynarmic/ir/opcodes.inc
+@@ -45,6 +45,7 @@ A32OPC(SetFpscrNZCV,                                        Void,           NZCV
+ A64OPC(SetCheckBit,                                         Void,           U1                                                              )
+ A64OPC(SideExitIf,                                          Void,           Cond,           U64                                             )
+ A64OPC(SideExitIfBit,                                       Void,           U1,             U1,             U64                             )
++A64OPC(CheckTarget,                                         Void,           A64Reg,         U64,            U64                             )
+ A64OPC(GetCFlag,                                            U1,                                                                             )
+ A64OPC(GetNZCVRaw,                                          U32,                                                                            )
+ A64OPC(SetNZCVRaw,                                          Void,           U32                                                             )
+diff --git a/src/dynarmic/ir/opt/a64_stub_link_pass.cpp b/src/dynarmic/ir/opt/a64_stub_link_pass.cpp
+index 67b151f..791bec4 100644
+--- a/src/dynarmic/ir/opt/a64_stub_link_pass.cpp
++++ b/src/dynarmic/ir/opt/a64_stub_link_pass.cpp
+@@ -2,6 +2,10 @@
+  * SPDX-License-Identifier: 0BSD
+  */
+ 
++#include <algorithm>
++#include <iterator>
++#include <optional>
++
+ #include <boost/variant/get.hpp>
+ #include <mcl/stdint.hpp>
+ 
+@@ -47,7 +51,38 @@ void A64StubLinkPass(IR::Block& block, A64::UserCallbacks* cb) {
+     A64::IREmitter ir{block};
+     ir.SetInsertionPointAfter(set_pc);
+     const IR::U64 loaded{IR::Value{load}};
+-    ir.SetCheckBit(ir.IsZero(IR::U64{ir.Sub(loaded, ir.Imm64(*target))}));
++
++    // agent-sim: the register the jump takes its target from holds it at the end of the block, too. So the PC is stored only
++    // when the target is another one than expected (EmitA64CheckTarget), and what the register held before the load, the
++    // page of the slot, not at all: the slot could just be read, so nobody sees that value in a fault.
++    std::optional<A64::Reg> holder;
++    for (auto& inst : block) {
++        if (inst.GetOpcode() != IR::Opcode::A64SetX && inst.GetOpcode() != IR::Opcode::A64SetW)
++            continue;
++        const A64::Reg reg = inst.GetArg(0).GetA64RegRef();
++        IR::Inst* value = inst.GetArg(1).IsImmediate() ? nullptr : inst.GetArg(1).GetInst();
++        while (value && value->GetOpcode() == IR::Opcode::Identity)
++            value = value->GetArg(0).IsImmediate() ? nullptr : value->GetArg(0).GetInst();
++        if (value == load)
++            holder = reg;
++        else if (holder == reg)
++            holder.reset();
++    }
++    if (holder) {
++        ir.CheckTarget(*holder, loaded, *target);
++        block.Instructions().erase(*set_pc);
++        set_pc->Invalidate();
++        const auto at = std::find_if(block.begin(), block.end(), [&](const IR::Inst& inst) { return &inst == load; });
++        if (at != block.begin()) {
++            IR::Inst& before = *std::prev(at);
++            if (before.GetOpcode() == IR::Opcode::A64SetX && before.GetArg(0).GetA64RegRef() == *holder && before.GetArg(1).IsImmediate()) {
++                block.Instructions().erase(before);
++                before.Invalidate();
++            }
++        }
++    } else {
++        ir.SetCheckBit(ir.IsZero(IR::U64{ir.Sub(loaded, ir.Imm64(*target))}));
++    }
+ 
+     const auto here = A64::LocationDescriptor{block.Location()};
+     block.ReplaceTerminal(IR::Term::CheckBit{IR::Term::LinkBlock{here.SetPC(*target)}, IR::Term::FastDispatchHint{}});

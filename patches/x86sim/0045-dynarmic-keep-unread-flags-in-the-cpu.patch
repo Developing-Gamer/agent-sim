@@ -1,0 +1,622 @@
+Condition flags that nobody reads are not saved
+
+An ARM instruction that compares sets four flags, and they stay until the next one that sets them. So the translator saved
+them each time: five instructions, in two of five blocks. But nearly always only the branch or the select right behind
+reads them, and those take the CPU's own flags already.
+
+A block now looks at the code behind it. When all of that sets the flags again before it reads them, they are not saved:
+they stay in the CPU's own flags, and the compare and the jump become one operation of the CPU. It follows every way the
+code can go on, calls too, since the compiler moves instructions that repeat into small functions which may take flags
+from their caller and give some back. Where it cannot tell, the flags are saved as before.
+
+The code behind a block has to stay as it is for this, so it is done for iOS's shared cache only (constant_code_lo and
+constant_code_hi, which 0047 sets). A signal handler or a debugger that looks at a thread there may see older flags.
+
+New here: x86Sim 0.19.1 saves them always. The codegen version comes with 0047.
+
+diff --git a/src/dynarmic/backend/x64/a64_emit_x64.cpp b/src/dynarmic/backend/x64/a64_emit_x64.cpp
+index 01c7400..cc01a09 100644
+--- a/src/dynarmic/backend/x64/a64_emit_x64.cpp
++++ b/src/dynarmic/backend/x64/a64_emit_x64.cpp
+@@ -267,6 +267,331 @@ std::string A64EmitX64::BlockCountHistogram() {
+     return s;
+ }
+ 
++// agent-sim: whether an instruction only moves registers, so that the host's flags survive it (RegAlloc::preserve_flags)
++static bool OnlyMovesRegisters(IR::Opcode op) {
++    switch (op) {
++    case IR::Opcode::A64GetW:
++    case IR::Opcode::A64GetX:
++    case IR::Opcode::A64GetSP:
++    case IR::Opcode::A64GetS:
++    case IR::Opcode::A64GetD:
++    case IR::Opcode::A64GetQ:
++    case IR::Opcode::A64SetW:
++    case IR::Opcode::A64SetX:
++    case IR::Opcode::A64SetSP:
++    case IR::Opcode::Identity:
++        return true;
++    default:
++        return false;
++    }
++}
++
++static bool IsConditionalSelect(IR::Opcode op) {
++    return op == IR::Opcode::ConditionalSelect32 || op == IR::Opcode::ConditionalSelect64 || op == IR::Opcode::ConditionalSelectNZCV;
++}
++
++static bool IsSubtraction(IR::Opcode op) {
++    return op == IR::Opcode::Sub32 || op == IR::Opcode::Sub64;
++}
++
++// agent-sim: condition flags that nobody reads are not saved.
++//
++// Saving the guest's flags takes five instructions (xor; cmc; lahf; seto; mov), and two of five blocks did it. Nearly all
++// of them compare something for the branch or the select right behind, which takes the host's flags (Perf 21), and the
++// code after that compares something else before anyone looks at the saved ones again. So a block looks at the code
++// behind it: when that overwrites the flags first, they stay in the host's flags only, and the compare and the jump
++// become one operation of the CPU.
++//
++// This needs the code behind the block to stay as it is: it is done for iOS's shared cache only
++// (UserConfig::constant_code_lo). Whoever looks at a thread between two blocks (a signal's context, a debugger) may see
++// older flags there; the thread itself overwrites them before it reads them.
++namespace {
++
++enum class FlagUse {
++    None,     // neither reads nor sets them
++    Sets,     // overwrites all four
++    Jumps,    // B
++    Forks,    // CBZ, CBNZ, TBZ, TBNZ
++    Calls,    // BL
++    Returns,  // RET
++    Leaves,   // BR x16: out of the library, where a linker's stub does it (IsStub)
++    Unknown,  // anything else: taken as if it read them
++};
++
++FlagUse UseOfFlags(u32 w) {
++    switch (w >> 25 & 0b1111) {
++    case 0b1000:
++    case 0b1001:  // data processing with an immediate
++        if ((w & 0x1F800000) == 0x11000000) {
++            return w >> 29 & 1 ? FlagUse::Sets : FlagUse::None;  // ADD, SUB
++        }
++        if ((w & 0x1F800000) == 0x11800000) {
++            return FlagUse::Unknown;  // with memory tags; MIN, MAX
++        }
++        return (w & 0x7F800000) == 0x72000000 ? FlagUse::Sets : FlagUse::None;  // ANDS; the rest of the group
++    case 0b0100:
++    case 0b0110:
++    case 0b1100:
++    case 0b1110:  // loads and stores
++        return FlagUse::None;
++    case 0b0101:
++    case 0b1101:  // data processing with registers
++        switch (w >> 24 & 0b11111) {
++        case 0b01010:  // AND, BIC, ORR, EOR, ...
++            return (w >> 29 & 3) == 3 ? FlagUse::Sets : FlagUse::None;
++        case 0b01011:  // ADD, SUB
++            return w >> 29 & 1 ? FlagUse::Sets : FlagUse::None;
++        case 0b11011:  // MADD, MSUB, ...
++            return FlagUse::None;
++        case 0b11010:
++            if ((w & 0x20E00000) == 0x00C00000) {
++                return FlagUse::None;  // with one or two operands: UDIV, LSLV, RBIT, ...
++            }
++            return FlagUse::Unknown;  // ADC, CCMP, CSEL, ...
++        default:
++            return FlagUse::Unknown;
++        }
++    case 0b0111:
++    case 0b1111:  // SIMD and floating point
++        if ((w & 0xFF20FC07) == 0x1E202000 || (w & 0xFFFFFC00) == 0x1E7E0000) {
++            return FlagUse::Sets;  // FCMP, FCMPE; FJCVTZS
++        }
++        if ((w & 0xFF200400) == 0x1E200400) {
++            return FlagUse::Unknown;  // FCCMP, FCSEL
++        }
++        return FlagUse::None;
++    case 0b1010:
++    case 0b1011:  // branches and system instructions
++        if ((w & 0x7C000000) == 0x14000000) {
++            return w >> 31 ? FlagUse::Calls : FlagUse::Jumps;
++        }
++        if ((w & 0x7C000000) == 0x34000000) {
++            return FlagUse::Forks;
++        }
++        if ((w & 0xFE000000) == 0xD6000000) {
++            if (w == 0xD61F0200) {
++                return FlagUse::Leaves;
++            }
++            return (w & 0xFFFFFC1F) == 0xD65F0000 ? FlagUse::Returns : FlagUse::Unknown;  // BLR: WebCore has code in assembly
++                                                                                         // that keeps its flags across one
++        }
++        if ((w & 0xFFFFF01F) == 0xD503201F || (w & 0xFFFFF01F) == 0xD503301F) {
++            return FlagUse::None;  // hints; barriers, CLREX
++        }
++        if ((w & 0xFFF00000) == 0xD5300000) {
++            return (w & 0xFFFFFFE0) == 0xD53B4200 ? FlagUse::Unknown : FlagUse::None;  // MRS, of NZCV
++        }
++        if ((w & 0xFFE0001F) == 0xD4200000) {
++            return FlagUse::None;  // BRK: a trap, nothing runs behind it
++        }
++        return FlagUse::Unknown;  // B.cond, SVC, MSR, ...
++    default:
++        return FlagUse::Unknown;
++    }
++}
++
++s64 BranchOffset(u32 w, int low_bit, int bits) {
++    return static_cast<s64>(static_cast<u64>(w) << (64 - low_bit - bits)) >> (64 - bits) << 2;
++}
++
++}  // namespace
++
++std::optional<u32> A64EmitX64::ConstantCode(u64 pc) const {
++    if (pc < conf.constant_code_lo || pc >= conf.constant_code_hi) {
++        return std::nullopt;
++    }
++    return conf.callbacks->MemoryReadCode(pc);
++}
++
++// Whether the BR x16 at pc belongs to a linker's stub (ADRP; LDR or ADD; BR), which goes on in another library's function.
++// A switch may jump through x16 as well.
++bool A64EmitX64::IsStub(u64 pc) const {
++    const auto page = ConstantCode(pc - 8);
++    const auto low = ConstantCode(pc - 4);
++    return page && low && (*page & 0x9F00001F) == 0x90000010 && ((*low & 0xFFC003FF) == 0xF9400210 || (*low & 0xFFC003FF) == 0x91000210);
++}
++
++// Whether every way on from pc overwrites the flags before anything reads them. It gives up after a while.
++//
++// By the calling convention the flags mean nothing where a function starts and where it returns to. But the compiler also
++// moves instructions that repeat into small functions of their own ("outlining"), and such a function may read flags of its
++// caller and return flags to it. It never has a conditional branch. So a call is followed into the function and back, and
++// where the code that set the flags returns itself, they end only if a conditional branch came between (`branched`).
++bool A64EmitX64::FlagsOverwrittenFrom(u64 pc, bool branched) const {
++    struct Way {
++        u64 pc;
++        bool branched;
++        size_t depth;
++        std::array<u64, 4> returns;  // where the calls it is in return to
++    };
++    std::array<Way, 8> others;  // where else the code goes on
++    size_t n = 0;
++    Way way{pc, branched, 0, {}};
++    for (int left = 256; left > 0; left--) {
++        const auto w = ConstantCode(way.pc);
++        if (!w) {
++            return false;
++        }
++        bool ends = false;
++        switch (UseOfFlags(*w)) {
++        case FlagUse::None:
++            way.pc += 4;
++            break;
++        case FlagUse::Calls:
++            if (way.depth == way.returns.size()) {
++                return false;
++            }
++            way.returns[way.depth++] = way.pc + 4;
++            way.pc += BranchOffset(*w, 0, 26);
++            break;
++        case FlagUse::Jumps:
++            way.pc += BranchOffset(*w, 0, 26);
++            break;
++        case FlagUse::Forks:
++            if (n == others.size()) {
++                return false;
++            }
++            way.branched = true;
++            others[n] = way;
++            others[n++].pc += *w >> 25 & 1 ? BranchOffset(*w, 5, 14) : BranchOffset(*w, 5, 19);
++            way.pc += 4;
++            break;
++        case FlagUse::Returns:
++            if (way.depth > 0) {
++                way.pc = way.returns[--way.depth];
++            } else if (way.branched) {
++                ends = true;
++            } else {
++                return false;
++            }
++            break;
++        case FlagUse::Leaves:
++            if (!IsStub(way.pc)) {
++                return false;
++            }
++            ends = true;
++            break;
++        case FlagUse::Sets:
++            ends = true;
++            break;
++        default:
++            return false;
++        }
++        if (ends) {
++            if (n == 0) {
++                return true;
++            }
++            way = others[--n];
++        }
++    }
++    return false;
++}
++
++// Whether the flags a block leaves are overwritten before anything reads them. Its last instruction says where it goes on
++// (the terminal has the same places in many forms).
++bool A64EmitX64::FlagsEndWith(u64 end) const {
++    const auto last = ConstantCode(end - 4);
++    if (!last) {
++        return false;
++    }
++    if ((*last & 0xFF000000) == 0x54000000) {  // B.cond; DropUnreadFlags has looked at its condition
++        return FlagsOverwrittenFrom(end - 4 + BranchOffset(*last, 5, 19), true) && FlagsOverwrittenFrom(end, true);
++    }
++    switch (UseOfFlags(*last)) {
++    case FlagUse::None:
++    case FlagUse::Sets:
++        return FlagsOverwrittenFrom(end, false);
++    case FlagUse::Unknown:
++        return false;
++    default:
++        return FlagsOverwrittenFrom(end - 4, false);
++    }
++}
++
++namespace {
++
++// Whether the host's flags after this instruction are the guest's: but for a subtraction's CF (EmitX64::host_cf_is_borrow)
++bool SetsHostFlags(const IR::Inst& inst) {
++    switch (inst.GetOpcode()) {
++    case IR::Opcode::Add32:
++    case IR::Opcode::Add64:
++        return inst.GetArg(2).IsImmediate() && !inst.GetArg(2).GetU1();
++    case IR::Opcode::Sub32:
++    case IR::Opcode::Sub64:
++        return inst.GetArg(2).IsImmediate() && inst.GetArg(2).GetU1();
++    case IR::Opcode::And32:
++    case IR::Opcode::And64:
++    case IR::Opcode::AndNot32:
++    case IR::Opcode::AndNot64:
++        return true;
++    default:
++        return false;
++    }
++}
++
++}  // namespace
++
++// Takes GetNZCVFromOp and A64SetNZCV out where nothing needs them. What reads the flags inside the block gets the host's,
++// as long as only moves come between: the same rule as in Emit.
++void A64EmitX64::DropUnreadFlags(A64EmitContext& ctx) {
++    IR::Block& block = ctx.block;
++    const u64 pc = ctx.Location().PC();
++    if (pc < conf.constant_code_lo || pc >= conf.constant_code_hi || ctx.IsSingleStep() || conf.enable_cycle_counting || conf.very_verbose_debugging_output) {
++        return;
++    }
++
++    std::optional<bool> end_with_block;  // FlagsEndWith, asked once
++    const auto unread_from = [&](IR::Block::iterator iter, bool borrow) {
++        const auto host_answers = [&](IR::Cond cond) { return borrow || (cond != IR::Cond::HI && cond != IR::Cond::LS); };
++        bool held = true;  // by the host's flags
++        for (; iter != block.end(); ++iter) {
++            const IR::Opcode op = iter->GetOpcode();
++            if (op == IR::Opcode::A64SetNZCV || op == IR::Opcode::A64SetNZCVRaw) {
++                return true;
++            }
++            if (IsConditionalSelect(op)) {
++                if (!held || !host_answers(iter->GetArg(0).GetCond())) {
++                    return false;
++                }
++                continue;
++            }
++            if (iter->ReadsFromCPSR() || iter->CausesCPUException() || op == IR::Opcode::A64SideExitIfBit || op == IR::Opcode::CallHostFunction) {
++                return false;
++            }
++            held = held && OnlyMovesRegisters(op);
++        }
++        if (const auto* branch = boost::get<IR::Term::If>(&block.TerminalRef());
++            branch && branch->if_ != IR::Cond::AL && branch->if_ != IR::Cond::NV && (!held || !host_answers(branch->if_))) {
++            return false;
++        }
++        if (!end_with_block) {
++            end_with_block = FlagsEndWith(A64::LocationDescriptor{block.EndLocation()}.PC());
++        }
++        return *end_with_block;
++    };
++
++    IR::Inst* before = nullptr;  // the instruction before the last
++    IR::Inst* last = nullptr;
++    for (auto iter = block.begin(); iter != block.end();) {
++        IR::Inst* const inst = &*iter;
++        ++iter;
++        if (inst->GetOpcode() == IR::Opcode::A64SetNZCV && !inst->GetArg(0).IsImmediate() && inst->GetArg(0).GetInst() == last
++            && last->GetOpcode() == IR::Opcode::GetNZCVFromOp && last->UseCount() == 1 && !last->GetArg(0).IsImmediate()
++            && last->GetArg(0).GetInst() == before && SetsHostFlags(*before) && unread_from(iter, IsSubtraction(before->GetOpcode()))) {
++            block.Instructions().erase(*inst);
++            inst->Invalidate();
++            block.Instructions().erase(*last);
++            last->Invalidate();
++            ctx.unsaved_flags.push_back(before);
++            last = before;
++            before = nullptr;
++            continue;
++        }
++        before = last;
++        last = inst;
++    }
++}
++
+ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
+     if (conf.very_verbose_debugging_output) {
+         std::puts(IR::DumpBlock(block).c_str());
+@@ -318,6 +643,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
+     A64EmitContext ctx{conf, reg_alloc, block};
+     ctx.checked_memory = !checked_blocks.empty() && checked_blocks.count(block.Location().Value());
+     FoldAddresses(ctx);
++    DropUnreadFlags(ctx);
+     code.SetCallFlag(&ctx.has_host_call);
+     SCOPE_EXIT {
+         code.SetCallFlag(nullptr);
+@@ -346,6 +672,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
+     ASSERT(block.GetCondition() == IR::Cond::AL);
+ 
+     host_flags_hold_nzcv = false;
++    host_cf_is_borrow = false;
+     host_cf_is_check_bit = false;
+     IR::Inst* prev_inst = nullptr;
+     IR::Inst* prev_prev_inst = nullptr;
+@@ -363,16 +690,15 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
+             flags_after = nz->GetOpcode() == IR::Opcode::GetNZCVFromOp && nz == prev_inst && !nz->GetArg(0).IsImmediate() &&
+                           nz->GetArg(0).GetInst() == prev_prev_inst;
+         }
++        // agent-sim: ... and so does op when nobody else reads its flags (DropUnreadFlags took the other two out)
++        const bool unsaved = ctx.SetsHostFlagsOnly(inst);
++        flags_after |= unsaved;
+         // x86Sim: a side exit or a conditional select right after the SetNZCV of Perf 21 (or after instructions that
+         // only move registers since) uses the host flags. Those moves keep them: the register allocator loads
+         // immediates with mov meanwhile (RegAlloc::preserve_flags).
+         const bool flags_before = host_flags_hold_nzcv;
+-        const bool select = op == IR::Opcode::ConditionalSelect32 || op == IR::Opcode::ConditionalSelect64 || op == IR::Opcode::ConditionalSelectNZCV;
+-        const bool keeps_flags = select ? HostFlagsCover(inst->GetArg(0).GetCond())
+-                                        : (op == IR::Opcode::A64GetW || op == IR::Opcode::A64GetX || op == IR::Opcode::A64GetSP ||
+-                                           op == IR::Opcode::A64GetS || op == IR::Opcode::A64GetD || op == IR::Opcode::A64GetQ ||
+-                                           op == IR::Opcode::A64SetW || op == IR::Opcode::A64SetX || op == IR::Opcode::A64SetSP ||
+-                                           op == IR::Opcode::Identity);
++        const bool select = IsConditionalSelect(op);
++        const bool keeps_flags = select ? HostFlagsCover(inst->GetArg(0).GetCond()) : OnlyMovesRegisters(op);
+         host_flags_hold_nzcv = flags_before && (op == IR::Opcode::A64SideExitIf || select || keeps_flags);
+         ctx.reg_alloc.preserve_flags = flags_before && keeps_flags;
+         // x86Sim Perf 22: SetCheckBit(IsZero(x)) right after the IsZero: its test left ZF = the bit (TestBit: CF)
+@@ -424,6 +750,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
+         ctx.reg_alloc.preserve_flags = false;
+         check_bit_flag_only = false;
+         host_flags_hold_nzcv = flags_after || (flags_before && keeps_flags);
++        host_cf_is_borrow = flags_after ? unsaved && IsSubtraction(op) : host_flags_hold_nzcv && host_cf_is_borrow;
+         host_zf_is_check_bit = zf_after;
+         host_cf_is_check_bit = cf_after;
+         prev_prev_inst = prev_inst;
+@@ -449,6 +776,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
+     EmitX64::EmitTerminal(block.TerminalRef(), ctx.Location().SetSingleStepping(false), ctx.IsSingleStep());
+     block_sets_fpcr = true;
+     host_flags_hold_nzcv = false;
++    host_cf_is_borrow = false;
+     host_zf_is_check_bit = false;
+     host_cf_is_check_bit = false;
+     code.int3();
+diff --git a/src/dynarmic/backend/x64/a64_emit_x64.h b/src/dynarmic/backend/x64/a64_emit_x64.h
+index 28f4925..66f6948 100644
+--- a/src/dynarmic/backend/x64/a64_emit_x64.h
++++ b/src/dynarmic/backend/x64/a64_emit_x64.h
+@@ -310,6 +310,13 @@ protected:
+     std::vector<std::pair<const IR::Inst*, size_t>> fold_scratch;
+     std::array<u64, 16> folded_fixups{};
+ 
++    // agent-sim: condition flags that nobody reads are not saved (EmitContext::unsaved_flags)
++    void DropUnreadFlags(A64EmitContext& ctx);
++    std::optional<u32> ConstantCode(u64 pc) const;
++    bool IsStub(u64 pc) const;
++    bool FlagsEndWith(u64 end) const;
++    bool FlagsOverwrittenFrom(u64 pc, bool branched) const;
++
+     // Memory access helpers
+     void EmitCheckMemoryAbort(A64EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end = nullptr);
+     void EmitAtomicCAS(A64EmitContext& ctx, IR::Inst* inst, size_t log2);
+diff --git a/src/dynarmic/backend/x64/emit_x64.cpp b/src/dynarmic/backend/x64/emit_x64.cpp
+index 63a9754..f164e32 100644
+--- a/src/dynarmic/backend/x64/emit_x64.cpp
++++ b/src/dynarmic/backend/x64/emit_x64.cpp
+@@ -543,6 +543,15 @@ void EmitX64::EmitAddCycles(size_t cycles) {
+ Xbyak::Label EmitX64::EmitCond(IR::Cond cond) {
+     Xbyak::Label pass;
+ 
++    if (host_flags_hold_nzcv && host_cf_is_borrow) {
++        switch (cond) {
++        case IR::Cond::CS: code.jnc(pass); return pass;
++        case IR::Cond::CC: code.jc(pass); return pass;
++        case IR::Cond::HI: code.ja(pass); return pass;
++        case IR::Cond::LS: code.jna(pass); return pass;
++        default: break;  // the others do not look at C
++        }
++    }
+     if (host_flags_hold_nzcv) {
+         // x86Sim Perf 21: CF is the guest's C here (subtractions inverted it before capturing), ZF/SF/OF are Z/N/V
+         switch (cond) {
+diff --git a/src/dynarmic/backend/x64/emit_x64.h b/src/dynarmic/backend/x64/emit_x64.h
+index 4e13e76..189e078 100644
+--- a/src/dynarmic/backend/x64/emit_x64.h
++++ b/src/dynarmic/backend/x64/emit_x64.h
+@@ -5,6 +5,7 @@
+ 
+ #pragma once
+ 
++#include <algorithm>
+ #include <array>
+ #include <atomic>
+ #include <functional>
+@@ -110,6 +111,12 @@ struct EmitContext {
+             return false;
+         }
+     }
++    // agent-sim: the Add, Sub, And and AndNot whose flags nobody reads but the instructions right behind them, which take the
++    // host's (A64EmitX64::DropUnreadFlags): they have to set the host's flags, and nothing saves those
++    std::vector<const IR::Inst*> unsaved_flags;
++    bool SetsHostFlagsOnly(const IR::Inst* i) const {
++        return std::find(unsaved_flags.begin(), unsaved_flags.end(), i) != unsaved_flags.end();
++    }
+     bool IsFoldedAdd(const IR::Inst* i) const {
+         for (const auto& [a, d] : folded_adds) {
+             if (a == i) {
+@@ -199,6 +206,9 @@ protected:
+     // x86Sim Perf 21: the host flags still are the guest NZCV just stored (SetNZCV of the flags captured right after
+     // the last arithmetic, nothing emitted since): EmitCond branches on them directly
+     bool host_flags_hold_nzcv = false;
++    // agent-sim: ... but for CF, which is the inverse of the guest's C: a subtraction's flags that nothing saves are the
++    // host's own (borrow)
++    bool host_cf_is_borrow = false;
+     // x86Sim Perf 22: ZF is the check bit just set (SetCheckBit of an IsZero emitted right before, nothing since)
+     bool host_zf_is_check_bit = false;
+     // x86Sim: CF is the check bit just set (SetCheckBit of a TestBit emitted right before, nothing since)
+@@ -207,8 +217,9 @@ protected:
+     // instruction before a CheckBit terminal: it sets the host flag only (no setcc), and that SetCheckBit stores nothing
+     bool check_bit_flag_only = false;
+     // x86Sim: whether the host flags as Perf 21 leaves them (C not inverted) answer cond directly (not HI / LS)
+-    static bool HostFlagsCover(IR::Cond cond) {
+-        return cond != IR::Cond::HI && cond != IR::Cond::LS;
++    // agent-sim: with the borrow in CF they answer HI / LS too
++    bool HostFlagsCover(IR::Cond cond) const {
++        return host_cf_is_borrow || (cond != IR::Cond::HI && cond != IR::Cond::LS);
+     }
+ 
+     void EmitVerboseDebuggingOutput(RegAlloc& reg_alloc);
+diff --git a/src/dynarmic/backend/x64/emit_x64_data_processing.cpp b/src/dynarmic/backend/x64/emit_x64_data_processing.cpp
+index 90fa50b..4518670 100644
+--- a/src/dynarmic/backend/x64/emit_x64_data_processing.cpp
++++ b/src/dynarmic/backend/x64/emit_x64_data_processing.cpp
+@@ -164,9 +164,10 @@ void EmitX64::EmitTestBit(EmitContext& ctx, IR::Inst* inst) {
+ 
+ // x86Sim: host_flags: the host flags are the guest NZCV (EmitX64::host_flags_hold_nzcv, Perf 21 layout: C not
+ // inverted) and cover the condition: CMP + CSEL / CSET / CSINC branch-free without reloading the stored NZCV.
+-static void EmitConditionalSelect(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bitsize, std::optional<Xbyak::Reg32> nzcv_pinned, bool host_flags) {
++static void EmitConditionalSelect(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bitsize, std::optional<Xbyak::Reg32> nzcv_pinned, bool host_flags, bool cf_is_borrow) {
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+     const bool load = !host_flags;
++    const bool borrow = host_flags && cf_is_borrow;  // agent-sim: CF is the inverse of the guest's C (HI and LS are cmova and cmovna either way)
+     const Xbyak::Reg32 nzcv = load ? ctx.reg_alloc.ScratchGpr(HostLoc::RAX).cvt32() : Xbyak::Reg32{0};
+     const Xbyak::Reg then_ = ctx.reg_alloc.UseGpr(args[1]).changeBit(bitsize);
+     const Xbyak::Reg else_ = ctx.reg_alloc.UseScratchGpr(args[2]).changeBit(bitsize);
+@@ -189,10 +190,10 @@ static void EmitConditionalSelect(BlockOfCode& code, EmitContext& ctx, IR::Inst*
+         code.cmovnz(else_, then_);
+         break;
+     case IR::Cond::CS:
+-        code.cmovc(else_, then_);
++        borrow ? code.cmovnc(else_, then_) : code.cmovc(else_, then_);
+         break;
+     case IR::Cond::CC:
+-        code.cmovnc(else_, then_);
++        borrow ? code.cmovc(else_, then_) : code.cmovnc(else_, then_);
+         break;
+     case IR::Cond::MI:
+         code.cmovs(else_, then_);
+@@ -236,15 +237,15 @@ static void EmitConditionalSelect(BlockOfCode& code, EmitContext& ctx, IR::Inst*
+ }
+ 
+ void EmitX64::EmitConditionalSelect32(EmitContext& ctx, IR::Inst* inst) {
+-    EmitConditionalSelect(code, ctx, inst, 32, nzcv_pinned, host_flags_hold_nzcv && HostFlagsCover(inst->GetArg(0).GetCond()));
++    EmitConditionalSelect(code, ctx, inst, 32, nzcv_pinned, host_flags_hold_nzcv && HostFlagsCover(inst->GetArg(0).GetCond()), host_cf_is_borrow);
+ }
+ 
+ void EmitX64::EmitConditionalSelect64(EmitContext& ctx, IR::Inst* inst) {
+-    EmitConditionalSelect(code, ctx, inst, 64, nzcv_pinned, host_flags_hold_nzcv && HostFlagsCover(inst->GetArg(0).GetCond()));
++    EmitConditionalSelect(code, ctx, inst, 64, nzcv_pinned, host_flags_hold_nzcv && HostFlagsCover(inst->GetArg(0).GetCond()), host_cf_is_borrow);
+ }
+ 
+ void EmitX64::EmitConditionalSelectNZCV(EmitContext& ctx, IR::Inst* inst) {
+-    EmitConditionalSelect(code, ctx, inst, 32, nzcv_pinned, host_flags_hold_nzcv && HostFlagsCover(inst->GetArg(0).GetCond()));
++    EmitConditionalSelect(code, ctx, inst, 32, nzcv_pinned, host_flags_hold_nzcv && HostFlagsCover(inst->GetArg(0).GetCond()), host_cf_is_borrow);
+ }
+ 
+ static void EmitExtractRegister(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit_size) {
+@@ -980,8 +981,8 @@ static void EmitAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+     auto& carry_in = args[2];
+ 
+-    // Consider using LEA.
+-    if (!carry_inst && !overflow_inst && !nzcv_inst && carry_in.IsImmediate() && !carry_in.GetImmediateU1()) {
++    // Consider using LEA. (agent-sim: not when the host's flags are wanted)
++    if (!carry_inst && !overflow_inst && !nzcv_inst && !ctx.SetsHostFlagsOnly(inst) && carry_in.IsImmediate() && !carry_in.GetImmediateU1()) {
+         if (args[1].IsImmediate() && args[1].FitsInImmediateS32()) {
+             const Xbyak::Reg op1 = ctx.reg_alloc.UseGpr(args[0]).changeBit(bitsize);
+             const Xbyak::Reg result = ctx.reg_alloc.ScratchGpr().changeBit(bitsize);
+@@ -1069,8 +1070,8 @@ static void EmitSub(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit
+     auto& carry_in = args[2];
+     const bool is_cmp = inst->UseCount() == size_t(!!carry_inst + !!overflow_inst + !!nzcv_inst) && carry_in.IsImmediate() && carry_in.GetImmediateU1();
+ 
+-    // Consider using LEA.
+-    if (!carry_inst && !overflow_inst && !nzcv_inst && carry_in.IsImmediate() && carry_in.GetImmediateU1() && args[1].IsImmediate() && args[1].FitsInImmediateS32() && args[1].GetImmediateS32() != 0xffff'ffff'8000'0000) {
++    // Consider using LEA. (agent-sim: not when the host's flags are wanted)
++    if (!carry_inst && !overflow_inst && !nzcv_inst && !ctx.SetsHostFlagsOnly(inst) && carry_in.IsImmediate() && carry_in.GetImmediateU1() && args[1].IsImmediate() && args[1].FitsInImmediateS32() && args[1].GetImmediateS32() != 0xffff'ffff'8000'0000) {
+         const Xbyak::Reg op1 = ctx.reg_alloc.UseGpr(args[0]).changeBit(bitsize);
+         const Xbyak::Reg result = ctx.reg_alloc.ScratchGpr().changeBit(bitsize);
+ 
+@@ -1301,7 +1302,34 @@ void EmitX64::EmitSignedDiv64(EmitContext& ctx, IR::Inst* inst) {
+     ctx.reg_alloc.DefineValue(inst, rax);
+ }
+ 
++// agent-sim: TST whose flags nothing saves: no result to keep, so its first operand need not be copied
++static bool EmitTestOnly(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bitsize) {
++    if (inst->HasUses() || !ctx.SetsHostFlagsOnly(inst)) {
++        return false;
++    }
++    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    const Xbyak::Reg64 operand = ctx.reg_alloc.UseGpr(args[0]);
++    if (HasImm32(args[1], bitsize)) {
++        // a mask without its top bit leaves SF clear at any width: the shortest form
++        const u32 mask = GetImm32(args[1], bitsize);
++        if (mask <= 0x7F) {
++            code.test(operand.cvt8(), mask);
++        } else if (mask <= 0x7FFF'FFFF) {
++            code.test(operand.cvt32(), mask);
++        } else {
++            code.test(operand.changeBit(bitsize), mask);
++        }
++    } else {
++        const Xbyak::Reg64 other = ctx.reg_alloc.UseGpr(args[1]);
++        code.test(operand.changeBit(bitsize), other.changeBit(bitsize));
++    }
++    return true;
++}
++
+ void EmitX64::EmitAnd32(EmitContext& ctx, IR::Inst* inst) {
++    if (EmitTestOnly(code, ctx, inst, 32)) {
++        return;
++    }
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+ 
+     const Xbyak::Reg32 result = ctx.reg_alloc.UseScratchGpr(args[0]).cvt32();
+@@ -1321,6 +1349,9 @@ void EmitX64::EmitAnd32(EmitContext& ctx, IR::Inst* inst) {
+ }
+ 
+ void EmitX64::EmitAnd64(EmitContext& ctx, IR::Inst* inst) {
++    if (EmitTestOnly(code, ctx, inst, 64)) {
++        return;
++    }
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+ 
+     const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(args[0]);
+diff --git a/src/dynarmic/interface/A64/config.h b/src/dynarmic/interface/A64/config.h
+index 599812e..d8a7197 100644
+--- a/src/dynarmic/interface/A64/config.h
++++ b/src/dynarmic/interface/A64/config.h
+@@ -356,6 +356,11 @@ struct UserConfig {
+     /// The embedder guarantees the code there is the same in every process (the libsystem stub dylibs).
+     std::uint64_t persist_svc_lo = 0, persist_svc_hi = 0;
+ 
++    /// agent-sim: the code in [constant_code_lo, constant_code_hi) never changes (iOS's shared cache), so a block there may
++    /// rely on what the code behind it does: it leaves its condition flags unsaved when that sets them before reading them
++    /// (A64EmitX64::DropUnreadFlags).
++    std::uint64_t constant_code_lo = 0, constant_code_hi = 0;
++
+     /// x86Sim Perf 14: guest registers kept in host r12, r13, r14, rbp across blocks (0-30: Xn, 31: SP, 32: NZCV;
+     /// -1: none).
+     /// Stored to / loaded from the JitState around everything that reads guest registers from C++ (svc, exceptions,

@@ -1,0 +1,70 @@
+The settings for 0045 and 0046
+
+iOS's shared cache is the code that never changes (0045), and the program that builds the pre-translated image tells the
+translator which block comes next (0046).
+
+agent-sim's change: the codegen version is 0x1050, so the image is made anew.
+
+diff --git a/linux/arm64jit/jit.cpp b/linux/arm64jit/jit.cpp
+index 0589148..80f11f9 100644
+--- a/linux/arm64jit/jit.cpp
++++ b/linux/arm64jit/jit.cpp
+@@ -960,6 +960,9 @@ GuestThread::GuestThread() {
+     c.link_import_stubs = !(getenv("X86SIM_A64_STUBLINK") && atoi(getenv("X86SIM_A64_STUBLINK")) == 0);
+     // Perf 9: forward block links skip the halt check (X86SIM_A64_HALT_ALL=1: every link checks; code-shaping, debug only)
+     c.halt_check_all_links = getenv("X86SIM_A64_HALT_ALL") && atoi(getenv("X86SIM_A64_HALT_ALL")) == 1;
++    // agent-sim: iOS's shared cache: below it is where jitcache.cpp's window starts, above it where placed files start
++    c.constant_code_lo = 0x180000000ull;
++    c.constant_code_hi = 0x2ac000000ull;
+     // Perf 14: guest registers kept in r12/r13/r14/rbp across blocks (X86SIM_A64_PIN="32,0,8": NZCV, x0, x8; up to 4;
+     // "-1": none; code-shaping, so the image builder must use the same)
+     {
+diff --git a/linux/arm64jit/jitcache.cpp b/linux/arm64jit/jitcache.cpp
+index 9200821..f1cd23e 100644
+--- a/linux/arm64jit/jitcache.cpp
++++ b/linux/arm64jit/jitcache.cpp
+@@ -84,6 +84,8 @@ constexpr u64 kCacheHi = 0x300000000ull;
+ // alone keeps every image chunk (tools/launcher x86sim-aot mirrors this value: core/src/key.rs).
+ // Loading still checks what can be checked: the prelude size and handler layout, reloc kinds, the image UUID.
+ // History (newest first):
++//   0x1050 agent-sim: condition flags that nobody reads are not saved; shorter ends of blocks, and no jump to a block that
++//        lies directly behind (dynarmic)
+ //   0x104f agent-sim: a chunk's trained blocks in the order they first ran (order_trained)
+ //   0x104e #846: the stub dylibs' setjmp family saves and restores the signal mask (x86Sim's 0x4e); agent-sim: SDOT and
+ //        UDOT with vector operations (dynarmic)
+@@ -138,7 +140,7 @@ constexpr u64 kCacheHi = 0x300000000ull;
+ //   0x18 RSB on
+ //   0x17 Swift scan steps found per runtime
+ //   0x15 Speed 20: lock-free exclusive monitor
+-constexpr u64 kCodegenVersion = 0x0000104full;
++constexpr u64 kCodegenVersion = 0x00001050ull;
+ // kCodegenVersion (bits 0-15), code-shaping env flags (16-18), placement table hash (32-63) xor the host CPU's
+ // features (below). The load base is not part of it (relocations cover every base; a mapped image is keyed by its
+ // layout instead, see LoadPersistentCache).
+@@ -764,11 +766,11 @@ static void aot_job(GuestThread &t, Dynarmic::A64::Jit::SharedCode &sc, const ch
+         const u64 margin = std::min<u64>(std::max<u64>(ch.size / 8, 64 << 10), std::min<u64>(ch.size / 2, 256 << 10));
+         const u64 limit = ch.off + ch.size - margin;
+         // to: where the successors go (nullptr: not followed)
+-        auto one = [&](u64 d, std::vector<u64> *to) {
++        auto one = [&](u64 d, std::vector<u64> *to, u64 then = 0) {
+             if (!in_range(d & ((1ull << 56) - 1)) || !seen.insert(d).second) return;
+             if (Dynarmic::A64::Jit::ChunkCodeEnd(sc) > limit) { overflow = true; return; }
+             succ.clear();
+-            if (t.jit->PretranslateCollect(d, succ)) blocks++;
++            if (t.jit->PretranslateCollect(d, succ, then)) blocks++;
+             if (to) for (u64 s : succ) if (!seen.count(s)) to->push_back(s);
+             if (blocks - tick >= 100000) {
+                 tick = blocks;
+@@ -780,7 +782,11 @@ static void aot_job(GuestThread &t, Dynarmic::A64::Jit::SharedCode &sc, const ch
+         // from each entry (a function's blocks stay together)
+         // without static entries (scope "hot": the trained blocks only) nothing is followed
+         std::vector<u64> next;
+-        for (u64 d : hot) { if (overflow) break; one(d, stat.empty() ? nullptr : &next); }
++        for (size_t i = 0; i < hot.size() && !overflow; i++) {
++            size_t j = i + 1;  // agent-sim: what comes to lie behind it
++            while (j < hot.size() && (!in_range(hot[j] & ((1ull << 56) - 1)) || seen.count(hot[j]))) j++;
++            one(hot[i], stat.empty() ? nullptr : &next, j < hot.size() ? hot[j] : 0);
++        }
+         const u64 hot_used = Dynarmic::A64::Jit::ChunkCodeEnd(sc) - ch.off, hot_blocks = blocks;
+         // agent-sim: the code that dyld_sim_patches() adds is in none of the launcher's ranges and profiles: every process
+         // translated it for itself
