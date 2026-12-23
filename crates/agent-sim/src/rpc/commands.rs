@@ -603,6 +603,9 @@ impl Server {
         call.only(&["shutdown"])?;
         let session = self.session(call).ok_or_else(no_session)?;
         let mut turn = self.turn(&session, call, gone);
+        // the session gives its phone up, below, before its app has stopped: the next `open` waits for the rest of this
+        let held = self.hold(&session.phone);
+        let _held = lock(&held);
         let words = call.words();
         if let Some(app) = words.first() {
             let bundle = turn.app(app)?;
@@ -1146,6 +1149,25 @@ pub mod tests {
         assert!(!p.phones.lock().unwrap()[0].running);
         let f = send(&s, &call("close", &[], json!({}))).unwrap_err();
         assert_eq!(f.code, "SESSION_NOT_FOUND");
+    }
+
+    #[test]
+    fn close_does_its_work_while_nobody_else_is_at_the_phone() {
+        let (s, p) = server();
+        send(&s, &call("open", &["Demo"], json!({}))).unwrap();
+        done(&p);
+        let held = s.hold("p");
+        let at_work = lock(&held);
+        std::thread::scope(|t| {
+            let close = t.spawn(|| send(&s, &call("close", &[], json!({}))));
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(done(&p).is_empty());
+            let all = send(&s, &call("session_list", &[], json!({}))).unwrap();
+            assert_eq!(all["sessions"][0]["name"], "default");
+            drop(at_work);
+            close.join().unwrap().unwrap();
+        });
+        assert_eq!(done(&p), [Act::Terminate("com.example.demo".into())]);
     }
 
     #[test]
