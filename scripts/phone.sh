@@ -21,8 +21,8 @@
 #   AGENT_SIM_EXTRA_JOBS      launchd labels to run on top of that list instead (space-separated). The lean set adds back
 #                             what slim leaves out but the phone needs: sleepd (without it SpringBoard retries
 #                             reaching it about 780 times a second and keeps more than a core busy at rest), and the
-#                             services Photos, Wallet and Watch need to open (assetsd, passd, financed,
-#                             nanoregistryd, accounts, media).
+#                             services Photos, Wallet, Watch and Remote need (assetsd, passd, financed,
+#                             nanoregistryd, accounts, media, tvremoted) and Maps asks for without a pause (geod, navd).
 #   AGENT_SIM_HOOKS=1         load agent-sim's hooks (hooks/prebuilt) into SpringBoard
 #   AGENT_SIM_SIRI_ASSETS=0   what iOS downloads for Siri by itself is left out (siri_assets below); =1 lets it come
 #   AGENT_SIM_KSM=1           share identical memory pages with other phones (KSM, when the kernel's is on)
@@ -160,7 +160,8 @@ x86sim_config_sets() {
 # reservation fails and every page crashes ("Could not allocate gigacage memory"). WebKit's own switch turns it off.
 PENV=$CACHE/a64-penv
 LEAN_JOBS="com.apple.sleepd com.apple.assetsd com.apple.passd com.apple.financed com.apple.nanoregistryd
-	com.apple.accountsd com.apple.amsaccountsd com.apple.mediaremoted com.apple.sharingd com.apple.medialibraryd"
+	com.apple.accountsd com.apple.amsaccountsd com.apple.mediaremoted com.apple.sharingd com.apple.medialibraryd
+	com.apple.geod com.apple.navd com.apple.tvremoted"
 # AGENT_SIM_SERVICES=apps (the default): also every service x86Sim's standard list has that only starts when asked
 # for (Spotlight, notifications, pasteboard, contacts, calendars, StoreKit, Siri's, StatusKit...), locationd, and akd
 # (Apple Account: Sign in with Apple and Settings' account sign-in fail without it, not in x86Sim's lists), so
@@ -169,6 +170,12 @@ LEAN_JOBS="com.apple.sleepd com.apple.assetsd com.apple.passd com.apple.financed
 # PosterBoard is x86Sim's `wallpaper` feature, off by default: the phone shows a still picture of its wallpaper, and the
 # live one, the wallpaper gallery and StandBy's backdrop need {"features": {"wallpaper": true}} in the phone's
 # features.json. With it off PosterBoard runs only at a boot that finds no such picture yet (patches/x86sim/0022).
+# Five of all these are there because what looks for them does not take no for an answer. HomeKit's homed asked for
+# rapportd's com.apple.CompanionLink two minutes after the boot and twice as often every two minutes from then on: 100 000
+# times a minute after 40 minutes, with more than a core and 1 GB. Maps asked for navd 1600 times a second for as long as
+# it was open (in the lean set for geod too), Settings' Siri page for generativeexperiencesd 2000 times a second, and
+# Remote for tvremoted 500 times a second until it ended itself. (x86Sim's standard list has geod and navd, and since
+# commits 7092f3f7 and 594b08aa rapportd and generativeexperiencesd, for the same reason.)
 APPS_JOBS="
 	com.apple.assetsubscriptiond com.apple.assistant_cdmd
 	com.apple.akd com.apple.AuthenticationServicesCore.AuthenticationServicesAgent com.apple.backgroundassets.user
@@ -176,13 +183,14 @@ APPS_JOBS="
 	com.apple.corespeechd com.apple.corespotlightservice com.apple.ctkd com.apple.DesktopServicesHelper
 	com.apple.devicecheckd com.apple.devicemanagementclient.managedappsd com.apple.dmd com.apple.DragUI.druid
 	com.apple.FileProvider com.apple.finhealthd com.apple.GameController.gamecontrollerd com.apple.gamed
-	com.apple.gamesaved com.apple.geod com.apple.healthappd com.apple.homed com.apple.installcoordinationd
-	com.apple.linkd com.apple.liveactivitiesd com.apple.LocalAuthenticationUIService com.apple.locationd
+	com.apple.gamesaved com.apple.generativeexperiencesd com.apple.healthappd com.apple.homed
+	com.apple.installcoordinationd com.apple.linkd com.apple.liveactivitiesd
+	com.apple.LocalAuthenticationUIService com.apple.locationd
 	com.apple.managedappdistributiond com.apple.managedconfiguration.profiled com.apple.Maps.mapssyncd
 	com.apple.mediaanalysisd com.apple.mediaanalysisd.service com.apple.midiserver-sim com.apple.mobileassetd
 	com.apple.nanotimekitcompaniond com.apple.pasteboard.pasted com.apple.PointerUI.pointeruid
-	com.apple.PosterBoard com.apple.quicklook.ThumbnailsAgent com.apple.ScreenTimeAgent com.apple.searchd
-	com.apple.sharinguiservice com.apple.shazamd com.apple.siriactionsd com.apple.siriinferenced
+	com.apple.PosterBoard com.apple.quicklook.ThumbnailsAgent com.apple.rapportd com.apple.ScreenTimeAgent
+	com.apple.searchd com.apple.sharinguiservice com.apple.shazamd com.apple.siriactionsd com.apple.siriinferenced
 	com.apple.siriknowledged com.apple.sirittsd com.apple.StatusKitAgent com.apple.storekitd
 	com.apple.syncdefaultsd com.apple.telephonyutilities.callservicesd com.apple.translationd
 	com.apple.UsageTrackingAgent com.apple.usernotificationsd com.apple.videosubscriptionsd com.apple.voiced"
