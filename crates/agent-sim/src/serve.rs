@@ -252,7 +252,11 @@ pub async fn run(opts: Options) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(opts.listen)
         .await
         .with_context(|| format!("listening on {}", opts.listen))?
-        .tap_io(|tcp| end_when_gone(tcp));
+        .tap_io(|tcp| {
+            // a picture smaller than a packet leaves at once, not when word comes that the one before it arrived
+            let _ = tcp.set_nodelay(true);
+            end_when_gone(tcp);
+        });
     println!(
         "agent-sim: serving {} at http://{}/{}/",
         opts.device.dir.display(),
