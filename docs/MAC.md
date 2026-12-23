@@ -142,6 +142,14 @@ command line uses a GPU where there is one.
   for the running session.
 - **Headless.** `REIMS_VGPU_WINDOW=0` and `-display none`: no window, and QMP's screendump reads the display back
   from the library.
+- **An idle Mac.** macOS asks its USB keyboard for a report every 24 ms even while no key moves. QEMU's keyboard sends
+  it 41 times a second, and taking one in is some 26 exits to the emulated USB controller: about half of what an idle
+  Mac in Recovery cost its host. agent-sim's keyboard reports a key's change and nothing else: the release's QEMU
+  through the same library, a QEMU built from source through [a second
+  patch](../patches/reims-qemu/0002-no-idle-reports-from-the-usb-keyboard.patch). Measured at Recovery's Terminal with
+  nothing running in it, two windows of 20 s in each of six boots: 0.16 to 0.25 cores with QEMU's own reports, 0.10 to
+  0.12 without them, and 0.26 once while the host the VM shares was busy. `AGENT_SIM_MAC_IDLE_REPORTS=on` when a Mac
+  starts brings QEMU's own behaviour back.
 
 ## macOS on an AMD CPU
 

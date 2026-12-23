@@ -1,0 +1,26 @@
+agent-sim: a USB keyboard that reports a key's change and nothing else. macOS sets its keyboard's idle rate to 24 ms,
+and QEMU then sends the unchanged report 41 times a second, each of them some 26 exits to QEMU's USB controller: about
+half of what an idle Mac in Recovery costs its host. Applied by scripts/mac-host.sh to steelbrain/qemu-reims-vgpu.
+SPDX-License-Identifier: GPL-2.0-or-later (this patch changes QEMU and is under QEMU's license)
+
+diff --git a/hw/input/hid.c b/hw/input/hid.c
+index 0f28827..8af3250 100644
+--- a/hw/input/hid.c
++++ b/hw/input/hid.c
+@@ -96,7 +96,15 @@ static void hid_del_idle_timer(HIDState *hs)
+ 
+ void hid_set_next_idle(HIDState *hs)
+ {
+-    if (hs->idle) {
++    /*
++     * agent-sim: macOS asks its keyboard for a report every 24 ms while no key
++     * moves, and taking them in is half of what an idle Mac's CPUs do. With
++     * AGENT_SIM_MAC_IDLE_REPORTS=off the device reports a change and nothing
++     * else, as with an idle rate of 0.
++     */
++    const char *idle_reports = g_getenv("AGENT_SIM_MAC_IDLE_REPORTS");
++
++    if (hs->idle && g_strcmp0(idle_reports, "off") != 0) {
+         uint64_t expire_time = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                                NANOSECONDS_PER_SECOND * hs->idle * 4 / 1000;
+         if (!hs->idle_timer) {
