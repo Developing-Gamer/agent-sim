@@ -1,0 +1,28 @@
+darlingserver: stop reading a kqueue channel whose peer has closed it
+
+agent-sim's own change, under Darling's license (GPL-3.0-or-later).
+
+A kqueue channel is a connected socket pair. Once the process has closed its end, a read returns an empty message each
+time, and never "nothing more to read". A read that came between the close and the hang-up event therefore never ended:
+the server's only loop went on collecting empty messages, its memory grew, and no call of the phone was answered again.
+A batch of empty messages now ends the read; the hang-up event closes the channel as before.
+
+diff --git a/src/message.cpp b/src/message.cpp
+index c006731..4fbdea8 100644
+--- a/src/message.cpp
++++ b/src/message.cpp
+@@ -720,6 +720,14 @@ bool DarlingServer::MessageQueue::receiveMany(int socket) {
+ 			}
+ 		}
+ 
++		// a peer that has closed a connected socket (a kqchan's) leaves it readable for ever: every look then takes empty
++		// messages, and this loop would never end. that is the end of what there is to read; the hang-up is an event of its
++		// own. (no peer sends an empty message, and one that comes to the listener among others is dropped by its reader.)
++		if (ret > 0 && std::all_of(mmsgs, mmsgs + ret, [](const struct mmsghdr& m) { return m.msg_len == 0 && m.msg_hdr.msg_controllen == 0; })) {
++			canReadMore = false;
++			break;
++		}
++
+ 		// every slot that received gets its header first, so that each one owns the descriptors it carries; if anything
+ 		// below throws (an allocation), the slots are dropped, which closes them (and the next round makes new ones)
+ 		for (size_t i = 0; i < ret; ++i) {
