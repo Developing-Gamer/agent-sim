@@ -1,0 +1,11 @@
+{
+	"file_format_version": "1.2.0",
+	"layer": {
+		"name": "VK_LAYER_AGENTSIM_vkwait",
+		"type": "GLOBAL",
+		"library_path": "./libagentsim-vkwait.so",
+		"api_version": "1.4.0",
+		"implementation_version": "1",
+		"description": "agent-sim: sleep instead of spinning in vkWaitSemaphores on a CPU driver (hooks/vkwait.c)"
+	}
+}

@@ -5,12 +5,15 @@ built for the iOS simulator from plain C against the Objective-C runtime, so a M
 builds them without an iOS SDK: `hooks/build.sh` compiles for arm64 macOS, marks the result as an iOS-simulator
 binary (`retag.py`) and signs it ad hoc. The built copies are checked in under `prebuilt/` so a Linux machine needs
 no Mac; CI rebuilds them on every change and keeps them as the run's artifact `hooks`. The same script builds
-`bench/fixture`, the app `bench/snapshot` measures on.
+`bench/fixture`, the app `bench/snapshot` measures on. One library is for Linux, for the process that draws the
+phone; on Linux `hooks/build.sh` builds that one (it needs a C compiler and the Vulkan headers, `libvulkan-dev`).
 
 | Library | Loaded into | What it does |
 |---|---|---|
 | `libagentsim-springboard.dylib` | SpringBoard | Cancels an alert whose poster died, and a permission prompt whose app quit (Darling loses the dead-name notifications SpringBoard and tccd wait for; see `docs/KNOWN_ISSUES.md`) |
 | `libagentsim-ax.dylib` | Every process with UIKit (apps, SpringBoard) and WebKit's WebContent | Reads the screen for `agent-sim snapshot`: a process asked with SIGUSR2 writes its visible accessibility elements to `tmp/agent-sim` in the phone's data directory and wakes the command that waits for them; it also fills text fields and sets the pasteboard |
+| `libagentsim-vkwait.so` | mtlvk (Linux) | A Vulkan layer: on Mesa's CPU driver, mtlvk's completion thread sleeps while a frame is drawn. Mesa's wait for any of several semaphores spins, which cost about as much CPU as all the rest of mtlvk. `vkwait_test.c` checks it |
 
-`scripts/phone.sh` loads them through x86Sim's per-program environment file (`AGENT_SIM_HOOKS=0` turns them off,
-`AGENT_SIM_HOOK_LOG=1` logs to `/tmp/agent-sim-springboard.log`).
+`scripts/phone.sh` loads the first two through x86Sim's per-program environment file (`AGENT_SIM_HOOKS=0` turns them
+off, `AGENT_SIM_HOOK_LOG=1` logs to `/tmp/agent-sim-springboard.log`), and the Vulkan layer through the Vulkan loader's
+variables (`AGENT_SIM_VKWAIT=0` turns it off).

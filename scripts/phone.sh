@@ -13,6 +13,8 @@
 #                             Core Image, which has no context without a Metal device (the agent crashed on every
 #                             Settings row icon and left them gray)
 #   LP_NUM_THREADS            lavapipe's threads: two fewer than the CPUs, 2 to 6
+#   AGENT_SIM_VKWAIT=1        on a CPU Vulkan driver, sleep while a frame is drawn where Mesa spins (hooks/vkwait.c); not
+#                             with Vulkan layers of your own (VK_LAYER_PATH, VK_INSTANCE_LAYERS)
 #   A64_JOBS=slim             x86Sim's smaller list of background services
 #   AGENT_SIM_SERVICES=apps   which services to add to that list (see APPS_JOBS below; =lean for what the built-in apps
 #                             need, =min for sleepd alone: Safari and the Settings app open, Photos and Wallet do not)
@@ -502,6 +504,11 @@ start)
 		passthrough+=(--setenv=VK_ICD_FILENAMES="$VK_ICD_FILENAMES")
 	elif ! x86sim_config_sets VK_ICD_FILENAMES && [ -f /usr/share/vulkan/icd.d/lvp_icd.json ]; then
 		passthrough+=(--setenv=VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json)
+	fi
+	# agent-sim's Vulkan layer (hooks/vkwait.c) for mtlvk, x86Sim's drawing process; it does nothing on a GPU
+	if [ "${AGENT_SIM_VKWAIT:-1}" = 1 ] && [ -z "${VK_LAYER_PATH:-}${VK_INSTANCE_LAYERS:-}" ] &&
+		[ -f "$HOOKS/libagentsim-vkwait.so" ]; then
+		passthrough+=(--setenv=VK_LAYER_PATH="$HOOKS" --setenv=VK_INSTANCE_LAYERS=VK_LAYER_AGENTSIM_vkwait)
 	fi
 	# Which programs draw through Metal (on Vulkan): agent-sim's measured default unless set here or in x86sim.env
 	if [ -n "${X86SIM_METAL:-}" ]; then
