@@ -21,7 +21,8 @@ Every command takes `--device NAME` (default `p`, or `$AGENT_SIM_DEVICE`).
    cursor. While a sheet or alert is up, only it is listed.
 4. Act:
    - `agent-sim tap @e4` (reference from the last snapshot; the tap goes to where that element is by now, and fails when
-     it is gone), `agent-sim tap "Sign in"` (text), `agent-sim tap 201 640` (screen points)
+     it is gone), `agent-sim tap "Sign in"` (text), `agent-sim tap 201 640` (screen points). An element behind a bar or
+     the keyboard is scrolled out from there first
    - `agent-sim type "me@example.com" --into "Email"`: into that field (its label, placeholder or `@e3`), the way
      the app's own input does it, which is quicker and does not depend on the keyboard; `--replace` replaces what it
      holds. Without `--into`, tap the field first; `\n` presses Return

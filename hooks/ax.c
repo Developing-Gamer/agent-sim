@@ -342,10 +342,12 @@ static bool in_area(Rect f) {
 	double cx = f.x + f.w / 2, cy = f.y + f.h / 2;
 	return cx >= g_area.x && cx <= g_area.x + g_area.w && cy >= g_area.y && cy <= g_area.y + g_area.h;
 }
+static Rect screen_bounds(void) {
+	id scr = get((id)CLS_("UIScreen"), "mainScreen");
+	return responds(scr, "bounds") ? SEND(Rect, scr, "bounds")(scr, SEL_("bounds")) : (Rect){0};
+}
 static Rect screen_area(void) {
-	id cls = (id)CLS_("UIScreen"), scr = nil;
-	if (responds(cls, "mainScreen")) scr = SEND(id, cls, "mainScreen")(cls, SEL_("mainScreen"));
-	Rect b = responds(scr, "bounds") ? SEND(Rect, scr, "bounds")(scr, SEL_("bounds")) : (Rect){0};
+	Rect b = screen_bounds();
 	double m = b.w > b.h ? b.w : b.h;  // whichever way the interface is turned
 	return m > 0 ? (Rect){-m, -m, 2 * m, 2 * m} : (Rect){-1e5, -1e5, 2e5, 2e5};
 }
@@ -1093,6 +1095,156 @@ static void fill(char *req, const char *answer) {
 	write_file(answer, out, n);
 }
 
+// ---- what lies over an element
+
+// Where the keyboard is, or will be in a moment: UIKit tells as it begins to move. No height: there is none.
+static Rect g_keyboard;
+static void keyboard_moves(id note) {
+	id info = get(note, "userInfo");
+	id end = info ? SEND(id, info, "objectForKey:", id)(info, SEL_("objectForKey:"), nsstring("UIKeyboardFrameEndUserInfoKey")) : nil;
+	if (!responds(end, "CGRectValue")) return;
+	g_keyboard = SEND(Rect, end, "CGRectValue")(end, SEL_("CGRectValue"));
+	if (g_keyboard.y >= screen_bounds().h) g_keyboard.h = 0;
+}
+
+// A page goes on behind an app's bars, and behind the effect at the edge of the screen that comes with one. All of these
+// take the touches there.
+static bool is_bar(id view) {
+	static const char *names[] = {"UINavigationBar", "UITabBar", "UIToolbar", "_UIFloatingBarContainerView", "UIKit.ScrollEdgeEffectView"};
+	static Class bars[sizeof names / sizeof *names];
+	for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+		if (!bars[i]) bars[i] = objc_getClass(names[i]);
+		if (kind_(view, bars[i])) return true;
+	}
+	return false;
+}
+
+// The view that gets a touch at p.
+static id hit_at(id wins, Pt p) {
+	id hit = nil;
+	double top = -1e9;
+	for (unsigned long i = 0, n = count(wins); i < n; i++) {
+		id win = at(wins, i);
+		double level = getd(win, "windowLevel");
+		if (level < top || getb(win, "isHidden") || getd(win, "alpha") < 0.01 || is_aux_system_window(win)) continue;
+		Pt q = SEND(Pt, win, "convertPoint:fromWindow:", Pt, id)(win, SEL_("convertPoint:fromWindow:"), p, nil);
+		id v = SEND(id, win, "hitTest:withEvent:", Pt, id)(win, SEL_("hitTest:withEvent:"), q, nil);
+		if (v) { hit = v; top = level; }
+	}
+	return hit;
+}
+
+// What gets a touch at p that is meant for something on a page of the app (or on a web page): "keyboard", "bar" (*bar is
+// which one) or, when nothing lies over it there, NULL.
+static const char *covers(id wins, Pt p, bool web, bool keyboard, id *bar) {
+	Rect k = g_keyboard;
+	if (keyboard && k.h > 0 && p.x >= k.x && p.x <= k.x + k.w && p.y >= k.y && p.y <= k.y + k.h) return "keyboard";
+	id hit = hit_at(wins, p);
+	for (id v = hit; v; v = get(v, "superview")) {
+		if (web && kind(v, "WKWebView")) return NULL;
+		if (web || !is_bar(v)) continue;
+		*bar = v;
+		return "bar";
+	}
+	return web && hit ? "bar" : NULL;  // (a browser's own bar need be none of UIKit's)
+}
+
+// The view that the element with this frame is in, of those read last.
+static id view_read(Rect f) {
+	id found = nil;
+	for (int e = 0; e < g_nelems; e++) {
+		Rect g = g_elems[e].frame;
+		if (fabs(g.x - f.x) + fabs(g.y - f.y) + fabs(g.w - f.w) + fabs(g.h - f.h) > 2) continue;
+		id v = g_elems[e].obj;
+		for (int up = 0; v && !kind(v, "UIView"); up++) v = up < 30 ? get(v, "accessibilityContainer") : nil;
+		if (v) found = v;
+	}
+	return found;
+}
+static id web_view_at(id v, Pt p) {
+	id subs = get(v, "subviews"), found = nil;
+	if (kind(v, "WKWebView")) {
+		Rect f = frame_of(v);
+		if (p.x >= f.x && p.x <= f.x + f.w && p.y >= f.y && p.y <= f.y + f.h) return v;
+	}
+	for (unsigned long i = count(subs); i-- > 0 && !found;) if (is_visible(at(subs, i))) found = web_view_at(at(subs, i), p);
+	return found;
+}
+
+// Scrolls what `view` is in by `by` points, or as far as it goes: whether it did.
+static bool scroll_around(id view, double by) {
+	for (id v = view; v; v = get(v, "superview")) {
+		if (!kind(v, "UIScrollView") || !getb(v, "isScrollEnabled")) continue;
+		Rect b = SEND(Rect, v, "bounds")(v, SEL_("bounds")), in = SEND(Rect, v, "adjustedContentInset")(v, SEL_("adjustedContentInset"));
+		Pt size = SEND(Pt, v, "contentSize")(v, SEL_("contentSize"));
+		double y = b.y + by, last = size.y + in.w - b.h;  // the insets: top, left, bottom, right
+		if (y > last) y = last;
+		if (y < -in.x) y = -in.x;
+		if (fabs(y - b.y) < 1 || (y > b.y) != (by > 0)) continue;
+		SEND(void, v, "setContentOffset:animated:", Pt, bool)(v, SEL_("setContentOffset:animated:"), (Pt){b.x, y}, false);
+		return true;
+	}
+	return false;
+}
+
+// An app: "reach\n<x> <y> <left> <top> <width> <height> <web> <keyboard>": does a touch at x, y (the app's points) get to
+// the element with this frame (<web>: of a web page)? A snapshot has what lies behind the bars and the keyboard, too; and
+// the bar at the bottom of a page stays for up to a second after that page has made way for another. The answer: "ok <x>
+// <y>", where a touch does get to it: there, or at another place of the element. "moved": nowhere, so what it is in was
+// scrolled. Else what lies over it: "bar" or "keyboard" (with <keyboard> 0 that does not count: text gets into a field
+// behind it).
+static void reach(const char *req, const char *answer) {
+	Pt p;
+	Rect f;
+	int web = 0, keyboard = 0;
+	char out[64];
+	if (sscanf(req, "%lf %lf %lf %lf %lf %lf %d %d", &p.x, &p.y, &f.x, &f.y, &f.w, &f.h, &web, &keyboard) < 8) {
+		write_file(answer, "unknown", 7);
+		return;
+	}
+	id wins = app_windows(get((id)CLS_("UIApplication"), "sharedApplication")), bar = nil, view = nil;
+	const char *by = covers(wins, p, web, keyboard, &bar);
+	g_is_springboard = g_modal_views = g_prune_occluded = false;
+	g_nwebviews = g_nhosted = g_nelems = g_noccs = 0;
+	g_area = screen_area();
+	if (bar && !web) {
+		walk(bar, 1, 1.0, g_area, false, g_area);
+		if (view_read(f)) by = NULL;  // it is one of the bar's own
+	}
+	for (unsigned long i = 0, n = count(wins); by && i < n; i++) {
+		id win = at(wins, i), v = nil;
+		if (web) v = web_view_at(win, p);
+		else read_window(win), v = view_read(f);
+		if (!v) continue;
+		view = v;
+		if (is_aux_system_window(win)) by = NULL;  // it came with the keyboard
+		for (; by && v && !strcmp(by, "bar"); v = get(v, "superview")) if (is_bar(v)) by = NULL;
+	}
+	if (web && !view) by = NULL;  // the page is shown by another process
+	if (by && view) {
+		// the nearest place that is free: up from the bottom of the screen, down from its top
+		double height = screen_bounds().h, half = f.h / 2 < 22 ? f.h / 2 : 22;
+		bool key = !strcmp(by, "keyboard"), middle = fabs(p.x - f.x - f.w / 2) < 1 && fabs(p.y - f.y - f.h / 2) < 1;
+		double step = key || p.y > height / 2 ? -6 : 6;
+		Pt q = {p.x, key ? g_keyboard.y - 1 : p.y};
+		while (q.y > 0 && q.y < height && covers(wins, q, web, keyboard, &bar)) q.y += step;
+		double edge = q.y, top = step < 0 ? f.y : edge, bottom = step < 0 ? edge : f.y + f.h;
+		q.y = (top + bottom) / 2;
+		if (edge <= 0 || edge >= height) {
+			// none is
+		} else if (middle && bottom - top >= 12 && !covers(wins, q, web, keyboard, &bar)) {
+			p = q;
+			by = NULL;
+		} else {
+			// (a text view scrolls what is written in it)
+			id from = web ? get(view, "scrollView") : kind(view, "UITextView") ? get(view, "superview") : view;
+			if (scroll_around(from, step < 0 ? p.y + half - edge : p.y - half - edge)) by = "moved";
+		}
+	}
+	int n = by ? snprintf(out, sizeof out, "%s", by) : snprintf(out, sizeof out, "ok %.1f %.1f", p.x, p.y);
+	write_file(answer, out, n);
+}
+
 // An app: "web <replace> <a key follows>\n<text>": text for the field that has the cursor in the page `fill` answered
 // "web" for, after that field was tapped: in place of what it holds, or at its end, as in a field of UIKit's. WebKit
 // hands the page what it is given in this order, so the text can follow at once, and needs no keyboard on the screen yet.
@@ -1185,6 +1337,10 @@ static bool app_request(void) {
 	}
 	if (!strncmp(req, "web ", 4)) {
 		web_text(req + 4, name);
+		return true;
+	}
+	if (!strncmp(req, "reach\n", 6)) {
+		reach(req + 6, name);
 		return true;
 	}
 	if (strncmp(req, "insert\n", 7)) {
@@ -1525,6 +1681,10 @@ static void main_loop_runs(void *ctx) {
 			atomic_compare_exchange_strong(&g_bell->keys, &none, 1);
 		take_over(app, SEL_("shouldBeginCurrentRepetitionOfRepeatedAction:forPhase:"), may_repeat, &g_may_repeat);
 	}
+	id center = is_webcontent() ? nil : get((id)CLS_("NSNotificationCenter"), "defaultCenter");
+	if (center) SEND(id, center, "addObserverForName:object:queue:usingBlock:", id, id, id, void (^)(id))(center,
+		SEL_("addObserverForName:object:queue:usingBlock:"), nsstring("UIKeyboardWillChangeFrameNotification"), nil, nil,
+		^(id note) { keyboard_moves(note); });
 	g_common_modes = *common;
 	add(get_main(), observer(NULL, BEFORE_WAITING | AFTER_WAITING, true, 0x7fffffff, main_thread, NULL), g_common_modes);
 	atomic_store(&g_main_loop, get_main());
