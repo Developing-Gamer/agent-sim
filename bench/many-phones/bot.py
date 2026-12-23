@@ -124,6 +124,12 @@ fps_t, fps_n = time.time(), 0
 print(json.dumps({"device": name, "dino_x": [dx0, dx1], "ground": ground, "size": [W, H]}), flush=True)
 
 while time.time() < t_end:
+    now = time.time()
+    # also for a phone that has stopped drawing: a second without frames counts as 0
+    if now - last_report >= 1.0:
+        print(json.dumps({"device": name, "t": round(now, 1), "jumps": jumps, "game_fps": round(fps_n / (now - fps_t), 1),
+                          "speed_px_s": round(speed)}), flush=True)
+        fps_t, fps_n, last_report = now, 0, now
     frame, seq = latest()
     if frame is None or seq == last_seq:
         time.sleep(0.001)
@@ -149,8 +155,3 @@ while time.time() < t_end:
             cool = now + 0.55
     else:
         prev_edge = None
-    # crash: "GAME OVER" is drawn above the band; the page restarts alone, so just count dark text rows near the top
-    if now - last_report >= 1.0:
-        print(json.dumps({"device": name, "t": round(now, 1), "jumps": jumps, "game_fps": round(fps_n / (now - fps_t), 1),
-                          "speed_px_s": round(speed)}), flush=True)
-        fps_t, fps_n, last_report = now, 0, now

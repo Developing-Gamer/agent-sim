@@ -7,9 +7,9 @@ use super::apfs::{Inode, Volume, parallel};
 use super::image::{Image, ReadAt};
 use anyhow::{Context, Result, bail, ensure};
 use std::ffi::CString;
-use std::fs::{File, OpenOptions, Permissions};
+use std::fs::{DirBuilder, File, OpenOptions, Permissions};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -37,7 +37,7 @@ type Names<'a> = &'a [Name<'a>];
 /// Unpacks `volume` into the new directory `out`. An absolute link points into the runtime it is in (`RuntimeRoot`),
 /// as it does for the programs of the simulator, whose root that is; here it becomes a relative one.
 pub fn unpack(image: &Image, volume: &Volume, out: &Path, workers: usize) -> Result<()> {
-    std::fs::create_dir(out).with_context(|| format!("creating {}", out.display()))?;
+    create_dir(out)?;
     let mut dirs = vec![(out.to_path_buf(), volume.inode(ROOT)?)];
     let (mut names, mut links, mut level) = (Vec::new(), Vec::new(), 0..1);
     while !level.is_empty() {
@@ -60,8 +60,7 @@ pub fn unpack(image: &Image, volume: &Volume, out: &Path, workers: usize) -> Res
         }
         parallel(next.len().div_ceil(BATCH.0), workers, |i| {
             for (path, inode) in next.iter().skip(i * BATCH.0).take(BATCH.0) {
-                std::fs::create_dir(path)
-                    .with_context(|| format!("creating {}", path.display()))?;
+                create_dir(path)?;
                 // x86Sim writes into the runtime later, whatever a directory's mode says
                 set_mode(path, inode.mode | 0o700, 0o755)?;
             }
@@ -184,6 +183,12 @@ pub fn unpack(image: &Image, volume: &Volume, out: &Path, workers: usize) -> Res
         some.try_for_each(|(path, inode)| set_time(path, inode))
     })?;
     Ok(())
+}
+
+/// Makes a directory that only its owner may write to: with the usual umask of Ubuntu its group could, too.
+fn create_dir(path: &Path) -> Result<()> {
+    let d = DirBuilder::new().mode(0o755).create(path);
+    d.with_context(|| format!("creating {}", path.display()))
 }
 
 fn create(path: &Path) -> Result<File> {

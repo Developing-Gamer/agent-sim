@@ -174,6 +174,14 @@ pub(crate) fn upright_bounds(scr: Screen, orientation: &str) -> (f64, f64) {
     }
 }
 
+/// Refuses a point outside the screen, such as one in a screenshot's pixels: the edge nearest to it would be touched.
+fn on_screen((x, y): (f64, f64), (w, h): (f64, f64)) -> Result<()> {
+    if !(0.0..=w).contains(&x) || !(0.0..=h).contains(&y) {
+        bail!("({x:.0},{y:.0}) is outside the screen, which is {w:.0}x{h:.0} points");
+    }
+    Ok(())
+}
+
 /// The screen as a PNG, upright as the user sees it: turned with the phone, as Apple's Simulator turns its window.
 pub fn screenshot_png(dev: &Device) -> Result<Vec<u8>> {
     Ok(screenshot_image(dev, Shot::default())?.bytes)
@@ -479,13 +487,13 @@ fn point_role(
         last::settle(dev);
     }
     match target {
-        [x, y] if point => Ok((
-            x.parse()?,
-            y.parse()?,
-            format!("({x},{y})"),
-            String::new(),
-            None,
-        )),
+        [x, y] if point => {
+            let at = (x.parse()?, y.parse()?);
+            let orient = input_orientation(dev);
+            on_screen(at, upright_bounds(Screen::of(dev)?, &orient))?;
+            let what = format!("({x},{y})");
+            Ok((at.0, at.1, what, String::new(), Some(orient)))
+        }
         [r] if r.starts_with('@') => {
             let (e, orient) = ax::resolve_with_orientation(dev, r)?;
             let (x, y) = e.tap_point();
@@ -1525,9 +1533,11 @@ pub fn wait_seeing(
             }
             Err(e) => return Err(e),
         };
+        // an app that does not answer lists nothing: what it shows is not gone for that
+        let unread = s.app_not_answering || s.modal_not_answering;
         let found = match (ax::find(&s, text), gone) {
             (Some(e), false) => Some(format!("found {}", describe(e))),
-            (None, true) => Some(format!("\"{text}\" is gone")),
+            (None, true) if !unread => Some(format!("\"{text}\" is gone")),
             _ => None,
         };
         if let Some(found) = found {
@@ -1536,10 +1546,10 @@ pub fn wait_seeing(
         if start.elapsed() > timeout {
             let late = anyhow::anyhow!(
                 "{text:?} {} after {:.0} s",
-                if gone {
-                    "is still on screen"
-                } else {
-                    "did not appear"
+                match gone {
+                    true if unread => "may still be there: the app does not answer",
+                    true => "is still on screen",
+                    false => "did not appear",
                 },
                 timeout.as_secs_f64()
             );
@@ -2323,7 +2333,7 @@ pub fn record(dev: &Device, out: &Path, secs: f64, fps: u32) -> Result<String> {
 mod tests {
     use super::{
         TestRun, TypeStep, drag_progress, is_unknown_command, last_alone, launch_request,
-        parse_lat_lon, rotate, scroll_segment, shows_something, test_args, type_steps,
+        on_screen, parse_lat_lon, rotate, scroll_segment, shows_something, test_args, type_steps,
         upright_bounds, upright_to_panel, validate_key_text, validate_pinch, validate_privacy,
         validate_push_payload,
     };
@@ -2577,6 +2587,22 @@ mod tests {
             upright_to_panel(scr, 100.0, 200.0, "portraitUpsideDown"),
             (0.75, 0.75),
         );
+    }
+
+    #[test]
+    fn a_point_outside_the_screen_is_refused() {
+        let screen = (402.0, 874.0);
+        for at in [(0.0, 0.0), (402.0, 874.0), (200.5, 1.0)] {
+            assert!(on_screen(at, screen).is_ok(), "{at:?}");
+        }
+        for at in [
+            (804.0, 400.0),
+            (200.0, 1748.0),
+            (-1.0, 5.0),
+            (f64::NAN, 5.0),
+        ] {
+            assert!(on_screen(at, screen).is_err(), "{at:?}");
+        }
     }
 
     #[test]

@@ -197,10 +197,6 @@ if [ "${AGENT_SIM_HOST_MEMORY:-1}" = 1 ]; then
 	log "Letting phones use compressed swap (zram)"
 	sudo=(sudo)
 	[ -t 0 ] || sudo=(sudo -n)
-	if [ "$(cat /sys/fs/cgroup/user.slice/memory.swap.max 2>/dev/null)" = 0 ]; then
-		"${sudo[@]}" systemctl set-property user.slice MemorySwapMax=infinity ||
-			echo "setup-vm.sh: could not allow swap for user services (needs root)" >&2
-	fi
 	# half of RAM as zram (its pages take about an eighth of RAM once compressed), set up again at every boot
 	if ! grep -q '^/dev/zram' /proc/swaps; then
 		"${sudo[@]}" tee /usr/local/sbin/agent-sim-zram >/dev/null <<-'SH' &&
@@ -227,6 +223,11 @@ if [ "${AGENT_SIM_HOST_MEMORY:-1}" = 1 ]; then
 			"${sudo[@]}" systemctl daemon-reload &&
 			"${sudo[@]}" systemctl enable --now agent-sim-zram.service >/dev/null 2>&1 ||
 			echo "setup-vm.sh: zram swap not set up (needs root and the zram module)" >&2
+	fi
+	# only once it is there: with a disk's swap alone, phones would swap to the disk and draw much slower
+	if grep -q '^/dev/zram' /proc/swaps && [ "$(cat /sys/fs/cgroup/user.slice/memory.swap.max 2>/dev/null)" = 0 ]; then
+		"${sudo[@]}" systemctl set-property user.slice MemorySwapMax=infinity ||
+			echo "setup-vm.sh: could not allow swap for user services (needs root)" >&2
 	fi
 fi
 
@@ -336,7 +337,8 @@ pretranslated() { [ "$chunks" != 0 ] && [ $((good * 10)) -ge $((chunks * 9)) ]; 
 trained=$DIR/.agent-sim-trained
 calm=$DIR/.agent-sim-settings-2
 # Reduce Transparency and Reduce Motion (fast only): blurs and long animations are the costliest things to draw on a
-# CPU. (App accessibility, which `agent-sim snapshot` reads, is turned on by `phone.sh wait` at every boot.)
+# CPU. (App accessibility, which `agent-sim snapshot` reads, is on from the first program of every boot:
+# patches/x86sim/0021.)
 reduce_effects() {
 	local reduce=true
 	[ "$FIDELITY" = high ] && reduce=false
