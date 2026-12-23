@@ -298,13 +298,17 @@ apply_patches() {
 	echo "$n"
 }
 
-# Builds the target $2 in the directory $1, configured with the CMake arguments after them. Prints only what went wrong.
+# Builds the target $2 in the directory $1 from the sources in $3, configured with the CMake arguments after them. Prints
+# only what went wrong.
 build() {
-	local dir=$1 target=$2
-	shift 2
+	local dir=$1 target=$2 src
+	src=$(cd "$3" && pwd -P)
+	shift 3
+	# one that was configured from another checkout of agent-sim, which may be gone by now, is of no use
+	grep -qsxF "CMAKE_HOME_DIRECTORY:INTERNAL=$src" "$dir/CMakeCache.txt" || rm -rf "$dir"
 	mkdir -p "$dir"
-	[ -f "$dir/build.ninja" ] || cmake -B "$dir" -G Ninja -Wno-dev -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
-		"$@" >"$dir/configure.log" 2>&1 || { tail -20 "$dir/configure.log" >&2; return 1; }
+	[ -f "$dir/build.ninja" ] || cmake -S "$src" -B "$dir" -G Ninja -Wno-dev -DCMAKE_C_COMPILER=clang \
+		-DCMAKE_CXX_COMPILER=clang++ "$@" >"$dir/configure.log" 2>&1 || { tail -20 "$dir/configure.log" >&2; return 1; }
 	nice ninja -C "$dir" -j"$(nproc)" "$target" >"$dir/build.log" 2>&1 ||
 		{ grep -E 'FAILED|error:' "$dir/build.log" | head -20 >&2; return 1; }
 }
@@ -329,7 +333,7 @@ if [ ${#JIT_PATCHES[@]} -gt 0 ]; then
 		fi
 		pristine "$SRC/external/dynarmic"
 		apply_patches "$SRC/external/dynarmic" "${DYN_PATCHES[@]}" >/dev/null
-		build "$BUILD" arm64jit -S "$SRC/linux/arm64jit" -DCMAKE_BUILD_TYPE=Release
+		build "$BUILD" arm64jit "$SRC/linux/arm64jit" -DCMAKE_BUILD_TYPE=Release
 		deliver "$BUILD/libarm64jit.so" "$JIT_SHA" "${LIBS[@]}"
 	fi
 	mark "$JIT_SHA" "${LIBS[@]}"
@@ -370,7 +374,7 @@ if [ ${#DS_PATCHES[@]} -gt 0 ]; then
 		restore "${SERVERS[@]}"
 	else
 		# with the flags and the install prefix of x86Sim's release build of Darling
-		build "$DBUILD" darlingserver -S "$PATCHES/darlingserver" -DDARLING_SRC="$SRC/external/darling" \
+		build "$DBUILD" darlingserver "$PATCHES/darlingserver" -DDARLING_SRC="$SRC/external/darling" \
 			-DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_INSTALL_PREFIX=/opt/x86sim/darling
 		deliver "$DBUILD/src/external/darlingserver/darlingserver" "$DS_SHA" "${SERVERS[@]}"
 	fi
