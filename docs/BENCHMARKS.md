@@ -193,7 +193,7 @@ Tried and not kept (eight phones, interleaved with the default in the same sessi
 | WebContent without JavaScriptCore's JIT (`JSC_useJIT=0`, like V8's jitless) | 11.9, 16.9 fps against 19.0, 21.2; a JS-heavy page 690 to 740 ms against 320 to 370 (loops 5 times slower) | the game's JIT code is translated once and stays hot; the interpreter is slower |
 | The AOT image on 2 MB pages (`X86SIM_A64_AOT_HUGE=1`, `X86SIM_A64_THP=1`, a `huge=always` tmpfs at `/tmp/x86sim-a64-img`) | the copy was built (1744 MB on 2 MB pages) but no process mapped it: guest processes inherit `PR_SET_THP_DISABLE` and x86Sim's exception needs Linux 6.18 (the VM has 6.8); the 1.7 GB copy pushed two of eight phones into the OOM killer | needs a newer kernel; costs 1.7 GB of RAM |
 | App accessibility off | 19.9, 19.5 against 19.0, 17.5 | inside the noise, and `agent-sim snapshot` needs it on |
-| `AGENT_SIM_JIT_LIVE=0` (apps use the shared image instead of their own code caches) | 21.6 against about 21 (one run, one phone lost) | not shown to help; kept as is |
+| `AGENT_SIM_JIT_LIVE=0` (apps use the shared image instead of their own code caches) | 21.6 against about 21 (one run, one phone lost) | not shown to help the frame rate, but the default since, for the memory: one phone's processes take 1601 MB at rest instead of 2127, and 2192 MB with four apps opened instead of 3400 (PSS, medians of three boots each, in turn) |
 | `LP_NUM_THREADS=1` | 25 against 27 (six phones, earlier) | slower frames |
 | CPU frequency governor | not available: the VM has no cpufreq | |
 
