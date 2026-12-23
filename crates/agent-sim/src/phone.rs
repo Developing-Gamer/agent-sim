@@ -711,6 +711,17 @@ mod tests {
         std::fs::remove_dir_all(home).unwrap();
     }
 
+    /// `script` starts these by their path, which a file without its executable bit refuses.
+    #[test]
+    fn the_scripts_agent_sim_runs_are_executable() {
+        use std::os::unix::fs::PermissionsExt;
+        let scripts = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts"));
+        for name in ["phone.sh", "pool.sh", "setup-vm.sh", "mac-host.sh"] {
+            let mode = scripts.join(name).metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o111, 0o111, "{name} has mode {mode:o}");
+        }
+    }
+
     #[test]
     fn falls_back_to_the_newest_older_x86sim() {
         let home = home_with("x86sim-older", &["0.5.3", "0.7.10", "0.7.3", "0.18.0"]);
