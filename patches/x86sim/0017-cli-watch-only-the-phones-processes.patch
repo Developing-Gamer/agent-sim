@@ -1,0 +1,516 @@
+The memory watcher looks at its own phone only, reads less, and stops harming test runs and Live Activities
+
+x86Sim's jetsam.py (GPL-3.0-or-later) read /proc for every process on the machine every 2 s, for every phone. It now
+reads the cgroup of the phone's darlingserver, which lists the phone's own processes, and all of /proc only every 30 s
+and in the first minute; the cgroup is used only while it holds every process of the phone such a sweep finds. From
+x86Sim's 463a532a, 0e4905ad, 710fd4c3 and e270e044 (pull request 324), there in Rust and for x86Sim's own scopes; here
+for whatever cgroup the server is in (a phone of agent-sim is a systemd service). With the container unknown nothing is
+looked at; before, the processes of every other phone were taken for this one's.
+
+New here: who a process is (its Darling pid and program) is read again only after an exec and in its first minute, and the
+search for the container is made only when its server is gone.
+
+Also from x86Sim, after v0.8.1:
+- 3c431c69, 6727c55e, c302cf44: while an `x86sim test` run holds the phone, testmanagerd, installd and the other
+  services it needs between two test processes are not reclaimed, and other clean daemons have the grace they have with
+  an app in front. xctest.py holds a lock on its work folder for that.
+- fb0bb8d4: the renderer of Live Activities is never reclaimed; SpringBoard does not start it again.
+- b72f219f: no memory warning for every process when a UI service starts behind the app in front.
+- 6be5ef0c: parked bundles are matched by their whole path, as the translator matches them.
+
+New here: the question right before a kill is about every app. It was about the app to be killed; the next sweep read
+that answer too, found nothing about the others in it, and began their time in the background again, with another memory
+warning. An app sent to the home screen was reclaimed after 190 s, not 90 s. x86Sim's Rust version still has this gap.
+
+The new cases are in x86Sim's own test of the watcher, which needs no phone: python3 tests/cli/jetsam-guards.py, in the
+folder the patch is applied to.
+
+--- a/cli/libexec/jetsam.py
++++ b/cli/libexec/jetsam.py
+@@ -51,8 +51,10 @@
+ Something relaunched within RELAUNCH s of its kill (a launch event, or a client that needed it) doubles its grace
+ period each time, up to X86SIM_JETSAM_MAX s (default 1800): it is never kept forever, and never killed in a loop.
+ X86SIM_JETSAM=0 disables it; X86SIM_JETSAM_DAEMONS=0 leaves daemons alone (extensions and apps only).
++While an `x86sim test` run holds the phone (tests_hold), the test and install services (TEST_SVC) are not reclaimed, and
++the other clean daemons have the grace they have with an app in front.
+     cli/libexec/jetsam.py [--once] [-v] [--status]"""
+-import os, signal, sys, time
++import fcntl, os, signal, sys, time
+ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lib"))
+ import x86config  # noqa: E402
+ 
+@@ -117,6 +119,24 @@
+         RESIDENT.add("pointeruid")
+     if "/watchos-" in os.environ.get("X86SIM_RUNTIME", ""):
+         RESIDENT.add("healthd")
++# What an `x86sim test` run needs between its test processes (installing, switching targets), each time idle for longer than
++# its grace: their idle clock does not run while a run holds the phone.
++TEST_SVC = {"testmanagerd", "installd", "installcoordinationd", "com.apple.MobileInstallationHelperService"}
++TEST_RUNS = os.path.join(os.environ.get("X86SIM_DEVICE", ""), "data/tmp/x86sim-xctest")
++def tests_hold():
++    """Whether an `x86sim test` run holds the phone: each keeps a shared lock on the folder of the runs (xctest.py), which
++    ends with the run however that ends."""
++    try:
++        fd = os.open(TEST_RUNS, os.O_RDONLY)
++    except OSError:
++        return False
++    try:
++        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
++        return False
++    except OSError:
++        return True
++    finally:
++        os.close(fd)
+ # RAM 4: on-demand daemons that stay dirty (an XPC transaction nobody ends) with nothing to do: reclaimed once CPU-idle for
+ # X86SIM_JETSAM_DIRTY_IDLE s anyway, as a device's jetsam takes dirty background daemons under pressure. siriactionsd: a
+ # relaunch by a launch event (LaunchServices / Biome / defaults notifications) leaves it dirty for good (~80 MB).
+@@ -155,6 +175,10 @@
+ # HeadBoard home screen): always up, so with them "the app in the foreground" every idle daemon waited 600 s, not 30.
+ NEVER = ("SpringBoard.app/", "PosterBoard.app/", "InputUI.app/", "Campo.app/", "Carousel.app/", "ClockFace.app/",
+          "PineBoard.app/", "HeadBoard.app/",
++         # draws every Live Activity (Lock Screen, Dynamic Island) in scenes SpringBoard hosts. While none showed it looked
++         # like a background app and was killed after 30 s, and SpringBoard never launched it again: every Live Activity
++         # after that stayed blank until a reboot
++         "WidgetRenderer_Activities.app/",
+          # tvOS's system overlay service (an angel, as InputUI / Campo): up from boot, it read as "the app in the
+          # foreground" and every idle daemon waited 600 s, not 30 (TV home at 120 s: nothing reclaimed yet)
+          "TVSystemUIService.app/",
+@@ -250,8 +274,8 @@
+     return tuple(k for k in v.strip().split(",") if k)
+ PARKED = _park_list()
+ def parked(exe):
+-    base = exe.rsplit("/", 1)[-1]
+-    return any(k in base for k in PARKED)
++    # anywhere in the path, as the translator matches them: a bundle's name (Spotlight.app) is not in the last part
++    return any(k in exe for k in PARKED)
+ # RAM 4: UI services reclaimed like a background app once RunningBoard says they show nothing (no visible scene, not
+ # visible / NON_UI), after X86SIM_JETSAM_UISVC s, and never counted as "the app in the foreground". Spotlight: SpringBoard
+ # starts it at boot in the background (role NON_UI, ~170 MB) and draws the home screen's Search pill itself; a pull-down
+@@ -268,15 +292,15 @@
+ _seen = {}        # (dpid, start) -> {"bg": since, "clean": since, "cpu": [(t, cpu s)]}
+ 
+ 
+-_ns = {"ns": None, "t": 0.0}
++_ns = {"ns": None, "t": 0.0, "server": None, "missing": False}
+ 
+ 
+ def container_ns():
+-    """container_ns_scan(), kept for NS_KEEP s once found (Idle 1: the scan reads every host process's stat, comm and
+-    cmdline, ~6 of a sweep's ~8 ms: ~0.3% of a core per device at idle; the namespace stays for the boot)."""
++    """container_ns_scan(), kept once found while the container's server runs (Idle 1: the scan reads every host
++    process's stat, comm and cmdline, ~6 of a sweep's ~8 ms: ~0.3% of a core per device at idle)."""
+     now = time.time()
+     # (rescanned every sweep in the first minute: the boot's init helper can be alone in its own namespace first)
+-    if _ns["ns"] is None or now - _ns["t"] > NS_KEEP or now - START < NS_KEEP:
++    if _ns["ns"] is None or now - START < NS_KEEP or (now - _ns["t"] > NS_KEEP and not is_server(_ns["server"])):
+         _ns["ns"], _ns["t"] = container_ns_scan(), now
+     return _ns["ns"]
+ 
+@@ -284,10 +308,22 @@
+ NS_KEEP = 60.0
+ 
+ 
++def is_server(p):
++    """Whether a process is the darlingserver of X86SIM_DPREFIX's container."""
++    try:
++        with open("/proc/%s/comm" % p) as f:
++            if f.read().strip() != "darlingserver":
++                return False
++        with open("/proc/%s/cmdline" % p, "rb") as f:
++            args = f.read().split(b"\0")
++    except OSError:
++        return False
++    return len(args) > 1 and os.path.realpath(args[1].decode(errors="replace")) == os.path.realpath(PREFIX)
++
++
+ def container_ns_scan():
+     """The pid namespace of X86SIM_DPREFIX's container (its darlingserver's children), or None. Several containers can
+     run at once (two phones): their Darling pids overlap."""
+-    prefix = os.path.realpath(PREFIX)
+     servers = set()
+     kids = {}
+     for p in os.listdir("/proc"):
+@@ -296,18 +332,13 @@
+         try:
+             with open("/proc/%s/stat" % p) as f:
+                 kids.setdefault(int(f.read().rsplit(")", 1)[1].split()[1]), []).append(p)
+-            with open("/proc/%s/comm" % p) as f:
+-                if f.read().strip() != "darlingserver":
+-                    continue
+-            with open("/proc/%s/cmdline" % p, "rb") as f:
+-                args = f.read().split(b"\0")
+-            if len(args) > 1 and os.path.realpath(args[1].decode(errors="replace")) == prefix:
++            if is_server(p):
+                 servers.add(int(p))
+         except (OSError, ValueError, IndexError):
+             pass
+     # the namespace most of the server's children are in (one child can be alone in its own: the boot's init helper;
+     # taking the first child found made this see 1 process and reclaim nothing)
+-    count = {}
++    count, of = {}, {}
+     for s in servers:
+         for k in kids.get(s, []):
+             try:
+@@ -315,55 +346,130 @@
+             except OSError:
+                 continue
+             count[ns] = count.get(ns, 0) + 1
+-    return max(count, key=count.get) if count else None
++            of[ns] = s
++    ns = max(count, key=count.get) if count else None
++    _ns["server"] = of.get(ns)
++    return ns
+ 
+ 
++# A sweep of every process on the host at least this often; the ones between read the phone's cgroup, which lists its own
++# (host processes grow with every phone, and each phone's jetsam.py read all of them every 2 s).
++FULL_EVERY = 30.0
++_cg = {"dir": None, "full": 0.0}
++
++
++def cgroup_of(pid):
++    """The folder of a process's cgroup, or None (no cgroup v2, or in the root one, which holds everybody's)."""
++    try:
++        with open("/proc/%s/cgroup" % pid) as f:
++            path = next((l[3:].strip() for l in f if l.startswith("0::")), "/")
++    except OSError:
++        return None
++    d = "/sys/fs/cgroup" + path
++    return d if path != "/" and os.path.exists(d + "/cgroup.procs") else None
++
++
++def cgroup_pids(d):
++    """The processes in a cgroup and in those under it; [] when one cannot be read."""
++    out = []
++    try:
++        for sub, _, _ in os.walk(d):
++            with open(os.path.join(sub, "cgroup.procs")) as f:
++                out += f.read().split()
++    except OSError:
++        return []
++    return out
++
++
++def check_cgroup(seen):
++    """After a sweep of every process: the server's cgroup is used from now on only if it lists each process of the phone
++    the sweep found (or that one ended since): one that is outside it would go unseen."""
++    d = cgroup_of(_ns["server"])
++    listed = set(cgroup_pids(d)) if d else ()
++    _cg["dir"] = d if d and all(p in listed or not os.path.exists("/proc/" + p) for p in seen) else None
++
++
++# Linux pid -> [start and stack (an exec makes a new stack), first seen, Darling pid, executable]. Who a process is does not
++# change once it is up, so it is read again only when it is new, after an exec, and for the first SETTLED s after either
++# (Darling's loader writes the program's own arguments over its own a moment after the exec).
++_known = {}
++SETTLED = 60.0
++
++
+ def darling_pids():
+     """Darling pid (the container namespace's) -> (Linux pid, executable path, start time as epoch seconds, CPU s)."""
+-    out = {}
++    out, known, now = {}, {}, time.time()
+     ns_want = container_ns()
+-    for p in os.listdir("/proc"):
+-        if not p.isdigit():
+-            continue
++    if ns_want is None:
++        # never "every process in a namespace of its own": those are the other phones', and Darling pids overlap
++        if not _ns["missing"] and now - START > NS_KEEP:
++            _ns["missing"] = True
++            print("%s jetsam: no container of %s found: nothing is reclaimed until there is" % (
++                time.strftime("%H:%M:%S"), PREFIX), flush=True)
++        _known.clear()
++        return out
++    if _ns["missing"]:
++        _ns["missing"] = False
++        print("%s jetsam: the container is found again" % time.strftime("%H:%M:%S"), flush=True)
++    pids = cgroup_pids(_cg["dir"]) if _cg["dir"] and now - _cg["full"] < FULL_EVERY and now - START >= NS_KEEP else []
++    full = not pids
++    if full:
++        _cg["full"], pids = now, [p for p in os.listdir("/proc") if p.isdigit()]
++    for p in pids:
+         try:
+-            if ns_want and os.readlink("/proc/%s/ns/pid" % p) != ns_want:
++            k = _known.get(p)
++            if k is None and os.readlink("/proc/%s/ns/pid" % p) != ns_want:
+                 continue
+-            with open("/proc/%s/status" % p) as f:
+-                ns = next((l.split()[1:] for l in f if l.startswith("NSpid:")), [])
+-            if len(ns) < 2:
+-                continue
+-            with open("/proc/%s/cmdline" % p, "rb") as f:
+-                exe = f.read().split(b"\0")[0].decode(errors="replace")
+             with open("/proc/%s/stat" % p) as f:
+                 st = f.read().rsplit(")", 1)[1].split()
+             # a zombie (killed, not reaped yet: the container's init reaps late or never) is not a process to reclaim:
+             # its empty cmdline made the sweep SIGKILL "" (healthd's pid) every 2 s forever
+             if st[0] in ("Z", "X"):
+                 continue
+-            start = BOOT + int(st[19]) / CLK
+-            out[int(ns[-1])] = (int(p), exe, start, (int(st[11]) + int(st[12])) / CLK)
++            key = (st[19], st[25])
++            if k is None or k[0] != key or now - k[1] < SETTLED:
++                if k is not None and os.readlink("/proc/%s/ns/pid" % p) != ns_want:   # a reused pid, now another's
++                    continue
++                with open("/proc/%s/status" % p) as f:
++                    ns = next((l.split()[1:] for l in f if l.startswith("NSpid:")), [])
++                if len(ns) < 2:
++                    continue
++                with open("/proc/%s/cmdline" % p, "rb") as f:
++                    exe = f.read().split(b"\0")[0].decode(errors="replace")
++                k = [key, k[1] if k is not None and k[0] == key else now, int(ns[-1]), exe]
++            known[p] = k
++            out[k[2]] = (int(p), k[3], BOOT + int(st[19]) / CLK, (int(st[11]) + int(st[12])) / CLK)
+         except (OSError, ValueError, IndexError):
+             pass
++    _known.clear()
++    _known.update(known)
++    if full:
++        check_cgroup(known)
+     return out
+ 
+ 
+ def marks(d):
+-    """pid -> (mtime, fields) of the files in d."""
++    """pid -> (mtime, fields) of the files in d. Those in JDIR are read every time: the programs keep them mapped, and what
++    they write there does not always set a new mtime."""
+     out = {}
+     try:
+-        names = os.listdir(d)
++        with os.scandir(d) as it:
++            for e in it:
++                if not e.name.isdigit():
++                    continue
++                try:
++                    mt, raw = e.stat().st_mtime, b""
++                    if d == JDIR:
++                        fd = os.open(e.path, os.O_RDONLY)   # (open().read() takes five times as long)
++                        try:
++                            raw = os.read(fd, 256)
++                        finally:
++                            os.close(fd)
++                    out[int(e.name)] = (mt, [int(x) for x in raw.split()])
++                except (OSError, ValueError):
++                    pass
+     except OSError:
+-        return out
+-    for n in names:
+-        if not n.isdigit():
+-            continue
+-        path = os.path.join(d, n)
+-        try:
+-            mt = os.stat(path).st_mtime
+-            fields = open(path).read().split() if d == JDIR else []
+-            out[int(n)] = (mt, [int(x) for x in fields])
+-        except (OSError, ValueError):
+-            pass
++        pass
+     return out
+ 
+ 
+@@ -594,11 +700,13 @@
+         if playing(exe, lpid):
+             fore.append("playing audio")
+         if back and not fore:
+-            if "bg" not in st:
++            uisvc = any(k in exe for k in UISVC)
++            # an app that leaves the front: not --status, which saw nothing before, nor a UI service that starts behind it
++            if "bg" not in st and not status and (not uisvc or st.get("fg_seen")):
+                 memory_warning(now)
+             since = st.setdefault("bg", sm[0] if sm else now)
+             st["why"] = ", ".join(back)
+-            if any(k in exe for k in UISVC):
++            if uisvc:
+                 st["uisvc"] = True
+             apps.append((since, lpid, dpid, exe, st))
+             continue
+@@ -620,7 +728,9 @@
+                                                          ", in use" if used else ""))
+     if due and not status:
+         # right before the kill: RunningBoard's / SpringBoard's state again, fresh; anything foreground now is kept
+-        fresh = wait_front([d[1] for d in due], dumps=[(d[1], bundle_id(d[2])) for d in due if bundle_id(d[2])])
++        # (about every app, not only the due ones: the next sweep reads this answer too, and an app that is not in it had
++        # no background signal then: its grace began again, and with it another memory warning)
++        fresh = wait_front([r[0] for r in judged], dumps=[(d[1], bundle_id(d[2])) for d in due if bundle_id(d[2])])
+         susp2, js2 = marks(DIR), marks(JDIR)
+         for lpid, dpid, exe, st, why in due:
+             sm2, jm2 = susp2.get(dpid), js2.get(dpid)
+@@ -651,6 +761,7 @@
+     # Siri / MobileAsset set) relaunch then exit after IDLE like the rest, not 10 min later (~100 MB at fresh home).
+     warm = now - max(last_input(), START) < IDLE_HOT
+     host_apps = [r for r in app_rows if not any(k in r[2] for k in UISVC)]
++    tests = testing or tests_hold()
+     for dpid, lpid, exe, st, sm, jm, idle in rows:
+         if ".appex/" in exe:
+             # RAM 12: WebKit's WebContent / GPU / Networking go with their host app (launchd's teardown of its
+@@ -673,11 +784,11 @@
+         # for good once the app was gone; on a device an idle XPC service is in the idle band and the first jetsam takes.
+         if not (dirty & 1) or not ((dirty & 2) or name in DEMAND or (XPC_IDLE and ".xpc/" in exe)):
+             continue
+-        if not idle or ((dirty & 4) and name not in DIRTY_OK):
++        if not idle or ((dirty & 4) and name not in DIRTY_OK) or (tests and name in TEST_SVC):
+             st.pop("clean", None)
+             continue
+         since = max(jm[0], st.setdefault("clean", now))   # clean since its last dirty flip and since we saw it idle
+-        g = grace(exe, max(DIRTY_IDLE, IDLE_HOT if fg_app else 0) if (dirty & 4) else IDLE_HOT if (fg_app or (name in HOT and warm)) else IDLE)
++        g = grace(exe, max(DIRTY_IDLE, IDLE_HOT if fg_app else 0) if (dirty & 4) else IDLE_HOT if (fg_app or tests or (name in HOT and warm)) else IDLE)
+         if now - since > g:
+             killed.append((lpid, dpid, exe, "daemon %s and idle %.0f s" % ("dirty" if dirty & 4 else "clean", now - since)))
+         elif status:
+--- a/cli/libexec/xctest.py
++++ b/cli/libexec/xctest.py
+@@ -2046,6 +2046,10 @@
+                       if os.path.exists(os.path.join(self.dev, "name")) else os.path.basename(self.dev))
+         self.work = os.path.join(self.data, "tmp", "x86sim-xctest", uuid.uuid4().hex[:8])
+         os.makedirs(self.work, exist_ok=True)
++        # held for the whole run: jetsam.py leaves the phone's test and install services alone while it is (it waits: the
++        # look jetsam.py takes holds it for an instant)
++        self.hold = os.open(os.path.dirname(self.work), os.O_RDONLY)
++        fcntl.flock(self.hold, fcntl.LOCK_SH)
+         self.profraw = os.path.join(self.work, "profraw")
+         self.out = a["out"] or os.path.join(x86config.get("X86SIM_SCRATCH"), "xctest",
+                                             "%s-%s" % (self.phone, time.strftime("%Y%m%d-%H%M%S")))
+--- a/tests/cli/jetsam-guards.py
++++ b/tests/cli/jetsam-guards.py
+@@ -9,8 +9,14 @@
+   - openurl's "dump" lines are parsed per pid
+   - an app FrontBoard still bootstraps (a slow App.init) is not reclaimed for its first 900 s, then it is
+   - the answer to the question before is not taken for the one asked right before a kill
++  - the question before a kill is about every app, so another one's time in the background goes on
++  - a UI service that starts behind the app in front is no reason for a memory warning; an app that leaves the front is
++  - a parked bundle is left alone
++  - while an `x86sim test` run holds the phone, its services stay and other clean daemons have the long grace
++  - with the container unknown no process is looked at; a program is known again after an exec; what a program writes into
++    its mark counts, also when the file's time stays the same
+     tests/cli/jetsam-guards.py"""
+-import os, plistlib, shutil, sys, tempfile, threading, time
++import fcntl, io, os, plistlib, shutil, subprocess, sys, tempfile, threading, time
+ 
+ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+ T = tempfile.mkdtemp(prefix="jetsam-guards.", dir=os.path.expanduser("~/scratch") if os.path.isdir(os.path.expanduser("~/scratch")) else None)
+@@ -45,13 +51,16 @@
+ dumps = {}         # dpid -> the lines of its full state
+ fresh_ok = [True]
+ killed = []
++tracked = {}       # dpid -> its mark's fields (band, dirty flags)
++asked, warned = [], []
+ j.darling_pids = lambda: dict(procs)
+-j.marks = lambda d: {}
++j.marks = lambda d: {p: (START, list(f)) for p, f in tracked.items()} if d == j.JDIR else {}
+ j.ask_front = lambda pids, now, dumps=(): now
+ j.front_state = lambda newer_than=0.0: {"front": None, "layout": None, "pids": dict(answers), "dumps": dict(dumps)}
+-j.wait_front = lambda pids, timeout=4.0, dumps=(): j.front_state() if fresh_ok[0] else None
++j.wait_front = lambda pids, timeout=4.0, dumps=(): asked.append(sorted(pids)) or (j.front_state() if fresh_ok[0] else None)
++j.memory_warning = warned.append
+ j._start_of = lambda lpid: START
+-j.os.kill = lambda pid, sig: killed.append(pid)
++real_kill, j.os.kill = os.kill, lambda pid, sig: killed.append(pid)
+ 
+ 
+ def sweeps(n=2, gap=11):
+@@ -78,6 +87,7 @@
+ 
+ 
+ def reset():
++    tracked.clear(); del asked[:], warned[:]
+     procs.clear(); answers.clear(); dumps.clear(); j._seen.clear(); j._kills.clear(); j._killed_at.clear(); fresh_ok[0] = True
+     for d in (DBG, STATE + "/simaudio-out"):
+         for x in os.listdir(d):
+@@ -124,13 +134,51 @@
+ j._start_of = lambda lpid: START - 600
+ check("app that never finishes launching reclaimed", sweeps() == {5101})
+ j._start_of = lambda lpid: START
+-# 7. openurl's dump lines
++# 7. the question before a kill is about every app: the next sweep takes its answer for the routine one
++reset(); procs[101] = (5101, UNDER_TEST, START, 0.0); procs[103] = (5103, PLAYER, START, 0.0); answers[101] = BG; answers[103] = (1, 4, 1)
++check("the app in front is asked about too", sweeps() == {5101} and asked == [[101, 103]])
++# 8. a memory warning goes with an app that leaves the front, not with a UI service that starts behind it
++SPOTLIGHT = app("Spotlight", "com.apple.Spotlight")
++reset(); procs[104] = (5104, SPOTLIGHT, START, 0.0); answers[104] = (0, 3, 0)
++sweeps(1)
++check("no memory warning for a UI service that starts in the background", not warned)
++reset(); procs[101] = (5101, UNDER_TEST, START, 0.0); answers[101] = BG
++sweeps(1)
++check("memory warning for an app in the background", len(warned) == 1)
++# 9. parked: matched anywhere in the path
++j.PARKED = ("Spotlight.app",)
++reset(); procs[104] = (5104, SPOTLIGHT, START, 0.0); answers[104] = (0, 3, 0)
++check("parked bundle left alone", sweeps(3, 40) == set())
++j.PARKED = ()
++# 10. a test run: installd stays, another clean daemon has the long grace; after the run both have the short one
++os.makedirs(j.TEST_RUNS)
++hold = os.open(j.TEST_RUNS, os.O_RDONLY)
++fcntl.flock(hold, fcntl.LOCK_SH)
++j.START = time.time() - 7200   # (an untouched home screen long after the boot)
++for n, name in ((201, "installd"), (202, "exampled")):
++    procs[n] = (5000 + n, "/usr/libexec/" + name, START, 0.0)
++
++
++def daemons():
++    reset()
++    for n, name in ((201, "installd"), (202, "exampled")):
++        procs[n] = (5000 + n, "/usr/libexec/" + name, START, 0.0); tracked[n] = (0, 3)
++
++
++daemons()
++check("during a test run no daemon goes after the short grace", sweeps(5) == set())
++daemons()
++check("nor the test services after the long one", sweeps(3, 700) == {5202})
++os.close(hold)
++daemons()
++check("clean daemons reclaimed when no test runs", sweeps(5) == {5201, 5202})
++# 11. openurl's dump lines
+ open(j.FRONT, "w").write("\npid 7 1 4 0\ndump 7 state <RBSProcessState| task:running\n  endowments: x>\ndump 7 bks 8 (null)\npid 8 0 3 0\n")
+ import importlib  # noqa: E402  (the real front_state again)
+ fresh = importlib.reload(j).front_state()
+ check("dump lines parsed per pid", fresh is not None and fresh["dumps"].get(7, [""])[0].startswith("dump 7 state")
+       and len(fresh["dumps"][7]) == 3 and fresh["pids"].get(8) == (0, 3, 0))
+-# 8. openurl was at the routine question when the one before a kill came: its answer has no dumps, and it took both away
++# 12. openurl was at the routine question when the one before a kill came: its answer has no dumps, and it took both away
+ 
+ 
+ def openurl():
+@@ -148,6 +196,42 @@
+ fresh = j.wait_front([7], dumps=[(7, "com.example.demo")])
+ t.join()
+ check("asked again when the answer was to the question before", fresh is not None and 7 in fresh["dumps"])
++# 13. /proc: nothing without the container; an exec is seen, though the pid and its start stay the same
++kid = subprocess.Popen(["sh", "-c", "read a; exec sleep 60"], stdin=subprocess.PIPE)
++j.NS_KEEP, j.SETTLED = 0.0, 0.0   # (as long after the start)
++
++
++def nested(path, *a, **k):   # this host's own processes, as if in a container: one more pid namespace
++    if str(path).startswith("/proc/") and str(path).endswith("/status"):
++        return io.StringIO("NSpid:\t{0}\t{0}\n".format(path.split("/")[2]))
++    return open(path, *a, **k)
++
++
++j.open = nested
++j.container_ns = lambda: None
++check("container unknown: no process looked at", j.darling_pids() == {})
++j.container_ns = lambda: os.readlink("/proc/self/ns/pid")
++j._ns["server"] = os.getpid()
++before = j.darling_pids().get(kid.pid, (0, ""))[1]
++kid.stdin.write(b"go\n"); kid.stdin.flush()
++for _ in range(50):
++    time.sleep(0.1)
++    if open("/proc/%d/comm" % kid.pid).read().strip() == "sleep":
++        break
++after = j.darling_pids().get(kid.pid, (0, ""))[1]
++check("a program is known again after an exec", os.path.basename(before) == "sh" and os.path.basename(after) == "sleep")
++real_kill(kid.pid, 9); kid.wait()
++check("a process that ended is gone", kid.pid not in j.darling_pids())
++# 14. marks: a program writes into its mapped mark, which does not always set a new time
++os.makedirs(j.JDIR)
++mark, at, read = os.path.join(j.JDIR, "7"), int(START), []
++for text in ("0 3 0 -1", "0 7 0 -1"):
++    open(mark, "w").write(text)
++    os.utime(mark, (at, at))
++    read.append(j.marks(j.JDIR)[7])
++check("a mark is read again though its time is the same", read == [(at, [0, 3, 0, -1]), (at, [0, 7, 0, -1])])
++os.unlink(mark)
++check("a mark that went is gone", j.marks(j.JDIR) == {})
+ shutil.rmtree(T, ignore_errors=True)
+ print("jetsam guards: %s" % ("all passed" if not fail else "%d failed" % fail))
+ sys.exit(1 if fail else 0)
