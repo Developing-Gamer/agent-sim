@@ -2,7 +2,8 @@
 //! read: a phone's screen at one pixel per point is about a twentieth of the full-size PNG.
 //!
 //! Written from the standard: colour conversion as JFIF gives it, a separable floating-point DCT, quantisation tables
-//! scaled by quality as is usual, and the Annex K Huffman tables.
+//! scaled by quality as is usual, and the Annex K Huffman tables. The arithmetic goes eight values at a time, in loops
+//! the compiler turns into vector instructions: most of an agent's screenshot used to be spent here.
 
 /// Annex K.1 luminance and chrominance quantisation tables, in natural (row by row) order.
 const Q_LUMA: [u16; 64] = [
@@ -79,12 +80,13 @@ impl Huff {
 
 struct Bits {
     out: Vec<u8>,
-    acc: u32,
+    acc: u64,
     n: u32,
 }
 
 impl Bits {
-    fn put(&mut self, code: u32, len: u32) {
+    /// Writes the low `len` (at most 32) bits of `code`.
+    fn put(&mut self, code: u64, len: u32) {
         self.acc = (self.acc << len) | (code & ((1 << len) - 1));
         self.n += len;
         while self.n >= 8 {
@@ -112,91 +114,101 @@ fn scaled(base: &[u16; 64], quality: u8) -> [u16; 64] {
     base.map(|v| ((v as u32 * s + 50) / 100).clamp(1, 255) as u16)
 }
 
-/// cos table for the DCT: C[u][x] = c(u)/2 * cos((2x+1)uπ/16), c(0) = 1/√2, else 1.
-fn dct_table() -> [[f32; 8]; 8] {
-    let mut c = [[0f32; 8]; 8];
-    for (u, row) in c.iter_mut().enumerate() {
-        let cu = if u == 0 {
-            std::f32::consts::FRAC_1_SQRT_2
-        } else {
-            1.0
-        };
-        for (x, v) in row.iter_mut().enumerate() {
-            *v = cu / 2.0 * (((2 * x + 1) as f32 * u as f32 * std::f32::consts::PI) / 16.0).cos();
+/// An 8x8 block of samples or coefficients.
+type Block = [[f32; 8]; 8];
+
+/// The DCT of T.81 A.3.3 over the rows of `b`, for its eight columns at once: `b[u][i]` becomes the sum over x of
+/// c(u)/2 * cos((2x+1)uπ/16) * `b[x][i]`, with c(0) = 1/√2, else 1. Samples 7-x and x share their cosines, up to the
+/// sign, so their sums give the even coefficients and their differences the odd ones.
+fn dct(b: &mut Block) {
+    // half the cosine of uπ/16; c4 / 2 is also c(0)/2
+    const C1: f32 = 0.490_392_64;
+    const C2: f32 = 0.461_939_77;
+    const C3: f32 = 0.415_734_8;
+    const C4: f32 = 0.353_553_4;
+    const C5: f32 = 0.277_785_12;
+    const C6: f32 = 0.191_341_72;
+    const C7: f32 = 0.097_545_16;
+    #[allow(clippy::needless_range_loop)] // `i` goes over columns, not over `b`
+    for i in 0..8 {
+        let s = [0, 1, 2, 3].map(|x| b[x][i] + b[7 - x][i]);
+        let d = [0, 1, 2, 3].map(|x| b[x][i] - b[7 - x][i]);
+        let (outer, inner) = (s[0] + s[3], s[1] + s[2]);
+        let (e, f) = (s[0] - s[3], s[1] - s[2]);
+        b[0][i] = C4 * (outer + inner);
+        b[4][i] = C4 * (outer - inner);
+        b[2][i] = C2 * e + C6 * f;
+        b[6][i] = C6 * e - C2 * f;
+        b[1][i] = C1 * d[0] + C3 * d[1] + C5 * d[2] + C7 * d[3];
+        b[3][i] = C3 * d[0] - C7 * d[1] - C1 * d[2] - C5 * d[3];
+        b[5][i] = C5 * d[0] - C1 * d[1] + C7 * d[2] + C3 * d[3];
+        b[7][i] = C7 * d[0] - C5 * d[1] + C3 * d[2] - C1 * d[3];
+    }
+}
+
+fn transpose(b: &Block) -> Block {
+    std::array::from_fn(|y| std::array::from_fn(|x| b[x][y]))
+}
+
+/// What one colour component is encoded with.
+struct Tables {
+    /// One over each quantisation step, for coefficients in rows of v (`block` leaves them turned that way).
+    steps: [f32; 64],
+    dc: Huff,
+    ac: Huff,
+}
+
+impl Tables {
+    fn new(q: &[u16; 64], dc: &[u8; 16], ac: (&[u8; 16], &[u8])) -> Self {
+        Self {
+            steps: std::array::from_fn(|i| 1.0 / f32::from(q[i % 8 * 8 + i / 8])),
+            dc: Huff::new(dc, &DC_VALS),
+            ac: Huff::new(ac.0, ac.1),
         }
     }
-    c
 }
 
-struct Encoder {
-    bits: Bits,
-    cos: [[f32; 8]; 8],
-    qy: [u16; 64],
-    qc: [u16; 64],
-    dc_y: Huff,
-    ac_y: Huff,
-    dc_c: Huff,
-    ac_c: Huff,
-}
-
-impl Encoder {
-    /// Transforms, quantises and writes one 8x8 block (level-shifted samples, row by row); returns its DC value.
-    fn block(&mut self, px: &[f32; 64], luma: bool, prev_dc: i32) -> i32 {
-        let c = &self.cos;
-        let mut tmp = [0f32; 64];
-        for y in 0..8 {
-            for u in 0..8 {
-                tmp[y * 8 + u] = (0..8).map(|x| c[u][x] * px[y * 8 + x]).sum();
-            }
-        }
-        let q = if luma { &self.qy } else { &self.qc };
-        let mut zz = [0i32; 64];
-        for (i, &nat) in ZIGZAG.iter().enumerate() {
-            let (v, u) = (nat / 8, nat % 8);
-            let f: f32 = (0..8).map(|y| c[v][y] * tmp[y * 8 + u]).sum();
-            zz[i] = (f / q[nat] as f32).round() as i32;
-        }
-        let (dc, ac) = if luma {
-            (&self.dc_y, &self.ac_y)
-        } else {
-            (&self.dc_c, &self.ac_c)
-        };
-        let put = |b: &mut Bits, h: &Huff, sym: u8| {
-            let (code, len) = h.0[sym as usize];
-            b.put(code as u32, len as u32);
-        };
-        // a value as its size category and the bits that follow it
-        let magnitude = |v: i32| -> (u32, u32) {
-            let size = 32 - v.unsigned_abs().leading_zeros();
-            let bits = if v < 0 { (v - 1) as u32 } else { v as u32 };
-            (size, bits)
-        };
-        let diff = zz[0] - prev_dc;
-        let (s, b) = magnitude(diff);
-        put(&mut self.bits, dc, s as u8);
-        if s > 0 {
-            self.bits.put(b, s);
-        }
-        let mut run = 0;
-        for &v in &zz[1..] {
+/// Transforms, quantises and writes one block (level-shifted samples, `b[y][x]`); returns its DC value.
+fn block(bits: &mut Bits, t: &Tables, mut b: Block, prev_dc: i32) -> i32 {
+    dct(&mut b);
+    let mut c = transpose(&b);
+    dct(&mut c);
+    let mut q = [0i32; 64];
+    for (q, (c, step)) in q.iter_mut().zip(c.as_flattened().iter().zip(&t.steps)) {
+        let v = c * step;
+        *q = (v + 0.5f32.copysign(v)) as i32;
+    }
+    // a value as its size category, after the code for it, and the bits that follow
+    let mut put = |h: &Huff, run: u32, v: i32| {
+        let size = 32 - v.unsigned_abs().leading_zeros();
+        let (code, len) = h.0[(run << 4 | size) as usize];
+        let low = (if v < 0 { v - 1 } else { v }) as u64 & ((1 << size) - 1);
+        bits.put(u64::from(code) << size | low, u32::from(len) + size);
+    };
+    put(&t.dc, 0, q[0] - prev_dc);
+    // most of a screen is flat: nothing but the DC value
+    let mut run = 0;
+    if q[1..].iter().fold(0, |any, v| any | v) != 0 {
+        for &n in &ZIGZAG[1..] {
+            let v = q[n % 8 * 8 + n / 8];
             if v == 0 {
                 run += 1;
                 continue;
             }
             while run > 15 {
-                put(&mut self.bits, ac, 0xf0);
+                put(&t.ac, 15, 0);
                 run -= 16;
             }
-            let (s, b) = magnitude(v);
-            put(&mut self.bits, ac, ((run << 4) | s) as u8);
-            self.bits.put(b, s);
+            put(&t.ac, run, v);
             run = 0;
         }
-        if run > 0 {
-            put(&mut self.bits, ac, 0x00);
-        }
-        zz[0]
+    } else {
+        run = 63;
     }
+    if run > 0 {
+        put(&t.ac, 0, 0);
+    }
+    q[0]
 }
 
 fn segment(out: &mut Vec<u8>, marker: u8, body: &[u8]) {
@@ -205,9 +217,9 @@ fn segment(out: &mut Vec<u8>, marker: u8, body: &[u8]) {
     out.extend_from_slice(body);
 }
 
-/// Encodes packed RGB (`w * h * 3` bytes) as a baseline JPEG of `quality` 1-100.
-pub fn encode_rgb(rgb: &[u8], w: usize, h: usize, quality: u8) -> Vec<u8> {
-    assert!(w > 0 && h > 0 && w <= 65535 && h <= 65535 && rgb.len() >= w * h * 3);
+/// Encodes packed BGRA (`w * h * 4` bytes; the alpha is left out) as a baseline JPEG of `quality` 1-100.
+pub fn encode(bgra: &[u8], w: usize, h: usize, quality: u8) -> Vec<u8> {
+    assert!(w > 0 && h > 0 && w <= 65535 && h <= 65535 && bgra.len() >= w * h * 4);
     let mut out = Vec::with_capacity(w * h / 4);
     out.extend_from_slice(&[0xff, 0xd8]);
     segment(
@@ -239,46 +251,56 @@ pub fn encode_rgb(rgb: &[u8], w: usize, h: usize, quality: u8) -> Vec<u8> {
     }
     segment(&mut out, 0xda, &[3, 1, 0x00, 2, 0x11, 3, 0x11, 0, 63, 0]);
 
-    let mut e = Encoder {
-        bits: Bits { out, acc: 0, n: 0 },
-        cos: dct_table(),
-        qy,
-        qc,
-        dc_y: Huff::new(&DC_LUMA_BITS, &DC_VALS),
-        ac_y: Huff::new(&AC_LUMA_BITS, &AC_LUMA_VALS),
-        dc_c: Huff::new(&DC_CHROMA_BITS, &DC_VALS),
-        ac_c: Huff::new(&AC_CHROMA_BITS, &AC_CHROMA_VALS),
-    };
-    // edge pixels repeat past the image's right and bottom, so partial blocks do not ring
-    let at = |x: usize, y: usize| {
-        let i = (y.min(h - 1) * w + x.min(w - 1)) * 3;
-        (rgb[i] as f32, rgb[i + 1] as f32, rgb[i + 2] as f32)
-    };
+    let luma = Tables::new(&qy, &DC_LUMA_BITS, (&AC_LUMA_BITS, &AC_LUMA_VALS));
+    let chroma = Tables::new(&qc, &DC_CHROMA_BITS, (&AC_CHROMA_BITS, &AC_CHROMA_VALS));
+    let mut bits = Bits { out, acc: 0, n: 0 };
     let (mut dy, mut dcb, mut dcr) = (0, 0, 0);
+    // a row of 16x16 blocks at a time: its pixels, its luma, and its chroma at half size
+    let (wide, half) = (w.next_multiple_of(16), w.next_multiple_of(16) / 2);
+    let mut px = vec![0u32; wide * 16];
+    let mut ys = vec![0f32; wide * 16];
+    let (mut cbs, mut crs) = (vec![0f32; half * 8], vec![0f32; half * 8]);
     for my in (0..h).step_by(16) {
-        for mx in (0..w).step_by(16) {
-            let mut ys = [[0f32; 64]; 4];
-            let mut cb = [0f32; 64];
-            let mut cr = [0f32; 64];
-            for y in 0..16 {
-                for x in 0..16 {
-                    let (r, g, b) = at(mx + x, my + y);
-                    let blk = (y / 8) * 2 + x / 8;
-                    ys[blk][(y % 8) * 8 + x % 8] = 0.299 * r + 0.587 * g + 0.114 * b - 128.0;
-                    let ci = (y / 2) * 8 + x / 2;
-                    cb[ci] += (-0.168_736 * r - 0.331_264 * g + 0.5 * b) / 4.0;
-                    cr[ci] += (0.5 * r - 0.418_688 * g - 0.081_312 * b) / 4.0;
-                }
+        for (y, line) in px.chunks_exact_mut(wide).enumerate() {
+            // edge pixels repeat past the image's right and bottom, so partial blocks do not ring
+            let row = &bgra[(my + y).min(h - 1) * w * 4..][..w * 4];
+            for (p, b) in line.iter_mut().zip(row.chunks_exact(4)) {
+                *p = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
             }
-            for blk in &ys {
-                dy = e.block(blk, true, dy);
+            let edge = line[w - 1];
+            line[w..].fill(edge);
+        }
+        for (out, p) in ys.iter_mut().zip(&px) {
+            let [r, g, b] = [p >> 16 & 255, p >> 8 & 255, p & 255].map(|c| c as i32 as f32);
+            *out = 0.299 * r + 0.587 * g + 0.114 * b - 128.0;
+        }
+        for y in 0..8 {
+            let (top, bottom) = px[2 * y * wide..][..2 * wide].split_at(wide);
+            let pairs = top.chunks_exact(2).zip(bottom.chunks_exact(2));
+            let out = cbs[y * half..].iter_mut().zip(&mut crs[y * half..]);
+            for ((cb, cr), (t, u)) in out.zip(pairs) {
+                let sum = |shift: u32| {
+                    let c = |p: u32| p >> shift & 255;
+                    (c(t[0]) + c(t[1]) + c(u[0]) + c(u[1])) as i32 as f32 / 4.0
+                };
+                let (r, g, b) = (sum(16), sum(8), sum(0));
+                *cb = -0.168_736 * r - 0.331_264 * g + 0.5 * b;
+                *cr = 0.5 * r - 0.418_688 * g - 0.081_312 * b;
             }
-            dcb = e.block(&cb, false, dcb);
-            dcr = e.block(&cr, false, dcr);
+        }
+        let at = |plane: &[f32], stride: usize, x: usize, y: usize| -> Block {
+            std::array::from_fn(|i| plane[(y + i) * stride + x..][..8].try_into().unwrap())
+        };
+        for x in (0..wide).step_by(16) {
+            for (dx, dy_) in [(0, 0), (8, 0), (0, 8), (8, 8)] {
+                dy = block(&mut bits, &luma, at(&ys, wide, x + dx, dy_), dy);
+            }
+            dcb = block(&mut bits, &chroma, at(&cbs, half, x / 2, 0), dcb);
+            dcr = block(&mut bits, &chroma, at(&crs, half, x / 2, 0), dcr);
         }
     }
-    e.bits.flush();
-    let mut out = e.bits.out;
+    bits.flush();
+    let mut out = bits.out;
     out.extend_from_slice(&[0xff, 0xd9]);
     out
 }
@@ -305,6 +327,27 @@ mod tests {
     }
 
     #[test]
+    fn dct_is_the_one_the_standard_gives() {
+        // samples without any symmetry
+        let b: Block =
+            std::array::from_fn(|y| std::array::from_fn(|x| ((y * 37 + x * 101) % 256) as f32));
+        let mut got = b;
+        dct(&mut got);
+        for (u, row) in got.iter().enumerate() {
+            let c = if u == 0 { 0.5f64.sqrt() } else { 1.0 };
+            for (i, got) in row.iter().enumerate() {
+                let sum: f64 = (0..8)
+                    .map(|x| {
+                        let angle = (2 * x + 1) as f64 * u as f64 * std::f64::consts::PI / 16.0;
+                        c / 2.0 * angle.cos() * f64::from(b[x][i])
+                    })
+                    .sum();
+                assert!((sum - f64::from(*got)).abs() < 1e-3, "{u} {i}");
+            }
+        }
+    }
+
+    #[test]
     fn stuffs_ff_bytes() {
         let mut b = Bits {
             out: Vec::new(),
@@ -321,13 +364,13 @@ mod tests {
     fn a_frame_is_one_well_formed_jpeg() {
         // a gradient with an odd size, so the right and bottom blocks are partial
         let (w, h) = (37, 21);
-        let rgb: Vec<u8> = (0..w * h)
+        let bgra: Vec<u8> = (0..w * h)
             .flat_map(|i| {
                 let (x, y) = (i % w, i / w);
-                [(x * 6) as u8, (y * 12) as u8, ((x + y) * 4) as u8]
+                [((x + y) * 4) as u8, (y * 12) as u8, (x * 6) as u8, 255]
             })
             .collect();
-        let j = encode_rgb(&rgb, w, h, 80);
+        let j = encode(&bgra, w, h, 80);
         assert_eq!(&j[..2], &[0xff, 0xd8]);
         assert_eq!(&j[j.len() - 2..], &[0xff, 0xd9]);
         // after the scan header, no marker but the end: every 0xff is stuffed
