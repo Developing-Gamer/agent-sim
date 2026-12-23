@@ -58,7 +58,7 @@ class Agent:
     def __init__(self, label, path, device, tmp):
         self.label, self.path, self.tmp = label, path, tmp
         self.env = dict(os.environ, AGENT_SIM_DEVICE=device)
-        self.proc, self.next_id, self.list_bytes = None, 0, None
+        self.proc, self.next_id, self.list_bytes, self.shown = None, 0, None, ""
 
     def cli(self, *args, timeout=120):
         """Runs `agent-sim ARGS`; returns (ms, stdout)."""
@@ -98,6 +98,11 @@ class Agent:
         text = "\n".join(c.get("text", "") for c in result.get("content", []))
         if "error" in answer or result.get("isError"):
             raise Failed(f"{tool} {args}: {(text or str(answer.get('error')))[:300]}")
+        # a screen the client has already is named, not sent again
+        if "ame elements as the last snapshot" in text:
+            text += "\n" + self.shown
+        if elements(text):
+            self.shown = text
         return ms, text, len(line)
 
     def close(self):
