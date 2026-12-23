@@ -443,6 +443,9 @@ start)
 	# its "Failed to create socket" abort took launchd_sim down and the phone never drew a frame. The unit's processes
 	# start with the soft limit raised to the hard one (a LimitNOFILE= property could ask for more than the user
 	# manager's hard limit allows).
+	# SECS: how long x86Sim's boot script waits before it reports on the boot and ends. It is the unit's main process, and
+	# systemd ends the rest of a unit with that: at 7200, every phone went down two hours after its start. Ten years
+	# (the script adds to the number, so it cannot be "infinity").
 	systemd-run --user --quiet --unit="$UNIT" --collect --property=UMask=0022 "${passthrough[@]}" \
 		--setenv=SIMFB_RING="/Volumes/SystemRoot$RING" \
 		--setenv=LP_NUM_THREADS="${LP_NUM_THREADS:-$(n=$(($(nproc) - 2)); echo $((n < 2 ? 2 : n > 6 ? 6 : n)))}" \
@@ -450,7 +453,7 @@ start)
 		--setenv=A64_BOOTWATCH="${A64_BOOTWATCH:-0}" \
 		--setenv=X86SIM_IO_MAX="${X86SIM_IO_MAX:-0}" \
 		bash -c 'ulimit -Sn "$(ulimit -Hn)" 2>/dev/null; exec "$@"' phone-nofile \
-		"$X" shell -c "A64_DEVICE=$DIR A64_KEEP=1 SECS=7200 cli/libexec/arm64/boot-a64.sh ${AGENT_SIM_EXTRA_JOBS-$DEFAULT_EXTRA_JOBS}"
+		"$X" shell -c "A64_DEVICE=$DIR A64_KEEP=1 SECS=315360000 cli/libexec/arm64/boot-a64.sh ${AGENT_SIM_EXTRA_JOBS-$DEFAULT_EXTRA_JOBS}"
 	echo "phone.sh: starting $DEVICE (journalctl --user -u $UNIT)"
 	# the watchdog (phone.sh watch, below), in a unit of its own; a restart by the watchdog keeps the one running
 	[ -z "${AGENT_SIM_IN_WATCH:-}" ] && rm -f "$HEALING"
