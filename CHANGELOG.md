@@ -26,6 +26,10 @@ Setup and start
   wallpaper service no longer starts (200 MB; the phone's `features.json` turns it on). The next `agent-sim setup`
   rebuilds the pre-translated image for this. Without an up-to-date image, SpringBoard loads the code it translated
   before in a tenth of the time (6.2 to 0.5 s).
+- A boot no longer repeats what an earlier one has already done: it listed what the next boot should read ahead from the
+  disk (8 s of CPU, 14 s with a second phone running) and checked the pre-translated image (3 to 7 s of CPU and up to
+  0.7 GB of memory). One phone now does it for all of them, and only after one of these files has changed; the check also
+  runs once a day.
 - Phones that start at the same moment no longer write into each other's cache files. That could leave a file with which
   no phone started any more.
 - `agent-sim up` and the MCP `boot` tool return once a snapshot lists the home screen's icons; before, the first
