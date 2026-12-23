@@ -425,7 +425,7 @@ pub fn snapshot(dev: &Device, json: bool, no_occlusion: bool) -> Result<String> 
 /// Effective UI orientation for mapping input coordinates: matches the physical orientation when the
 /// foreground app rotates with the phone, and stays `"portrait"` for portrait-locked apps (and the
 /// iPhone Home Screen) even while the device is rotated sideways.
-fn input_orientation(dev: &Device) -> String {
+pub(crate) fn input_orientation(dev: &Device) -> String {
     let device = current_orientation(dev);
     if matches!(device.as_str(), "portrait" | "unknown" | "") {
         return "portrait".into();
@@ -493,6 +493,18 @@ fn hid(dev: &Device) -> Hid {
 
 pub fn tap(dev: &Device, target: &[String], hold_ms: u64) -> Result<String> {
     let (x, y, what, role, orient) = point_role(dev, target)?;
+    tap_at(dev, (x, y), &role, orient, hold_ms)?;
+    Ok(format!("tapped {what}"))
+}
+
+/// Taps a point; `role` and `orient` are what the snapshot said of the element there, if it is known.
+pub(crate) fn tap_at(
+    dev: &Device,
+    (x, y): (f64, f64),
+    role: &str,
+    orient: Option<String>,
+    hold_ms: u64,
+) -> Result<()> {
     let scr = Screen::of(dev)?;
     let orient = orient.unwrap_or_else(|| input_orientation(dev));
     let (u, v) = upright_to_panel(scr, x, y, &orient);
@@ -506,7 +518,7 @@ pub fn tap(dev: &Device, target: &[String], hold_ms: u64) -> Result<String> {
     if role == "textfield" {
         last::field_tapped(dev);
     }
-    Ok(format!("tapped {what}"))
+    Ok(())
 }
 
 fn drag_progress(t: f64, ease_out: bool) -> f64 {
@@ -778,6 +790,18 @@ pub fn fill(dev: &Device, target: &[String], text: &str, replace: bool) -> Resul
         [t] if !t.starts_with('@') => field_named(dev, t)?,
         _ => point_role(dev, target)?,
     };
+    fill_at(dev, (x, y), &what, &role, text, replace)
+}
+
+/// Types into the field at a point, which `what` and `role` describe as the snapshot has it.
+pub(crate) fn fill_at(
+    dev: &Device,
+    (x, y): (f64, f64),
+    what: &str,
+    role: &str,
+    text: &str,
+    replace: bool,
+) -> Result<String> {
     // the app hit-tests in its own points (a zoomed app's differ from the screen's); the tap below uses the screen's
     let (ax, ay) = crate::ax::to_app_points(dev, x, y);
     let action = last::begin(dev);

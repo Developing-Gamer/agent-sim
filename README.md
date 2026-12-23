@@ -74,6 +74,9 @@ asking again, and a step that changed nothing says so in one line. `screenshot` 
 point, so a point in the image is a point `tap` takes. For agents that work in a shell,
 [skills/agent-sim/SKILL.md](skills/agent-sim/SKILL.md) teaches the command line.
 
+Scripts and agents written for [agent-device](https://github.com/callstack/agent-device) drive these phones too:
+`agent-sim serve-rpc` answers its remote protocol ([docs/AGENT_DEVICE.md](docs/AGENT_DEVICE.md)).
+
 ## The command line
 
 ```sh
@@ -91,6 +94,7 @@ agent-sim screenshot -o screen.png  # or -o screen.jpg --scale 1 (one pixel per 
 agent-sim wait                     # no text: until the screen stops moving
 agent-sim press home               # --ms 800 holds it
 agent-sim open https://example.com
+agent-sim serve-rpc                # answer agent-device clients on 127.0.0.1:7980 (docs/AGENT_DEVICE.md)
 ```
 
 A command is back once the phone has its input. The next one that reads or touches the screen first waits until what
@@ -225,6 +229,7 @@ metal2vulkan. agent-sim builds the agent-facing product on top of it:
 
 - [docs/MAC.md](docs/MAC.md): a real macOS VM for Xcode and Apple's Simulator, inspired by macbox
 - [docs/CI.md](docs/CI.md): sharded test runs, failure artifacts, the GitHub Action, GitLab CI and CircleCI
+- [docs/AGENT_DEVICE.md](docs/AGENT_DEVICE.md): agent-device clients on agent-sim's phones, what is served and what is not
 - [docs/PARITY.md](docs/PARITY.md): feature by feature against Apple's Simulator on a Mac
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md): speed, memory, several phones, snapshots
 - [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md): what does not work yet and why
