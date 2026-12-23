@@ -3,8 +3,9 @@
 use anyhow::{Context, Result};
 use openh264::OpenH264API;
 use openh264::encoder::{
-    BitRate, Complexity, Encoder, EncoderConfig, FrameRate, FrameType, IntraFramePeriod, Profile,
-    RateControlMode, SpsPpsStrategy, UsageType,
+    BitRate, ColorPrimaries, Complexity, Encoder, EncoderConfig, FrameRate, FrameType,
+    IntraFramePeriod, Profile, RateControlMode, SpsPpsStrategy, TransferCharacteristics, UsageType,
+    VuiConfig,
 };
 use openh264::formats::YUVSlices;
 
@@ -20,6 +21,11 @@ pub struct Yuv {
 impl Yuv {
     pub fn y_plane(&self) -> &[u8] {
         &self.y
+    }
+
+    /// All of the picture, in the order raw I420 has it.
+    pub fn planes(&self) -> [&[u8]; 3] {
+        [&self.y, &self.u, &self.v]
     }
 }
 
@@ -151,6 +157,13 @@ impl VideoEncoder {
             .max_frame_rate(FrameRate::from_hz(60.0))
             .skip_frames(false)
             .sps_pps_strategy(SpsPpsStrategy::ConstantId)
+            // sRGB, turned into BT.601's limited range by `bgra_to_i420`. A viewer that is not told takes a picture of
+            // this size for BT.709, and shows other colours
+            .vui(
+                VuiConfig::bt601()
+                    .color_primaries(ColorPrimaries::Bt709)
+                    .transfer_characteristics(TransferCharacteristics::Srgb),
+            )
             .intra_frame_period(IntraFramePeriod::from_num_frames(0));
         let encoder = Encoder::with_api_config(OpenH264API::from_source(), config)
             .context("starting the H.264 encoder")?;
