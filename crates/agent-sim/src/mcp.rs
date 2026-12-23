@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const PROTOCOL: &str = "2025-06-18";
 
@@ -432,17 +432,16 @@ fn in_batch(done: String, settled: Option<Settled>) -> Value {
     json!([{"type": "text", "text": out}])
 }
 
-/// The screen, for an answer: an app that is still starting does not answer yet and is asked again for a moment.
+/// The screen, for an answer. An app that is still starting does not answer yet: it is asked again, for up to 14 s (by
+/// time and not so many times, as one that has not loaded the hook yet does not even take the question).
 fn read_screen(dev: &Device) -> Result<ax::Snapshot> {
+    let start = Instant::now();
     let mut snap = ax::snapshot(dev);
-    for _ in 0..4 {
-        match &snap {
-            Ok(s) if s.app_not_answering || s.modal_not_answering => {
-                std::thread::sleep(Duration::from_millis(400));
-                snap = ax::snapshot(dev);
-            }
-            _ => break,
-        }
+    while matches!(&snap, Ok(s) if s.app_not_answering || s.modal_not_answering)
+        && start.elapsed() < Duration::from_secs(14)
+    {
+        std::thread::sleep(Duration::from_millis(400));
+        snap = ax::snapshot(dev);
     }
     snap
 }

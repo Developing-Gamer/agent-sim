@@ -103,6 +103,23 @@ impl Answers {
         }
     }
 
+    /// Whether the main thread of `pid` is in the middle of something.
+    pub fn busy(&self, pid: u32) -> bool {
+        self.count(pid).is_some_and(|n| n % 2 == 1)
+    }
+
+    /// Whether the main thread of `pid` (`linux` to Linux) works on one and the same thing all through `time`. One that
+    /// waits for another process, hangs or was stopped does not work: it runs on no processor and waits for none.
+    pub fn works(&self, pid: u32, linux: u32, time: Duration) -> bool {
+        let Some(n) = self.count(pid).filter(|n| n % 2 == 1) else {
+            return false;
+        };
+        let before = work_so_far(linux);
+        !self.changed(&[(pid, n)], time)
+            && self.count(pid) == Some(n)
+            && matches!((before, work_so_far(linux)), (Some(a), Some(b)) if b.saturating_sub(a) > time / 4)
+    }
+
     /// The counts of `pids`; None when one of them has none.
     pub fn counts(&self, pids: &[u32]) -> Option<Vec<(u32, u32)>> {
         pids.iter().map(|&p| Some((p, self.count(p)?))).collect()
@@ -212,6 +229,13 @@ impl Answers {
                 )
             })
     }
+}
+
+/// How long the main thread of this process of Linux has run, or was ready to and waited for a processor.
+fn work_so_far(linux: u32) -> Option<Duration> {
+    let stat = std::fs::read_to_string(format!("/proc/{linux}/task/{linux}/schedstat")).ok()?;
+    let mut ns = stat.split_whitespace().map_while(|n| n.parse().ok());
+    Some(Duration::from_nanos(ns.next()?) + Duration::from_nanos(ns.next()?))
 }
 
 /// Maps the bell, making it when neither side has yet. None when it cannot be: waits then look every 25 ms.
@@ -432,6 +456,49 @@ mod tests {
         let start = Instant::now();
         assert!(a.rests(&[7], quiet, Duration::from_millis(100)));
         assert!(start.elapsed() >= Duration::from_millis(100));
+        let _ = std::fs::remove_dir_all(a.dir());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_works_while_it_is_at_one_thing_and_not_waiting() {
+        let a = answers("works");
+        let count = MAINS + 7 * 8 + 4;
+        put(&a, count - 4, 7);
+        let run = |what| {
+            let mut sh = std::process::Command::new("sh");
+            sh.args(["-c", what]).spawn().unwrap()
+        };
+        let mut busy = run("while :; do :; done");
+        let mut waiting = run("exec sleep 60");
+        let time = Duration::from_millis(80);
+        for _ in 0..1000 {
+            if work_so_far(busy.id()) > Some(time) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        put(&a, count, 2);
+        let at_rest = a.works(7, busy.id(), time);
+        put(&a, count, 3);
+        let works = a.works(7, busy.id(), time);
+        let waits = a.works(7, waiting.id(), time);
+        // it goes on to something else meanwhile
+        let goes_on = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(time / 4);
+                put(&a, count, 5);
+            });
+            a.works(7, busy.id(), time * 5)
+        });
+        for child in [&mut busy, &mut waiting] {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        assert_eq!(
+            (at_rest, works, waits, goes_on),
+            (false, true, false, false)
+        );
         let _ = std::fs::remove_dir_all(a.dir());
     }
 

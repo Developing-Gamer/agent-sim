@@ -310,6 +310,8 @@ const SPRINGBOARD: &str = "ax-springboard.json";
 const SNAPSHOT: &str = "snapshot.json";
 const SHOWN: &str = "shown.json";
 const WEB_CONTENT: &str = "com.apple.WebKit.WebContent";
+/// How long an answer is waited for at most from a process that is still at work on something else.
+const AT_WORK: Duration = Duration::from_secs(10);
 
 /// The phone's processes a snapshot asks for their elements, and their answers.
 struct Readers<'a> {
@@ -363,20 +365,28 @@ impl Readers<'_> {
         self.ask_for(inner, what)
     }
 
-    fn answer(&mut self, inner: u32, name: &str, timeout: Duration) -> Result<RawDump> {
+    fn answer(&mut self, inner: u32, name: &str, mut timeout: Duration) -> Result<RawDump> {
         let start = Instant::now();
         let second = Duration::from_secs(1);
+        let linux = self.known.iter().find(|p| p.1 == inner).map(|p| p.0);
         let text = loop {
             let left = timeout.saturating_sub(start.elapsed());
             match self.answers.read(name, left.min(second)) {
                 Err(_) if left > second => {
                     // not read yet: the process is busy, or the signal did not reach it
                     let dir = self.answers.dir();
-                    if let Some(p) = self.known.iter().find(|p| p.1 == inner)
+                    if let Some(linux) = linux
                         && dir.join(format!("req-{inner}")).exists()
                     {
-                        let _ = phone::ask_hook(dir, p.0, inner);
+                        let _ = phone::ask_hook(dir, linux, inner);
                     }
+                }
+                // it is at work on something long, and answers when that is done
+                Err(_)
+                    if start.elapsed() < AT_WORK
+                        && linux.is_some_and(|l| self.answers.works(inner, l, second / 4)) =>
+                {
+                    timeout = start.elapsed() + second;
                 }
                 text => break text?,
             }
