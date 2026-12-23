@@ -112,6 +112,12 @@ Neither the Siri app (`com.apple.SiriApp`; launching it returns no process) nor 
 with agent-sim's services or x86Sim's standard list: assistantd starts, but the UI (`com.apple.campo`, which
 RunningBoard should start on the Siri request) never does.
 
+So a phone does not download Siri's data either. iOS fetches it by itself on a phone's first boot (language
+understanding, speech, Spotlight's sentence parser: 400 MB, 870 on disk), and every copy of the phone carries it.
+`phone.sh` names a server that does not answer for these four kinds of asset, in the preferences iOS's asset daemon
+reads (`com.apple.MobileAsset`). `AGENT_SIM_SIRI_ASSETS=1 agent-sim up` lets them come. A phone that has them keeps
+them until it is erased.
+
 ### Maps shows no map tiles
 
 The map data comes from a Mac and is not part of the iOS runtime (x86Sim limitation).

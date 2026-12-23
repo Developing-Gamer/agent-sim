@@ -20,7 +20,7 @@
 #
 # The first phone is prepared by scripts/setup-vm.sh (as a phone named base-pool, which never boots again); the others
 # are copies of it (x86sim clone: about 15 s each instead of a minute or more). AGENT_SIM_POOL_CLONE=0 prepares each
-# phone with setup-vm.sh instead. Each copy is also kept, as it is after its first boot, in $DATA/pool-clean (1.2 GB a
+# phone with setup-vm.sh instead. Each copy is also kept, as it is after its first boot, in $DATA/pool-clean (350 MB a
 # phone; nothing on a filesystem with reflinks): a release puts back only the files its holder's run changed (rsync: 1-2
 # s) instead of copying the base phone again (15 s), and the phone's boot is a restart (about 25 s instead of 55-100 s
 # for a new copy's first boot). AGENT_SIM_POOL_KEEP_CLEAN=0 keeps no copies. With two or more, phones share memory
