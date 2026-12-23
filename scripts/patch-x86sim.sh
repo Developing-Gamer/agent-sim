@@ -2,8 +2,13 @@
 # Rebuild x86Sim's ARM translator (libarm64jit.so) and Darling's server (darlingserver) with the fixes in patches/x86sim
 # and install them into the unpacked x86Sim. Re-runnable; each original is kept next to it as <name>.orig.
 #
-#   scripts/patch-x86sim.sh           build and install
-#   scripts/patch-x86sim.sh restore   put x86Sim's own files back
+#   scripts/patch-x86sim.sh            install them: the ones the release carries, else built here
+#   scripts/patch-x86sim.sh restore    put x86Sim's own files back
+#   scripts/patch-x86sim.sh dist DIR   build both for a release into DIR, with an archive of their source; needs no
+#                                      x86Sim installed (.github/workflows/release.yml runs it)
+#
+# A release has both files in prebuilt/. They are used when they hold exactly the patches here and find their libraries
+# on this machine. In a git checkout, or with patches of your own, both are built from source.
 #
 # The patches change x86Sim source and are under x86Sim's license (GPL-3.0-or-later). A patch named
 # NNNN-darlingserver-*.patch applies to Darling's server (external/darling/src/external/darlingserver in x86Sim's
@@ -45,7 +50,17 @@ if [ "${X86SIM_DARLING_MODE:-auto}" != userns ] && [ -n "$OPT" ]; then
 	[ -f "$OPT/libexec/darling/usr/libexec/darling/libarm64jit.so" ] && LIBS+=("$OPT/libexec/darling/usr/libexec/darling/libarm64jit.so")
 	[ -f "$OPT/bin/darlingserver" ] && SERVERS+=("$OPT/bin/darlingserver")
 fi
-[ ${#LIBS[@]} -gt 0 ] || { echo "patch-x86sim.sh: x86Sim $X86SIM_VERSION is not installed; run scripts/setup-vm.sh" >&2; exit 1; }
+PREBUILT=${AGENT_SIM_PREBUILT:-$HERE/../prebuilt}/x86sim-$X86SIM_VERSION
+DIST=
+if [ "${1:-}" = dist ]; then
+	DIST=${2:?usage: patch-x86sim.sh dist DIR}/x86sim-$X86SIM_VERSION
+	mkdir -p "$DIST"
+	# an x86Sim installed here stays as it is
+	LIBS=() SERVERS=() CLI_PATCHES=()
+elif [ ${#LIBS[@]} -eq 0 ]; then
+	echo "patch-x86sim.sh: x86Sim $X86SIM_VERSION is not installed; run scripts/setup-vm.sh" >&2
+	exit 1
+fi
 
 # Copies $1 over each of the files after it, keeping the original as <file>.orig. Replaced by rename: running phones
 # keep what they loaded until they restart.
@@ -140,15 +155,47 @@ fi
 
 sha_of() { [ $# -eq 0 ] || cat "$@" | sha256sum | cut -d' ' -f1; }
 
+# Delivers the built file $1, which holds the patches with the sha $2: over the installed copies after them or, for a
+# release, into its directory, without debug information (its symbols stay: x86Sim's pre-translator reads the version of
+# the code the translator makes from one of them).
+deliver() {
+	local new=$1 sha=$2 to
+	shift 2
+	if [ -n "$DIST" ]; then
+		to=$DIST/$(basename "$new")
+		strip --strip-debug -o "$to" "$new"
+		echo "$sha" >"$to.patches"
+	else
+		install_over "$new" "$@"
+	fi
+}
+# Whether the release's build of $1 holds the patches with the sha $2 and finds its libraries on this machine
+prebuilt() {
+	local libs
+	[ -z "$DIST" ] && [ "$(cat "$PREBUILT/$1.patches" 2>/dev/null)" = "$2" ] || return 1
+	libs=$(ldd "$PREBUILT/$1" 2>&1) && ! grep -q 'not found' <<<"$libs"
+}
+
 # --- x86Sim's scripts. Cheap, so done on every run, before the builds' early exit.
 patch_scripts "${CLI_PATCHES[@]}"
 
 JIT_SHA=$(sha_of "${JIT_PATCHES[@]}" ${DYNARMIC:+"$PATCHES/dynarmic.commit"})
-DS_SHA=$(sha_of "${DS_PATCHES[@]}")
-if marked "$JIT_SHA" "${LIBS[@]}" && marked "$DS_SHA" "${SERVERS[@]}"; then
+DS_SHA=$(sha_of "${DS_PATCHES[@]}" ${DS_PATCHES[0]:+"$PATCHES/darlingserver/CMakeLists.txt"})
+if [ -z "$DIST" ] && marked "$JIT_SHA" "${LIBS[@]}" && marked "$DS_SHA" "${SERVERS[@]}"; then
 	echo "patch-x86sim.sh: the patched translator and server are already installed"
 	exit 0
 fi
+if prebuilt libarm64jit.so "$JIT_SHA"; then
+	install_over "$PREBUILT/libarm64jit.so" "${LIBS[@]}"
+	mark "$JIT_SHA" "${LIBS[@]}"
+	JIT_PATCHES=()
+fi
+if [ ${#SERVERS[@]} -gt 0 ] && prebuilt darlingserver "$DS_SHA"; then
+	install_over "$PREBUILT/darlingserver" "${SERVERS[@]}"
+	mark "$DS_SHA" "${SERVERS[@]}"
+	DS_PATCHES=()
+fi
+[ $((${#JIT_PATCHES[@]} + ${#DS_PATCHES[@]})) -gt 0 ] || exit 0
 
 have_build_packages() {
 	for bin in clang clang++ cmake ninja git; do
@@ -162,6 +209,7 @@ have_build_packages() {
 
 if ! have_build_packages; then
 	if command -v apt-get >/dev/null; then
+		sudo apt-get update -qq
 		sudo DEBIAN_FRONTEND=noninteractive apt-get install -yqq --no-install-recommends clang cmake ninja-build git \
 			libboost-dev lld bison flex pkg-config libssl-dev libxml2-dev >/dev/null
 	elif command -v pacman >/dev/null; then
@@ -199,8 +247,8 @@ fetch_commit() {
 pin() { git -C "$1" ls-tree HEAD "$2" | awk '{ print $3 }'; }
 
 # Applies each patch of $2.. in the git checkout $1 on its own. One that this x86Sim release already contains, or that
-# no longer matches because that code changed, is skipped with a note, so setup keeps working on newer releases.
-# Prints how many applied.
+# no longer matches because that code changed, is skipped with a note, so a patch never stops setup (but a release has
+# them all). Prints how many applied.
 apply_patches() {
 	local dir=$1 p name n=0
 	shift
@@ -216,6 +264,7 @@ apply_patches() {
 				"See patches/x86sim/README.md" >&2
 		fi
 	done
+	[ -z "$DIST" ] || [ "$n" = $# ] || return 1
 	echo "$n"
 }
 
@@ -249,7 +298,7 @@ if [ ${#JIT_PATCHES[@]} -gt 0 ]; then
 			git -C "$SRC/external/dynarmic" submodule -q update --init --recursive --depth 1
 		fi
 		build "$BUILD" arm64jit -S "$SRC/linux/arm64jit" -DCMAKE_BUILD_TYPE=Release
-		install_over "$BUILD/libarm64jit.so" "${LIBS[@]}"
+		deliver "$BUILD/libarm64jit.so" "$JIT_SHA" "${LIBS[@]}"
 	fi
 	mark "$JIT_SHA" "${LIBS[@]}"
 fi
@@ -277,7 +326,7 @@ fetch_darling() {
 
 # --- Darling's server ---
 if [ ${#DS_PATCHES[@]} -gt 0 ]; then
-	if [ ${#SERVERS[@]} -eq 0 ]; then
+	if [ -z "$DIST" ] && [ ${#SERVERS[@]} -eq 0 ]; then
 		echo "patch-x86sim.sh: no darlingserver in this x86Sim install; skipping the server's fixes" >&2
 		exit 0
 	fi
@@ -291,7 +340,23 @@ if [ ${#DS_PATCHES[@]} -gt 0 ]; then
 		# with the flags and the install prefix of x86Sim's release build of Darling
 		build "$DBUILD" darlingserver -S "$PATCHES/darlingserver" -DDARLING_SRC="$SRC/external/darling" \
 			-DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_INSTALL_PREFIX=/opt/x86sim/darling
-		install_over "$DBUILD/src/external/darlingserver/darlingserver" "${SERVERS[@]}"
+		deliver "$DBUILD/src/external/darlingserver/darlingserver" "$DS_SHA" "${SERVERS[@]}"
 	fi
 	mark "$DS_SHA" "${SERVERS[@]}"
+fi
+
+# --- a release: their source as it was built, patches applied, which the GPL has go with them ---
+if [ -n "$DIST" ]; then
+	cp "$SRC/LICENSE" "$SRC/NOTICE" "$DIST/"
+	cat >"$DIST/README.md" <<-EOF
+		x86Sim $X86SIM_VERSION's ARM translator (libarm64jit.so) and Darling's server (darlingserver), built with the patches in
+		patches/x86sim. Like x86Sim they are free software under the GNU General Public License, version 3 or later (LICENSE;
+		NOTICE has the parts under other licenses). Their source is x86sim-components-source.tar.xz in the same release of
+		agent-sim; scripts/patch-x86sim.sh fetches it from x86Sim's repositories, patches and builds it.
+	EOF
+	tar -C "$ROOT/src" --exclude-vcs -cf - \
+		"x86sim-$X86SIM_VERSION"/{LICENSE,NOTICE,linux/arm64jit,external/dynarmic,external/darling} \
+		-C "$(readlink -f "$HERE/..")" scripts/patch-x86sim.sh scripts/x86sim-version.sh patches/x86sim |
+		xz -T0 >"$DIST/../x86sim-components-source.tar.xz"
+	ls -l "$DIST" "$DIST/.."
 fi
