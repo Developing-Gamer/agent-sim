@@ -1074,9 +1074,17 @@ pub mod tests {
             s.app_not_answering = true;
             s
         };
-        p.first.lock().unwrap().extend((0..8).map(|_| starting()));
+        // at first the app that was in front before still is
+        let before = || {
+            let mut s = login();
+            s.app = Some("com.apple.Preferences".into());
+            s
+        };
+        let looks = (0..8).map(|_| before()).chain((0..8).map(|_| starting()));
+        p.first.lock().unwrap().extend(looks);
         let got = send(&s, &call("open", &["Demo"], json!({}))).unwrap();
         assert_eq!(got["snapshot"]["nodes"].as_array().unwrap().len(), 4);
+        assert_eq!(got["snapshot"].get("warnings"), None);
         assert!(p.first.lock().unwrap().is_empty());
     }
 

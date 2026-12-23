@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 /// How long an action looks for its element: the screen may still be changing, as `agent-sim tap` allows for.
 const PATIENCE: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 3000 });
-/// How long `open` waits for the app to be in front and show something, and for one that does not answer yet: it is
-/// still starting, which took Settings 6 s on 8 CPUs and takes longer on a slower machine.
+/// How long `open` waits for the app to show something, and for one that is still starting: that took Settings 6 s on 8
+/// CPUs, and more than 8 s with these busy.
 const APP_READY: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 8000 });
 const APP_STARTING: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 20_000 });
 /// How long a screen that may lack something is looked at again before it is believed. The service that hides an app
@@ -264,9 +264,10 @@ impl Turn<'_> {
                 None => moved || s.app != was || start.elapsed() > PATIENCE,
             };
             let there = right && !s.app_not_answering && !s.elements.is_empty();
-            let most = match right && s.app_not_answering {
-                true => APP_STARTING,
-                false => APP_READY,
+            // one that was just launched comes to the front by itself, and then does not answer at first
+            let most = match right {
+                true if !s.app_not_answering => APP_READY,
+                _ => APP_STARTING,
             };
             if there || start.elapsed() > most {
                 self.state.shown.clone_from(&s.app);
