@@ -36,7 +36,7 @@ On an x86-64 Linux machine with Ubuntu 24.04 (8+ CPUs, 16 GB of memory, 40 GB of
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Developing-Gamer/agent-sim/main/install.sh | bash
-agent-sim setup      # once, 6 to 10 minutes: x86Sim, Apple's iOS runtime (8 GB, from Apple), a first phone
+agent-sim setup      # once, 4 to 10 minutes: x86Sim, Apple's iOS runtime (8 GB, from Apple), a first phone
 agent-sim up         # boot it: 12-30 s, depending on the CPU
 agent-sim snapshot
 ```
