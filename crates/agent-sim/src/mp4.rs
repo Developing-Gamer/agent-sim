@@ -4,6 +4,7 @@
 //! converted and encoded again for every tick of the frame rate. Raw video through a pipe has no times, so the frames
 //! go to ffmpeg as a Matroska stream (RFC 8794, RFC 9559) of the few elements that takes.
 
+use crate::video::bgra_to_i420;
 use anyhow::{Context, Result, bail};
 use std::io::Write;
 use std::path::Path;
@@ -13,6 +14,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 pub struct Mp4 {
     ffmpeg: Child,
     stdin: ChildStdin,
+    size: (usize, usize),
     fps: u32,
     /// What the first write that failed said: ffmpeg ended, and `finish` tells why.
     broken: Option<std::io::Error>,
@@ -22,16 +24,13 @@ impl Mp4 {
     /// Starts one of `w`x`h` BGRA frames, at times in steps of 1/`fps` s, turned upright as a screenshot is.
     pub fn start(out: &Path, w: usize, h: usize, fps: u32, orientation: &str) -> Result<Self> {
         let fps = fps.max(1);
-        // H.264 in yuv420p wants even sides
-        let mut vf = String::from("scale=trunc(iw/2)*2:trunc(ih/2)*2");
-        if let Some(turn) = upright(orientation) {
-            vf = format!("{turn},{vf}");
-        }
+        let turn = upright(orientation).map(|turn| ["-vf", turn]);
         let mut ffmpeg = Command::new("ffmpeg")
             .args(["-loglevel", "error", "-y"])
             // one frame says all there is to know about the stream: do not hold back more to look at
             .args(["-f", "matroska", "-probesize", "32", "-i", "-"])
-            .args(["-vf", &vf, "-fps_mode", "vfr"])
+            .args(turn.iter().flatten())
+            .args(["-fps_mode", "vfr"])
             // no B-frames: an MP4's length is counted in decoding order, and with them comes out short when frames are
             // shown for unequal times
             .args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "22"])
@@ -43,10 +42,12 @@ impl Mp4 {
             .spawn()
             .context("running ffmpeg (sudo apt install ffmpeg)")?;
         let mut stdin = ffmpeg.stdin.take().unwrap();
-        let broken = stdin.write_all(&header(w, h, fps)).err();
+        // the conversion to I420 rounds the sides down to even numbers
+        let broken = stdin.write_all(&header(w & !1, h & !1, fps)).err();
         Ok(Self {
             ffmpeg,
             stdin,
+            size: (w, h),
             fps,
             broken,
         })
@@ -56,10 +57,12 @@ impl Mp4 {
     pub fn frame(&mut self, at: u64, bgra: &[u8]) -> bool {
         if self.broken.is_none() {
             let ms = (at * 1000 + u64::from(self.fps) / 2) / u64::from(self.fps);
+            let yuv = bgra_to_i420(bgra, self.size.0, self.size.1, 1);
+            let planes = yuv.planes();
             self.broken = self
                 .stdin
-                .write_all(&block(ms, bgra.len()))
-                .and_then(|()| self.stdin.write_all(bgra))
+                .write_all(&block(ms, planes.iter().map(|p| p.len()).sum()))
+                .and_then(|()| planes.iter().try_for_each(|p| self.stdin.write_all(p)))
                 .err();
         }
         self.broken.is_none()
@@ -105,6 +108,11 @@ const VIDEO: u32 = 0xe0;
 const PIXEL_WIDTH: u32 = 0xb0;
 const PIXEL_HEIGHT: u32 = 0xba;
 const COLOUR_SPACE: u32 = 0x2e_b524;
+const COLOUR: u32 = 0x55b0;
+const MATRIX: u32 = 0x55b1;
+const RANGE: u32 = 0x55b9;
+const TRANSFER: u32 = 0x55ba;
+const PRIMARIES: u32 = 0x55bb;
 const CLUSTER: u32 = 0x1f43_b675;
 const TIMESTAMP: u32 = 0xe7;
 const SIMPLE_BLOCK: u32 = 0xa3;
@@ -123,12 +131,20 @@ fn number(id: u32, n: u64) -> Vec<u8> {
     element(id, &n.to_be_bytes())
 }
 
-/// The stream up to its first frame: one track of raw BGRA video, with times in milliseconds.
+/// The stream up to its first frame: one track of raw I420 video, with times in milliseconds.
 fn header(w: usize, h: usize, fps: u32) -> Vec<u8> {
+    // the colours `VideoEncoder` names too: sRGB in BT.601's limited range. ffmpeg passes them on to the MP4
+    let colour = [
+        number(MATRIX, 6),
+        number(RANGE, 1),
+        number(TRANSFER, 13),
+        number(PRIMARIES, 1),
+    ];
     let video = [
         number(PIXEL_WIDTH, w as u64),
         number(PIXEL_HEIGHT, h as u64),
-        element(COLOUR_SPACE, b"BGRA"),
+        element(COLOUR_SPACE, b"I420"),
+        element(COLOUR, &colour.concat()),
     ];
     let track = [
         number(TRACK_NUMBER, 1),
@@ -197,7 +213,7 @@ mod tests {
         );
         let track = elements(elements(top[3].1)[0].1);
         assert_eq!(track[3].1, 33_333_333u64.to_be_bytes());
-        assert_eq!(elements(track[5].1)[2].1, b"BGRA");
+        assert_eq!(elements(track[5].1)[2].1, b"I420");
         let cluster = elements(top[4].1);
         assert_eq!(cluster[0].1, 1234u64.to_be_bytes());
         assert_eq!(cluster[1].1.len(), 4 + 32);
@@ -236,6 +252,39 @@ mod tests {
                 "0.000000", "0.300000", "0.400000", "1.900000", "2.000000", "48,64"
             ]
         );
+    }
+
+    #[test]
+    fn colours_are_the_screens() {
+        let out = std::env::temp_dir().join(format!("agent-sim-rgb-{}.mp4", std::process::id()));
+        let (w, h) = (65, 49);
+        let Ok(mut mp4) = Mp4::start(&out, w, h, 10, "portrait") else {
+            eprintln!("no ffmpeg here: not checked");
+            return;
+        };
+        // iOS's green, as BGRA
+        mp4.frame(0, &[89, 199, 52, 255].repeat(w * h));
+        mp4.finish().unwrap();
+        let said = Command::new("ffprobe")
+            .args(["-v", "error", "-of", "csv=p=0", "-show_entries"])
+            .arg("stream=width,height,color_range,color_space,color_transfer,color_primaries")
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&said.stdout).trim(),
+            "64,48,tv,smpte170m,iec61966-2-1,bt709"
+        );
+        let rgb = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&out)
+            .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&out);
+        for (got, want) in rgb.stdout[..3].iter().zip([52u8, 199, 89]) {
+            assert!(got.abs_diff(want) <= 3, "{:?}", &rgb.stdout[..3]);
+        }
     }
 
     #[test]
