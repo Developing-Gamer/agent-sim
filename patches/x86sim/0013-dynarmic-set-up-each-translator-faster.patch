@@ -1,0 +1,276 @@
+Each program of the phone sets up its translator faster
+
+Every program of a phone is a Linux process with a translator of its own, which sets itself up again each time (and a
+service of iOS is two: xpcproxy_sim, then itself). Two parts of that did the same work over and over:
+
+- the table of the A64 instructions was built by copying each of its 681 entries for each of 4,096 indices: 2.8 million
+  copies, a heap allocation each. An index now lists the entries that can match it. Each of the 2^32 instructions still
+  gets the same entry.
+- the 6,048 memory fallbacks all save and restore the registers, and that code was encoded again for every one,
+  instruction by instruction. It is encoded once and copied; the bytes are the same.
+
+agent-sim's own change to x86Sim's dynarmic at 7943ef15 (dynarmic is under the 0BSD license), not in x86Sim. It changes
+no translated code, so the pre-translated image stays valid.
+
+diff --git a/src/dynarmic/backend/x64/a64_emit_x64_memory.cpp b/src/dynarmic/backend/x64/a64_emit_x64_memory.cpp
+index 153b771..553837d 100644
+--- a/src/dynarmic/backend/x64/a64_emit_x64_memory.cpp
++++ b/src/dynarmic/backend/x64/a64_emit_x64_memory.cpp
+@@ -4,9 +4,11 @@
+  */
+ 
+ #include <array>
++#include <cstring>
+ #include <initializer_list>
+ #include <tuple>
+ #include <utility>
++#include <vector>
+ 
+ #include <fmt/format.h>
+ #include <fmt/ostream.h>
+@@ -205,6 +207,27 @@ void A64EmitX64::GenFastmemFallbacks() {
+             m->shrink_to_fit();
+         }
+     };
++    // agent-sim: most of a thunk saves and restores registers. Every thunk with the same exception (FirstSpill: none) has
++    // the same instructions for that, and they do not depend on where they are: encoded once, then copied.
++    std::array<std::array<std::vector<u8>, NonSpillHostLocCount + 1>, 4> encoded;
++    const auto once = [&](std::vector<u8>& bytes, auto emit) {
++        if (bytes.empty()) {
++            const u8* const begin = code.getCurr<const u8*>();
++            emit();
++            bytes.assign(begin, code.getCurr<const u8*>());
++        } else {
++            std::memcpy(code.AllocateFromCodeSpace(bytes.size(), false), bytes.data(), bytes.size());
++        }
++    };
++    const auto save = [&](HostLoc except = HostLoc::FirstSpill) {
++        once(encoded[0][static_cast<size_t>(except)], [&] { ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, except); });
++    };
++    const auto restore = [&](HostLoc except = HostLoc::FirstSpill) {
++        once(encoded[1][static_cast<size_t>(except)], [&] { ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, except); });
++    };
++    const auto pinned_store = [&] { once(encoded[2][0], [&] { EmitPinnedStore(); }); };
++    const auto pinned_load = [&] { once(encoded[3][0], [&] { EmitPinnedLoad(); }); };
++
+     const std::initializer_list<int> idxes{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+     const std::array<std::pair<size_t, ArgCallback>, 4> read_callbacks{{
+         {8, Devirtualize<&A64::UserCallbacks::MemoryRead8>(conf.callbacks)},
+@@ -234,45 +257,45 @@ void A64EmitX64::GenFastmemFallbacks() {
+             for (int value_idx : idxes) {
+                 code.align();
+                 read_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
+-                ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(value_idx));
++                save(HostLocXmmIdx(value_idx));
+                 if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
+                     code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
+                 }
+                 if (ordered) {
+                     code.mfence();
+                 }
+-                EmitPinnedStore();
++                pinned_store();
+                 code.call(memory_read_128);
+-                EmitPinnedLoad();
++                pinned_load();
+                 if (value_idx != 1) {
+                     code.movaps(Xbyak::Xmm{value_idx}, xmm1);
+                 }
+-                ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(value_idx));
++                restore(HostLocXmmIdx(value_idx));
+                 code.ret();
+                 PerfMapRegister(read_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)], code.getCurr(), "a64_read_fallback_128");
+ 
+                 code.align();
+                 write_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
+-                ABI_PushCallerSaveRegistersAndAdjustStack(code);
++                save();
+                 if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
+                     code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
+                 }
+                 if (value_idx != 1) {
+                     code.movaps(xmm1, Xbyak::Xmm{value_idx});
+                 }
+-                EmitPinnedStore();
++                pinned_store();
+                 code.call(memory_write_128);
+-                EmitPinnedLoad();
++                pinned_load();
+                 if (ordered) {
+                     code.mfence();
+                 }
+-                ABI_PopCallerSaveRegistersAndAdjustStack(code);
++                restore();
+                 code.ret();
+                 PerfMapRegister(write_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)], code.getCurr(), "a64_write_fallback_128");
+ 
+                 code.align();
+                 exclusive_write_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
+-                ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
++                save(HostLoc::RAX);
+                 if (value_idx != 1) {
+                     code.movaps(xmm1, Xbyak::Xmm{value_idx});
+                 }
+@@ -287,10 +310,10 @@ void A64EmitX64::GenFastmemFallbacks() {
+                 if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
+                     code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
+                 }
+-                EmitPinnedStore();
++                pinned_store();
+                 code.call(memory_exclusive_write_128);
+-                EmitPinnedLoad();
+-                ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
++                pinned_load();
++                restore(HostLoc::RAX);
+                 code.ret();
+                 PerfMapRegister(exclusive_write_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)], code.getCurr(), "a64_exclusive_write_fallback_128");
+ 
+@@ -301,20 +324,20 @@ void A64EmitX64::GenFastmemFallbacks() {
+                 for (const auto& [bitsize, callback] : read_callbacks) {
+                     code.align();
+                     read_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
+-                    ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocRegIdx(value_idx));
++                    save(HostLocRegIdx(value_idx));
+                     if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
+                         code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
+                     }
+                     if (ordered) {
+                         code.mfence();
+                     }
+-                    EmitPinnedStore();
++                    pinned_store();
+                     callback.EmitCall(code);
+-                    EmitPinnedLoad();
++                    pinned_load();
+                     if (value_idx != code.ABI_RETURN.getIdx()) {
+                         code.mov(Xbyak::Reg64{value_idx}, code.ABI_RETURN);
+                     }
+-                    ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocRegIdx(value_idx));
++                    restore(HostLocRegIdx(value_idx));
+                     code.ZeroExtendFrom(bitsize, Xbyak::Reg64{value_idx});
+                     code.ret();
+                     PerfMapRegister(read_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)], code.getCurr(), fmt::format("a64_read_fallback_{}", bitsize));
+@@ -323,7 +346,7 @@ void A64EmitX64::GenFastmemFallbacks() {
+                 for (const auto& [bitsize, callback] : write_callbacks) {
+                     code.align();
+                     write_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
+-                    ABI_PushCallerSaveRegistersAndAdjustStack(code);
++                    save();
+                     if (vaddr_idx == code.ABI_PARAM3.getIdx() && value_idx == code.ABI_PARAM2.getIdx()) {
+                         code.xchg(code.ABI_PARAM2, code.ABI_PARAM3);
+                     } else if (vaddr_idx == code.ABI_PARAM3.getIdx()) {
+@@ -340,13 +363,13 @@ void A64EmitX64::GenFastmemFallbacks() {
+                         }
+                     }
+                     code.ZeroExtendFrom(bitsize, code.ABI_PARAM3);
+-                    EmitPinnedStore();
++                    pinned_store();
+                     callback.EmitCall(code);
+-                    EmitPinnedLoad();
++                    pinned_load();
+                     if (ordered) {
+                         code.mfence();
+                     }
+-                    ABI_PopCallerSaveRegistersAndAdjustStack(code);
++                    restore();
+                     code.ret();
+                     PerfMapRegister(write_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)], code.getCurr(), fmt::format("a64_write_fallback_{}", bitsize));
+                 }
+@@ -354,7 +377,7 @@ void A64EmitX64::GenFastmemFallbacks() {
+                 for (const auto& [bitsize, callback] : exclusive_write_callbacks) {
+                     code.align();
+                     exclusive_write_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
+-                    ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
++                    save(HostLoc::RAX);
+                     if (vaddr_idx == code.ABI_PARAM3.getIdx() && value_idx == code.ABI_PARAM2.getIdx()) {
+                         code.xchg(code.ABI_PARAM2, code.ABI_PARAM3);
+                     } else if (vaddr_idx == code.ABI_PARAM3.getIdx()) {
+@@ -373,10 +396,10 @@ void A64EmitX64::GenFastmemFallbacks() {
+                     code.ZeroExtendFrom(bitsize, code.ABI_PARAM3);
+                     code.mov(code.ABI_PARAM4, rax);
+                     code.ZeroExtendFrom(bitsize, code.ABI_PARAM4);
+-                    EmitPinnedStore();
++                    pinned_store();
+                     callback.EmitCall(code);
+-                    EmitPinnedLoad();
+-                    ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
++                    pinned_load();
++                    restore(HostLoc::RAX);
+                     code.ret();
+                     PerfMapRegister(exclusive_write_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)], code.getCurr(), fmt::format("a64_exclusive_write_fallback_{}", bitsize));
+                 }
+diff --git a/src/dynarmic/frontend/A64/decoder/a64.h b/src/dynarmic/frontend/A64/decoder/a64.h
+index d6f447e..4a4feab 100644
+--- a/src/dynarmic/frontend/A64/decoder/a64.h
++++ b/src/dynarmic/frontend/A64/decoder/a64.h
+@@ -23,8 +23,14 @@ namespace Dynarmic::A64 {
+ template<typename Visitor>
+ using Matcher = Decoder::Matcher<Visitor, u32>;
+ 
++/// Every matcher once, in the order they are tried, and which of them can match each fast lookup index i:
++/// matchers[candidates[first[i]]] to matchers[candidates[first[i + 1] - 1]].
+ template<typename Visitor>
+-using DecodeTable = std::array<std::vector<Matcher<Visitor>>, 0x1000>;
++struct DecodeTable {
++    std::vector<Matcher<Visitor>> matchers;
++    std::array<u32, 0x1001> first{};
++    std::vector<u16> candidates;
++};
+ 
+ namespace detail {
+ inline size_t ToFastLookupIndex(u32 instruction) {
+@@ -56,16 +62,26 @@ DecodeTable<V> GetDecodeTable() {
+         return comes_first.count(matcher.GetName()) > 0;
+     });
+ 
+-    DecodeTable<V> table{};
+-    for (size_t i = 0; i < table.size(); ++i) {
+-        for (auto matcher : list) {
+-            const auto expect = detail::ToFastLookupIndex(matcher.GetExpected());
+-            const auto mask = detail::ToFastLookupIndex(matcher.GetMask());
+-            if ((i & mask) == expect) {
+-                table[i].push_back(matcher);
+-            }
++    DecodeTable<V> table{std::move(list)};
++    // The indices a matcher can match have its expected bits, and any value in the bits outside its mask.
++    const auto for_each_index = [&](auto f) {
++        for (size_t m = 0; m < table.matchers.size(); ++m) {
++            const size_t expect = detail::ToFastLookupIndex(table.matchers[m].GetExpected());
++            const size_t any = 0xFFF & ~size_t{detail::ToFastLookupIndex(table.matchers[m].GetMask())};
++            size_t bits = 0;
++            do {
++                f(expect | bits, m);
++                bits = (bits - any) & any;
++            } while (bits != 0);
+         }
++    };
++    for_each_index([&](size_t i, size_t) { ++table.first[i + 1]; });
++    for (size_t i = 0; i < 0x1000; ++i) {
++        table.first[i + 1] += table.first[i];
+     }
++    table.candidates.resize(table.first[0x1000]);
++    auto next = table.first;
++    for_each_index([&](size_t i, size_t m) { table.candidates[next[i]++] = static_cast<u16>(m); });
+     return table;
+ }
+ 
+@@ -73,11 +89,14 @@ template<typename V>
+ std::optional<std::reference_wrapper<const Matcher<V>>> Decode(u32 instruction) {
+     static const auto table = GetDecodeTable<V>();
+ 
+-    const auto matches_instruction = [instruction](const auto& matcher) { return matcher.Matches(instruction); };
+-
+-    const auto& subtable = table[detail::ToFastLookupIndex(instruction)];
+-    auto iter = std::find_if(subtable.begin(), subtable.end(), matches_instruction);
+-    return iter != subtable.end() ? std::optional<std::reference_wrapper<const Matcher<V>>>(*iter) : std::nullopt;
++    const size_t index = detail::ToFastLookupIndex(instruction);
++    for (size_t i = table.first[index]; i < table.first[index + 1]; ++i) {
++        const auto& matcher = table.matchers[table.candidates[i]];
++        if (matcher.Matches(instruction)) {
++            return matcher;
++        }
++    }
++    return std::nullopt;
+ }
+ 
+ }  // namespace Dynarmic::A64
