@@ -5,9 +5,9 @@ name: Action
 on:
   push:
     branches: [main]
-    paths: [action.yml, cleanup/**, scripts/ci-action.sh, scripts/x86sim-version.sh, .github/**]
+    paths: [action.yml, cleanup/**, scripts/ci-action.sh, scripts/x86sim-version.sh, scripts/apt.sh, .github/**]
   pull_request:
-    paths: [action.yml, cleanup/**, scripts/ci-action.sh, scripts/x86sim-version.sh, .github/**]
+    paths: [action.yml, cleanup/**, scripts/ci-action.sh, scripts/x86sim-version.sh, scripts/apt.sh, .github/**]
 
 permissions:
   contents: read
@@ -26,7 +26,7 @@ jobs:
           python3 -c 'import yaml' 2>/dev/null || sudo apt-get install -yqq python3-yaml
           .github/scripts/check-action.py action.yml cleanup/action.yml
       - name: shellcheck
-        run: shellcheck -x -P scripts scripts/ci-action.sh scripts/x86sim-version.sh
+        run: shellcheck -x -P scripts scripts/ci-action.sh scripts/x86sim-version.sh scripts/apt.sh
       - name: ci-action.sh without a phone
         run: |
           GITHUB_OUTPUT=$(mktemp) scripts/ci-action.sh cache-paths | tee paths

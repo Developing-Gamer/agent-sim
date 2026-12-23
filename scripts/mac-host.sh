@@ -32,6 +32,7 @@ MAC_HOME=${AGENT_SIM_MAC_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/agent-sim/ma
 SRC=$MAC_HOME/src/reims-vgpu
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 PATCHES=$HERE/../patches/reims-qemu
+. "$HERE/apt.sh"
 
 log() { printf '\n==> %s\n' "$*"; }
 die() { printf 'mac-host.sh: %s\n' "$*" >&2; exit 1; }
@@ -70,8 +71,8 @@ deps() { # release|source
 	for p in "${pkgs[@]}"; do dpkg -s "$p" >/dev/null 2>&1 || missing+=("$p"); done
 	if [ ${#missing[@]} -gt 0 ]; then
 		log "Installing ${#missing[@]} packages"
-		sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
-		sudo DEBIAN_FRONTEND=noninteractive apt-get install -yqq --no-install-recommends "${missing[@]}"
+		apt_get update -qq
+		apt_get install -yqq --no-install-recommends "${missing[@]}"
 	fi
 	# The guest's memory reaches Vulkan through /dev/udmabuf, which belongs to the kvm group.
 	if [ -e /dev/udmabuf ] && ! [ -r /dev/udmabuf -a -w /dev/udmabuf ]; then
