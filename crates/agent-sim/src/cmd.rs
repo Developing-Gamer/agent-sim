@@ -5,6 +5,7 @@ use crate::device::Device;
 use crate::input::{BUTTONS, Hid};
 use crate::job;
 use crate::last::{self, Kind};
+use crate::mp4::Mp4;
 use crate::phone::{self, Screen};
 use crate::ring::Ring;
 use anyhow::{Context, Result, bail};
@@ -2006,147 +2007,46 @@ pub fn erase(name: &str) -> Result<()> {
     phone::script("setup-vm.sh", &[], &[("DEVICE", name)])
 }
 
-/// ffmpeg video filter turning raw panel frames upright to match `rotate()`.
-fn record_vf(orientation: &str) -> Option<&'static str> {
-    match orientation {
-        "landscapeLeft" => Some("transpose=2"),
-        "landscapeRight" => Some("transpose=1"),
-        "portraitUpsideDown" => Some("hflip,vflip"),
-        _ => None,
-    }
-}
-
-/// Records the screen to an MP4 (H.264) with ffmpeg, as `simctl io recordVideo`: `secs` long, at `fps`.
+/// Records the screen to an MP4 (H.264) with ffmpeg, as `simctl io recordVideo`: `secs` long, with a frame for each
+/// change of the screen, at most `fps` a second.
 pub fn record(dev: &Device, out: &Path, secs: f64, fps: u32) -> Result<String> {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
     let mut ring = Ring::new(&dev.ring_path()?);
-    let first = ring
+    let mut shown = ring
         .latest()
         .context("no frame yet: is the phone running?")?;
-    let (w, h) = (first.width, first.height);
-    let orient = current_orientation(dev);
-    let mut cmd = Command::new("ffmpeg");
-    cmd.args([
-        "-loglevel",
-        "error",
-        "-y",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "bgra",
-        "-s",
-    ])
-    .arg(format!("{w}x{h}"))
-    .args(["-r", &fps.to_string(), "-i", "-"]);
-    if let Some(vf) = record_vf(&orient) {
-        cmd.args(["-vf", vf]);
-    }
-    let mut ff = cmd
-        .args([
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-pix_fmt",
-            "yuv420p",
-            "-movflags",
-            "+faststart",
-        ])
-        .arg(out)
-        .stdin(Stdio::piped())
-        .spawn()
-        .context("running ffmpeg (sudo apt install ffmpeg)")?;
-    let mut stdin = ff.stdin.take().unwrap();
-    let period = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
-    let total = (secs * fps as f64).ceil() as u64;
+    let (w, h) = (shown.width, shown.height);
+    let mut mp4 = Mp4::start(out, w, h, fps, &current_orientation(dev))?;
+    let step = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
+    let last = ((secs * fps as f64).ceil() as u32).max(1) - 1;
     let start = Instant::now();
-    let mut last = first.bgra;
-    for i in 0..total {
-        if let Some(f) = ring.latest()
-            && f.width == w
-            && f.height == h
-        {
-            last = f.bgra;
-        }
-        stdin.write_all(&last)?;
-        let next = period * (i as u32 + 1);
-        if let Some(wait) = next.checked_sub(start.elapsed()) {
-            std::thread::sleep(wait);
+    let mut at = 0;
+    while mp4.frame(at.into(), &shown.bgra) && at < last {
+        // on to the next step with something new, or to the last one: the video is as long as it was asked to be
+        loop {
+            let now = start.elapsed().div_duration_f64(step) as u32;
+            at = now.max(at + 1).min(last);
+            std::thread::sleep((step * at).saturating_sub(start.elapsed()));
+            let new = (ring.seq() != shown.seq).then(|| ring.latest()).flatten();
+            if let Some(f) = new.filter(|f| (f.width, f.height) == (w, h)) {
+                shown = f;
+                break;
+            }
+            if at == last {
+                break;
+            }
         }
     }
-    drop(stdin);
-    if !ff.wait()?.success() {
-        bail!("ffmpeg failed");
-    }
+    mp4.finish()?;
     Ok(format!("{} ({secs:.1} s at {fps} fps)", out.display()))
-}
-
-/// Frames (BGRA, `w`x`h`, oldest first) as an H.264 MP4 at `fps`, turned upright as `record` turns them.
-pub fn encode_mp4(
-    out: &Path,
-    w: usize,
-    h: usize,
-    fps: u32,
-    orientation: &str,
-    frames: &[&[u8]],
-) -> Result<()> {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-    // H.264 in yuv420p wants even sides
-    let mut vf = String::from("scale=trunc(iw/2)*2:trunc(ih/2)*2");
-    if let Some(r) = record_vf(orientation) {
-        vf = format!("{r},{vf}");
-    }
-    let mut ff = Command::new("ffmpeg")
-        .args([
-            "-loglevel",
-            "error",
-            "-y",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "bgra",
-            "-s",
-        ])
-        .arg(format!("{w}x{h}"))
-        .args(["-r", &fps.max(1).to_string(), "-i", "-", "-vf", &vf])
-        .args([
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-pix_fmt",
-            "yuv420p",
-            "-movflags",
-            "+faststart",
-        ])
-        .arg(out)
-        .stdin(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("running ffmpeg (sudo apt install ffmpeg)")?;
-    let mut stdin = ff.stdin.take().unwrap();
-    for f in frames {
-        if f.len() == w * h * 4 {
-            stdin.write_all(f)?;
-        }
-    }
-    drop(stdin);
-    let o = ff.wait_with_output()?;
-    if !o.status.success() {
-        bail!("ffmpeg: {}", String::from_utf8_lossy(&o.stderr).trim());
-    }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         RELAUNCH_SETTLE, TestRun, TypeStep, drag_progress, is_unknown_command, last_alone,
-        launch_args, parse_lat_lon, record_vf, rotate, scroll_segment, settle_left, test_args,
-        type_steps, upright_bounds, upright_to_panel, validate_key_text, validate_pinch,
-        validate_privacy, validate_push_payload,
+        launch_args, parse_lat_lon, rotate, scroll_segment, settle_left, test_args, type_steps,
+        upright_bounds, upright_to_panel, validate_key_text, validate_pinch, validate_privacy,
+        validate_push_payload,
     };
     use super::{key_usage_named, parse_region, shrink, target_words};
     use std::time::Duration;
@@ -2542,15 +2442,6 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn record_vf_matches_orientation() {
-        assert_eq!(record_vf("portrait"), None);
-        assert_eq!(record_vf("unknown"), None);
-        assert_eq!(record_vf("landscapeLeft"), Some("transpose=2"));
-        assert_eq!(record_vf("landscapeRight"), Some("transpose=1"));
-        assert_eq!(record_vf("portraitUpsideDown"), Some("hflip,vflip"));
     }
 
     #[test]
