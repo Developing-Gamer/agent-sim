@@ -3,6 +3,8 @@
 // one the prompt names. iOS keeps such a prompt and asks again when the app starts next (docs/KNOWN_ISSUES.md); here
 // it would lie over every app opened after it.
 //
+// It also starts the two daemons an app's first text field needs, before there is one (start_daemons).
+//
 // Loaded into SpringBoard by scripts/phone.sh (x86Sim's per-program environment file). AGENT_SIM_HOOK_LOG=1 logs to
 // /tmp/agent-sim-springboard.log on the host (=2 also logs every check).
 #include <objc/runtime.h>
@@ -15,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <xpc/xpc.h>
 
 static FILE *lg;
 static int verbose;
@@ -111,8 +114,24 @@ static void added(const struct mach_header *mh, intptr_t slide) {
 	dispatch_resume(t);
 	L("agent-sim springboard hooks: on\n");
 }
+// iOS starts the pasteboard's daemon and the keyboard's when something first asks for them. That was the first text field
+// that got the cursor, and its app's main thread waited 2.6 s for the two. A message starts them, whatever is in it.
+static void start_daemons(void *ctx) {
+	static const char *const names[] = {"com.apple.pasteboard.pasted", "com.apple.TextInput"};
+	for (int i = 0; i < 2; i++) {
+		xpc_connection_t c = xpc_connection_create_mach_service(names[i], NULL, 0);
+		xpc_connection_set_event_handler(c, ^(xpc_object_t e) {});
+		xpc_connection_resume(c);
+		xpc_object_t nothing = xpc_dictionary_create(NULL, NULL, 0);
+		xpc_connection_send_message(c, nothing);
+		xpc_release(nothing);
+	}
+}
 __attribute__((constructor)) static void init(void) {
 	if (strcmp(getprogname(), "SpringBoard")) return;
+	// not at once: the phone still boots, and has enough to do
+	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), NULL,
+		start_daemons);
 	const char *e = getenv("AGENT_SIM_HOOK_LOG");
 	if (e && *e >= '1') {
 		lg = fopen("/Volumes/SystemRoot/tmp/agent-sim-springboard.log", "a");
