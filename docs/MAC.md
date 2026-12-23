@@ -155,9 +155,11 @@ command line uses a GPU where there is one.
 
 The guest sees `Skylake-Client-noTSX-IBRS` with `vendor=GenuineIntel` (`kvm=on,+invtsc,vmware-cpuid-freq=on`), as
 reims-ctl uses: a model XNU knows, with no AVX-512, whose register state XNU saves at Intel's offsets only. On a host
-with AVX-512 (the Boat VM's EPYC) agent-sim adds Reims's `x-avx512-xstate=on`, as reims-ctl does there. QEMU drops
-features the host lacks (`check`): the Boat VM lacks `rdseed`, and macOS runs without it. OpenCore (reims-util's
-image) presents an iMac20,1.
+with AVX-512 (the Boat VM's EPYC) agent-sim adds Reims's `x-avx512-xstate=on`, as reims-ctl does there. It also passes
+on SHA-NI, which a Skylake lacks: with it Node's OpenSSL computes SHA-256 at 2.33 GiB/s on one thread instead of 0.80
+and SHA-1 at 2.47 instead of 1.65 (medians of 6 and 12 rounds in Recovery on that VM); macOS's own `sha256sum` gains
+nothing. QEMU drops features the host lacks (`check`): the Boat VM lacks `rdseed`, and macOS runs without it. OpenCore
+(reims-util's image) presents an iMac20,1.
 
 ## Golden image and clones
 
