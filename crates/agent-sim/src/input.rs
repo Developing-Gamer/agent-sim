@@ -46,7 +46,9 @@ pub struct Hid {
     watchdog: Option<(PathBuf, Box<dyn Fn() -> bool + Send>)>,
     sock: Option<UnixStream>,
     last_down: Instant,
-    kb_warmed: bool,
+    /// When a key last went out on this connection. None when simhid may first wait before it takes the next one: after
+    /// a touch, and on a new connection.
+    last_key: Option<Instant>,
 }
 
 /// The HID usage (page 7) for a character, and whether it needs shift (US QWERTY layout).
@@ -133,7 +135,7 @@ impl Hid {
             watchdog: None,
             sock: None,
             last_down: Instant::now(),
-            kb_warmed: false,
+            last_key: None,
         }
     }
 
@@ -218,7 +220,7 @@ impl Hid {
                 return Ok(());
             }
             self.sock = None;
-            self.kb_warmed = false;
+            self.last_key = None;
             if attempt == 1 {
                 anyhow::bail!("simhid closed the connection");
             }
@@ -240,7 +242,7 @@ impl Hid {
                 if held < MIN_TAP {
                     std::thread::sleep(MIN_TAP - held);
                 }
-                self.kb_warmed = false;
+                self.last_key = None;
                 self.send(&format!("touch up {x:.5} {y:.5}"))
             }
             _ => Ok(()),
@@ -272,7 +274,7 @@ impl Hid {
                 if held < MIN_TAP {
                     std::thread::sleep(MIN_TAP - held);
                 }
-                self.kb_warmed = false;
+                self.last_key = None;
                 self.send(&format!("touch2 up {x1:.5} {y1:.5} {x2:.5} {y2:.5}"))
             }
             _ => Ok(()),
@@ -305,13 +307,15 @@ impl Hid {
     /// `key shift --down` may be holding), and once simhid has taken it, another: simhid takes a connection's lines one
     /// after the other, so it reads the second when it is done with the first, which is mostly at once.
     fn warm_keys(&mut self) -> Result<()> {
-        if !self.kb_warmed {
+        // simhid also puts the keyboard away after 30 s without a key (SIMHID_KB_IDLE_S)
+        const ATTACHED: Duration = Duration::from_secs(20);
+        if self.last_key.is_none_or(|t| t.elapsed() > ATTACHED) {
             for _ in 0..2 {
                 self.send("key up 115")?;
                 self.wait_until_read();
             }
-            self.kb_warmed = true;
         }
+        self.last_key = Some(Instant::now());
         Ok(())
     }
 
@@ -343,7 +347,6 @@ impl Hid {
         if keys.len() > 1 || keys[0].1 {
             self.warm_keys()?;
         }
-        self.kb_warmed = true;
         for (usage, shift) in keys {
             if shift {
                 self.send("key down 225")?;
@@ -359,6 +362,7 @@ impl Hid {
             }
             std::thread::sleep(GAP);
         }
+        self.last_key = Some(Instant::now());
         Ok(())
     }
 }
@@ -453,6 +457,35 @@ mod tests {
         });
         assert!(took >= Duration::from_millis(295), "{took:?}");
         assert!(took < Duration::from_millis(800), "{took:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_connection_that_sent_no_key_for_long_is_made_ready_again() {
+        use std::io::Read;
+        use std::os::unix::net::UnixListener;
+        let d = scratch("pause");
+        let simhid = UnixListener::bind(d.join("simhid.sock")).unwrap();
+        let served = std::thread::spawn(move || {
+            let mut said = String::new();
+            let mut sock = simhid.accept().unwrap().0;
+            sock.read_to_string(&mut said).unwrap();
+            said
+        });
+        let mut h = Hid::new(d.join("simhid.sock"));
+        h.key(40, true).unwrap();
+        h.key(40, false).unwrap();
+        h.text("a").unwrap();
+        h.key(41, true).unwrap();
+        // the browser view keeps its connection while nobody types
+        h.last_key = h.last_key.unwrap().checked_sub(Duration::from_secs(21));
+        h.key(42, true).unwrap();
+        drop(h);
+        let ready = "key up 115\nkey up 115\n";
+        let first = "key down 40\nkey up 40\nkey down 4\nkey up 4\nkey down 41\n";
+        let said = served.join().unwrap();
+        assert_eq!(said, format!("{ready}{first}{ready}key down 42\n"));
         let _ = std::fs::remove_dir_all(&d);
     }
 
