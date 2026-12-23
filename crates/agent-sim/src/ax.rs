@@ -679,6 +679,11 @@ pub fn snapshot(dev: &Device) -> Result<Snapshot> {
 
 pub fn snapshot_with_options(dev: &Device, no_occlusion: bool) -> Result<Snapshot> {
     let no_occlusion = no_occlusion || env_no_occlusion();
+    // Somebody looks: the drawing does not rest (hooks/frames.c) for the ten seconds after this, so neither while an
+    // agent waits for something on the screen, as `Watch` looks every five seconds at least.
+    if let Ok(p) = dev.ring_path() {
+        Ring::new(&p).keep_drawing();
+    }
     // an app that ends while it is read: SpringBoard names what is in front by then
     for _ in 0..3 {
         if let Some(s) = take(dev, no_occlusion, false)? {

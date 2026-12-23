@@ -17,10 +17,12 @@ if [ "$(uname -s)" = Linux ]; then
 	exit 0
 fi
 SDK=${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path)}
-for src in springboard.c ax.c; do
+for src in springboard.c ax.c frames.c; do
 	out=prebuilt/libagentsim-${src%.c}.dylib
+	lib=-lobjc
+	[ "$src" = frames.c ] && lib=SimFramebufferClient.tbd
 	clang -arch arm64 -isysroot "$SDK" -mmacosx-version-min=14.0 -O2 -Wall -fblocks \
-		-dynamiclib -install_name "@rpath/${out##*/}" -lobjc -o "$out" "$src"
+		-dynamiclib -install_name "@rpath/${out##*/}" $lib -o "$out" "$src"
 	python3 retag.py "$out"
 	codesign -f -s - "$out" 2>/dev/null
 	echo "built $out"
