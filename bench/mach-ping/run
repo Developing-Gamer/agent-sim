@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""Measure what a Mach call costs on a running phone.
+
+    bench/mach-ping/run [--device p] [--seconds 3] [--out FILE] [TEST[:N[:M]] ...]
+
+Runs mach-ping.c, a small arm64 program, inside the phone and prints for each test how many calls it makes a second,
+how long one takes, and how much CPU darlingserver spends on it (the median of --seconds samples of one second).
+Tests, all by default:
+
+  null       a call that does nothing: the way to darlingserver and back
+  ports      make a port and destroy it (two calls)
+  self       a message to an own port, sent and received in one call that never waits
+  rpc        a request to another process and its reply (a call of each process, and each waits for the other)
+  copy       a memory entry of 64 KB, mapped as a copy and released, as the phone's Metal does for each command buffer
+  share      the same, but the mapping shares the pages
+
+TEST:N runs N processes (rpc: N pairs) side by side, which shows how many calls the server can carry; share:1:M gives
+the process M more mappings. The phone should be at rest: the server's CPU counts whatever else it does.
+The program is built on first use (clang and ld64.lld; no Apple SDK: libSystem.tbd names the functions it calls).
+"""
+import argparse
+import glob
+import json
+import os
+import statistics
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TESTS = ["null", "null:4", "ports", "self", "self:4", "rpc", "rpc:4", "copy", "share", "share:1:3000"]
+
+
+def build():
+    out = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "agent-sim", "mach-ping")
+    sources = [os.path.join(HERE, f) for f in ("mach-ping.c", "libSystem.tbd")]
+    if not os.path.exists(out) or os.path.getmtime(out) < max(map(os.path.getmtime, sources)):
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        subprocess.run(["clang", "-target", "arm64-apple-ios17.0-simulator", "-O2", "-Wall", "-fno-stack-protector",
+                        "-nostdlib", "-fuse-ld=lld", "-o", out, *sources], check=True)
+    return out
+
+
+def server_pid(device):
+    prefix = os.path.expanduser(f"~/.cache/x86sim/a64prefix-{device}")
+    for path in glob.glob("/proc/[0-9]*/cmdline"):
+        try:
+            argv = open(path).read().split("\0")
+        except OSError:
+            continue
+        if os.path.basename(argv[0]) == "darlingserver" and prefix in argv[1:]:
+            return int(path.split("/")[2])
+    sys.exit(f"mach-ping: no darlingserver of phone {device} is running")
+
+
+def cpu_seconds(pid):
+    """Run time of the process's threads, in seconds (nanoseconds in schedstat, where /proc/PID/stat has ticks)."""
+    total = 0
+    for path in glob.glob(f"/proc/{pid}/task/*/schedstat"):
+        try:
+            total += int(open(path).read().split()[0])
+        except OSError:
+            pass
+    return total / 1e9
+
+
+def measure(program, env, x86sim, data, server, test, seconds):
+    name, *counts = test.split(":")
+    processes = int(counts[0]) if counts else 1
+    p = subprocess.Popen([x86sim, "x86sim", "spawn", program, name, str(seconds), *counts], env=env, cwd=data,
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    rates, cpus, log = [], [], []
+    calls = took = 0
+    lines = 0
+    before = None
+    for line in p.stdout:
+        log.append(line)
+        f = line.split()
+        if len(f) != 3 or f[0] != name:
+            continue
+        if f[1] == "start":
+            before = before or cpu_seconds(server)
+            continue
+        calls, took, lines = calls + int(f[1]), max(took, float(f[2])), lines + 1
+        if lines == processes:
+            now = cpu_seconds(server)
+            rates.append(calls / took)
+            cpus.append((now - before) / calls)
+            calls = took = lines = 0
+            before = now
+    if p.wait() or not rates:
+        sys.exit(f"mach-ping: {test} failed:\n{''.join(log)}")
+    rate = statistics.median(rates)
+    return {"per_second": round(rate), "us": round(1e6 * processes / rate, 2),
+            "server_us": round(1e6 * statistics.median(cpus), 2), "samples": [round(r) for r in rates]}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--device", default="p")
+    ap.add_argument("--seconds", type=int, default=3)
+    ap.add_argument("--out", help="also write the results as JSON")
+    ap.add_argument("tests", nargs="*", default=TESTS)
+    a = ap.parse_args()
+    home = os.path.expanduser("~")
+    x86sim = os.path.join(os.environ.get("AGENT_SIM_HOME", f"{home}/.local/share/agent-sim"),
+                          f"x86sim-{os.environ.get('X86SIM_VERSION', '0.8.1')}", "AppRun")
+    data = os.path.join(os.environ.get("XDG_DATA_HOME", f"{home}/.local/share"), "x86sim")
+    env = dict(os.environ, XDG_RUNTIME_DIR=f"/run/user/{os.getuid()}",
+               X86SIM_DEVICE=os.path.join(data, "var", f"device-a64-{a.device}"))
+    program, server = build(), server_pid(a.device)
+    results = {}
+    print(f"{'test':<12}{'per second':>12}{'us each':>10}{'server us':>11}")
+    for test in a.tests:
+        r = results[test] = measure(program, env, x86sim, data, server, test, a.seconds)
+        print(f"{test:<12}{r['per_second']:>12}{r['us']:>10.2f}{r['server_us']:>11.2f}", flush=True)
+    if a.out:
+        with open(a.out, "w") as f:
+            json.dump(results, f, indent=1)
+
+
+if __name__ == "__main__":
+    main()
