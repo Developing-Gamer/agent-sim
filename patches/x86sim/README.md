@@ -62,9 +62,10 @@ That is a 70 MB fetch and a build of under a minute on 8 cores (Zen 5), with the
 | `0039-dynarmic-write-shared-files-under-own-names.patch` | The same for the files dynarmic writes: the translated code itself and the image's tables. From x86Sim's dynarmic 4b326384. |
 | `0040-translator-jump-out-of-a-signal-handler.patch` | A program that catches a signal and leaves the handler with `siglongjmp`, as code does that tries an instruction or an address, was ended by the next signal of that kind: `setjmp` did not save which signals are blocked, and the translator never left the call the handler ran in. From x86Sim 120c542f ([#846](https://github.com/x86sim/x86sim/issues/846)). |
 | `0041-libsystem-kernel-cpu-features.py` | `sysctlbyname` said that the CPU has no DotProd, SHA3 and SHA512 (`hw.optional.arm.FEAT_DotProd` and four more), though the translator runs them, so an app with a library that insists on one of them quit when it started. The script changes five pointers in the library 0036 edits, and refuses any other file. From x86Sim's darling-xnu 15bc863e. |
+| `0042-dynarmic-dot-products-with-vectors.patch` | The translator made SDOT and UDOT, the instructions of DotProd, out of sixteen single multiplications, which took four times as long as the ordinary NEON code for the same sum. Since 0041 programs that have code for both take these instructions. They are now made with vector operations. New here. |
 
 After a change to the code the translator makes (its codegen version), the pre-translated runtime image no longer matches
 it and is rebuilt (`x86sim aot update`, which `setup-vm.sh` runs after patching). 0008 has x86Sim's version, 0x4d; 0019
-makes it 0x104d, as the image holds dyld's code too, and 0040 0x104e. Versions from 0x1000 on are agent-sim's own. 0012,
-0013, 0015, 0018, 0023, 0035, 0038 and 0039 do not change that code: the image stays. A new darlingserver needs no
-rebuild; running phones keep the old one until they restart.
+makes it 0x104d, as the image holds dyld's code too, and 0040 0x104e, which covers 0042. Versions from 0x1000 on are
+agent-sim's own. 0012, 0013, 0015, 0018, 0023, 0035, 0038 and 0039 do not change that code: the image stays. A new
+darlingserver needs no rebuild; running phones keep the old one until they restart.

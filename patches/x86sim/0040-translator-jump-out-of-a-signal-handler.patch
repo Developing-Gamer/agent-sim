@@ -115,18 +115,19 @@ index 8d26bf6..0589148 100644
      jit = make_jit(cfg);
      st = jit->GetStatePointers();
 diff --git a/linux/arm64jit/jitcache.cpp b/linux/arm64jit/jitcache.cpp
-index 876cf22..a4ac1d0 100644
+index 876cf22..e101f47 100644
 --- a/linux/arm64jit/jitcache.cpp
 +++ b/linux/arm64jit/jitcache.cpp
-@@ -84,6 +84,7 @@ constexpr u64 kCacheHi = 0x300000000ull;
+@@ -84,6 +84,8 @@ constexpr u64 kCacheHi = 0x300000000ull;
  // alone keeps every image chunk (tools/launcher x86sim-aot mirrors this value: core/src/key.rs).
  // Loading still checks what can be checked: the prelude size and handler layout, reloc kinds, the image UUID.
  // History (newest first):
-+//   0x104e #846: the stub dylibs' setjmp family saves and restores the signal mask (x86Sim's 0x4e)
++//   0x104e #846: the stub dylibs' setjmp family saves and restores the signal mask (x86Sim's 0x4e); agent-sim: SDOT and
++//        UDOT with vector operations (dynarmic)
  //   0x104d agent-sim: 0x4d and dyld_sim's trie and string routines of x86Sim 0.19 (dyldsim.s). x86Sim keys the image's
  //        dyld_sim chunk by x86sim_a64_dyld_patches instead, which 0.8.1's launcher does not know. 0x1000: agent-sim's
  //        own numbers, so that none of x86Sim's later ones can name an image of this code
-@@ -135,7 +136,7 @@ constexpr u64 kCacheHi = 0x300000000ull;
+@@ -135,7 +137,7 @@ constexpr u64 kCacheHi = 0x300000000ull;
  //   0x18 RSB on
  //   0x17 Swift scan steps found per runtime
  //   0x15 Speed 20: lock-free exclusive monitor
