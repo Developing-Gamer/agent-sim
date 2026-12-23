@@ -20,7 +20,7 @@ const POOL_PREFIX: &str = "agent-sim ";
 
 /// The agent-device whose arguments and JSON this module speaks. They change between its minor versions (0.21 dropped
 /// `swipe`'s duration, 0.22 changed `open` and `snapshot`), so the pool installs this one.
-const AGENT_DEVICE: &str = "0.22.10";
+const AGENT_DEVICE: &str = "0.22.11";
 
 /// Where the pool puts agent-device and Node on the Mac.
 const TOOLS: &str = "$HOME/.agent-sim/node/bin:$HOME/.npm-global/bin:/usr/local/bin";

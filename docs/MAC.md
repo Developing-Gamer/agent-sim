@@ -74,7 +74,7 @@ is the next step: its tools call the same per-command functions, so `mcp.rs` can
 None of this has run yet: it needs Xcode, which needs an Apple Account to download.
 
 agent-device's arguments change between its minor versions, so `sims pool` installs the one `mac/sim.rs` is written
-for, 0.22.10, and Node 24 from nodejs.org (checked against its SHA-256) where the Mac has none new enough. Every
+for, 0.22.11, and Node 24 from nodejs.org (checked against its SHA-256) where the Mac has none new enough. Every
 simulator has an agent-device session of its own, and every `snapshot` begins a new one, which attaches to the app on
 screen. On the Home Screen, under an alert, and where an app shows web content, agent-device has no app to attach to:
 the snapshot is then SpringBoard's own elements, and names `com.apple.springboard` as its app. A tap by coordinates

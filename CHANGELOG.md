@@ -205,7 +205,7 @@ agent-sim mac
   of CPU instead of 21.9.
 - Several commands can read one Mac's screen at once, and `mac click @e3` means the line the last `mac snapshot`
   printed.
-- `agent-sim mac sims pool` installs a pinned agent-device (0.22.10) and the Node it needs, and the phone commands on a
+- `agent-sim mac sims pool` installs a pinned agent-device (0.22.11) and the Node it needs, and the phone commands on a
   Mac's Simulator speak that version's arguments and sessions.
 
 Benchmarks
