@@ -1636,7 +1636,7 @@ pub fn clipboard(dev: &Device, set: Option<&str>) -> Result<String> {
             let end = Instant::now() + Duration::from_secs(2);
             while let Some(left) = end.checked_duration_since(Instant::now())
                 && job::ask_within(dev, "pasteboard", get.clone(), left)
-                    .is_ok_and(|v| v["string"] != t)
+                    .is_ok_and(|v| v["string"].as_str().unwrap_or_default() != t)
             {
                 std::thread::sleep(Duration::from_millis(5));
             }
