@@ -340,6 +340,21 @@ mod tests {
         assert!(!parse(&message(20, &m)[..20], unix, &mut out).unwrap());
     }
 
+    /// Waits until the kernel says so: on a busy machine a packet comes to the other end of a connection a moment after
+    /// the call that sent it has returned.
+    #[cfg(target_os = "linux")]
+    fn soon(want: u32, look: impl Fn() -> u32) {
+        let start = std::time::Instant::now();
+        while look() != want {
+            assert!(
+                start.elapsed().as_secs() < 5,
+                "{} instead of {want}",
+                look()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn sees_a_connection_nobody_has_accepted() {
@@ -355,7 +370,7 @@ mod tests {
         let listener = waiting();
         assert_eq!(listener.queued, 0);
         let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-        assert_eq!(waiting().queued, 1);
+        soon(1, || waiting().queued);
         assert!(waiting().inode > 0);
         // the same socket asked for by itself, and the connection's two ends
         assert_eq!(again(&listener).unwrap().unwrap().queued, 1);
@@ -371,10 +386,12 @@ mod tests {
         assert!(ends.iter().all(|s| s.from_here && !s.ended));
         std::io::Write::write_all(&mut c, b"hello").unwrap();
         let queued = |s: &Socket| again(s).unwrap().unwrap().queued;
-        assert_eq!(ends.iter().map(queued).sum::<u32>(), 5);
+        soon(5, || ends.iter().map(queued).sum());
         drop(c);
-        let ended = ends.iter().filter_map(|s| again(s).unwrap());
-        assert_eq!(ended.filter(|s| s.ended).count(), 1);
+        soon(1, || {
+            let now = ends.iter().filter_map(|s| again(s).unwrap());
+            now.filter(|s| s.ended).count() as u32
+        });
         drop((other, l));
         assert_eq!(again(&listener).unwrap(), None);
     }
@@ -388,9 +405,13 @@ mod tests {
         let port = l.local_addr().unwrap().port();
         let mine = |s: &Socket| s.port == port || s.peer.is_some_and(|p| p.port() == port);
         // one end each of IPv6 and of IPv4 to the same socket
-        let _a = std::net::TcpStream::connect(("::1", port));
+        let a = std::net::TcpStream::connect(("::1", port));
         let _b = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-        let all: Vec<Socket> = tcp().unwrap().into_iter().filter(mine).collect();
+        let look = || tcp().unwrap().into_iter().filter(mine);
+        soon(1 + u32::from(a.is_ok()), || {
+            look().filter(|s| s.listening).map(|s| s.queued).sum()
+        });
+        let all: Vec<Socket> = look().collect();
         assert!(all.len() >= 3, "{all:?}");
         for s in &all {
             let now = again(s).unwrap().unwrap();
@@ -401,18 +422,20 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn sees_a_unix_connection_nobody_has_accepted() {
+        use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
         let path = std::env::temp_dir().join(format!("agent-sim-sockets-{}", std::process::id()));
-        let _l = std::os::unix::net::UnixListener::bind(&path).unwrap();
-        let mine: Vec<u32> = of_process(std::process::id()).collect();
-        // (other tests in this process may listen too)
-        let waiting = || -> u32 {
+        let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        // (other tests in this process listen too)
+        let fd = format!("/proc/self/fd/{}", l.as_raw_fd());
+        let inode = std::fs::metadata(fd).unwrap().ino() as u32;
+        assert!(of_process(std::process::id()).any(|i| i == inode));
+        let waiting = || {
             let all = local().unwrap();
-            let mine = all.iter().filter(|s| mine.contains(&s.inode));
-            mine.map(|s| s.queued).sum()
+            all.iter().find(|s| s.inode == inode).unwrap().queued
         };
-        let before = waiting();
+        assert_eq!(waiting(), 0);
         let _c = std::os::unix::net::UnixStream::connect(&path).unwrap();
-        assert_eq!(waiting(), before + 1);
+        assert_eq!(waiting(), 1);
         std::fs::remove_file(&path).unwrap();
     }
 }
