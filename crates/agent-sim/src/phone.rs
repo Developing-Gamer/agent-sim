@@ -429,7 +429,12 @@ pub fn refresh_penv(dev: &Device) {
 /// Runs a script from agent-sim's scripts directory, passing its output through.
 pub fn script(name: &str, args: &[&str], env: &[(&str, &str)]) -> Result<()> {
     let path = scripts()?.join(name);
-    let status = Command::new(&path)
+    let mut cmd = Command::new(&path);
+    // phone.sh runs this same program as the phone's watchdog
+    if let Ok(exe) = std::env::current_exe() {
+        cmd.env("AGENT_SIM_EXE", exe);
+    }
+    let status = cmd
         .args(args)
         .envs(env.iter().copied())
         .status()
@@ -463,7 +468,7 @@ fn short_name(dev: &Device) -> String {
 }
 
 /// Whether the device's Darling server runs (`darlingserver <prefix> ...`).
-fn server_running(dev: &Device) -> bool {
+pub fn server_running(dev: &Device) -> bool {
     let Ok(cache) = crate::device::cache_dir() else {
         return false;
     };
@@ -482,6 +487,15 @@ fn server_running(dev: &Device) -> bool {
     })
 }
 
+/// Whether systemd counts the phone's unit as running.
+pub fn unit_runs(dev: &Device) -> bool {
+    Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet"])
+        .arg(format!("agent-sim-phone-{}", short_name(dev)))
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 pub fn health(dev: &Device) -> Health {
     let springboard = processes(dev, |_, exe| exe == "SpringBoard")
         .map(|v| !v.is_empty())
@@ -490,13 +504,7 @@ pub fn health(dev: &Device) -> Health {
     if springboard && server {
         return Health::Running;
     }
-    let unit_active = Command::new("systemctl")
-        .args(["--user", "is-active", "--quiet"])
-        .arg(format!("agent-sim-phone-{}", short_name(dev)))
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if (springboard || unit_active) && !server {
+    if (springboard || unit_runs(dev)) && !server {
         Health::Crashed
     } else {
         Health::Stopped

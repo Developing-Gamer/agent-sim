@@ -30,8 +30,8 @@
 #   X86SIM_IO_MAX=0           x86Sim's desktop throttle off: by default it runs the phone in a scope with disk reads
 #                             and writes capped at 40 MB/s and low CPU and IO weight, which on a server only slows
 #                             cold boots (and moves the phone out of this unit's accounting)
-#   AGENT_SIM_WATCH=1         a watchdog beside the phone (`watch` below) restarts backboardd, or the phone, when the
-#                             touch socket stops being served after the boot; =0 leaves a stopped phone as it is
+#   AGENT_SIM_WATCH=1         a watchdog beside the phone (`agent-sim watch`) restarts backboardd, or the phone, when
+#                             the touch socket stops being served after the boot; =0 leaves a stopped phone as it is
 #   AGENT_SIM_HOST_MEMORY=1   let the phone swap to compressed RAM (zram, which scripts/setup-vm.sh sets up): some cloud
 #                             images forbid swap to every user service at boot (user.slice memory.swap.max=0, which
 #                             Boat writes again at every resume); without swap the kernel killed one phone in most
@@ -68,10 +68,20 @@ UNIT=agent-sim-phone-$DEVICE
 export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 export DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}
 
-# the watchdog (`watch` below) and the file it keeps while it brings the phone back; agent-sim's touch and key
-# commands wait while it is there instead of failing
+# the watchdog's unit and the file that is there while it brings the phone back (`heal` below); agent-sim's touch and
+# key commands wait while it is there instead of failing
 WATCH_UNIT=agent-sim-watch-$DEVICE
 HEALING=$DIR/.agent-sim-healing
+# The agent-sim program, whose `watch` is the watchdog: the one that runs this script, else the one installed beside
+# it, else a checkout's build
+agent_sim() {
+	local b src
+	src=$(dirname "$(dirname "$SELF")")
+	for b in "${AGENT_SIM_EXE:-}" "$src/bin/agent-sim" "$src/target/release/agent-sim" "$(command -v agent-sim || true)"; do
+		[ -f "$b" ] && [ -x "$b" ] && { echo "$b"; return; }
+	done
+	return 1
+}
 
 # The phone's cgroup directory (its unit's), when it runs
 cgroup_dir() {
@@ -297,22 +307,6 @@ backboardd_pids() {
 	return 0
 }
 
-# Whether a live SpringBoard runs in the phone. One that exited stays a zombie until launchd_sim takes note of its exit
-# and starts a new one; once, launchd_sim did not (SpringBoard restarting for a new language), and the phone had no
-# home screen until it was restarted.
-springboard_up() {
-	local cg p st
-	cg=$(systemctl --user show -p ControlGroup --value "$UNIT" 2>/dev/null) || return 1
-	[ -n "$cg" ] || return 1
-	for p in $(cat "/sys/fs/cgroup$cg/cgroup.procs" 2>/dev/null); do
-		[ "$(cat "/proc/$p/comm" 2>/dev/null)" = SpringBoard ] || continue
-		st=$(awk '{print $3}' "/proc/$p/stat" 2>/dev/null) || continue
-		case $st in Z | X) continue ;; esac
-		return 0
-	done
-	return 1
-}
-
 # Whether a live backboardd listens on the touch socket. Read from /proc (that process's own network namespace)
 # rather than by connecting: a probe connection would start and end a client thread in backboardd every few seconds.
 touch_served() {
@@ -467,65 +461,27 @@ start)
 			AGENT_SIM_* | X86SIM_* | A64_* | LP_* | VK_* | MESA_* | SIMFB_* | DSERVER_* | XDG_* | TIMEOUT) wenv+=(--setenv="$name") ;;
 			esac
 		done < <(env)
-		systemd-run --user --quiet --unit="$WATCH_UNIT" --collect --property=UMask=0022 "${wenv[@]}" \
-			"$SELF" watch "$DEVICE" || echo "phone.sh: $DEVICE: the watchdog did not start" >&2
+		{ agent_sim >/dev/null && systemd-run --user --quiet --unit="$WATCH_UNIT" --collect --property=UMask=0022 \
+			--property=Restart=on-failure --property=RestartSec=5 "${wenv[@]}" "$SELF" watch "$DEVICE"; } ||
+			echo "phone.sh: $DEVICE: the watchdog did not start (no agent-sim program? cargo build --release)" >&2
 	fi
 	;;
 watch)
 	# Runs beside a phone (unit agent-sim-watch-DEVICE, started by `start`, ended by `stop`; AGENT_SIM_WATCH=0: none)
-	# and brings it back when, after the boot, backboardd stops serving the touch socket: a phone whose Darling server
-	# died (patches/x86sim/0004 fixes the cause measured with eight phones), or whose backboardd died and was not
-	# started again, drew no new frame and took no touch until someone restarted it. Checks every
-	# AGENT_SIM_WATCH_SECS (5) s without touching the phone; three failed checks in a row bring it back (heal_phone
-	# above). It also restarts a phone whose SpringBoard, seen since the boot, has been gone (or left a zombie) for
-	# AGENT_SIM_WATCH_SPRINGBOARD_SECS (60) s: launchd_sim starts a new one within a second when it exits, unless it
-	# missed the exit. Its log: journalctl --user -u agent-sim-watch-DEVICE.
-	every=${AGENT_SIM_WATCH_SECS:-5}
-	booted=0
-	bad=0
-	sb_seen=0
-	sb_gone=0
-	while systemctl --user is-active --quiet "$UNIT"; do
-		sleep "$every"
-		# a paused phone (`freeze`) is not a hung one
-		if frozen; then
-			bad=0
-			sb_gone=0
-			continue
-		fi
-		if springboard_up; then
-			sb_seen=1
-			sb_gone=0
-		elif [ "$sb_seen" = 1 ] && server_up; then
-			sb_gone=$((sb_gone + every))
-			if [ "$sb_gone" -ge "${AGENT_SIM_WATCH_SPRINGBOARD_SECS:-60}" ]; then
-				touch "$HEALING"
-				heal_restart "SpringBoard exited ${sb_gone} s ago and was not started again"
-				rm -f "$HEALING"
-				sb_seen=0
-				sb_gone=0
-				bad=0
-				continue
-			fi
-		fi
-		if touch_served; then
-			booted=1
-			bad=0
-			continue
-		fi
-		# not up yet after a boot: `wait` handles that
-		[ "$booted" = 1 ] || continue
-		bad=$((bad + 1))
-		[ "$bad" -ge 3 ] || continue
-		if ! server_up; then
-			heal_phone "the phone stopped"
-		elif [ -z "$(backboardd_pids)" ]; then
-			heal_phone "backboardd exited and was not started again"
-		else
-			heal_phone "backboardd no longer serves the touch socket"
-		fi
-		bad=0
-	done
+	# and calls `heal` below when the phone stopped (crates/agent-sim/src/watch.rs says when). Its log:
+	# journalctl --user -u agent-sim-watch-DEVICE.
+	bin=$(agent_sim) || { echo "phone.sh: no agent-sim program for the watchdog (cargo build --release)" >&2; exit 1; }
+	AGENT_SIM_SCRIPTS=$(dirname "$SELF") exec "$bin" --device "$DEVICE" watch
+	;;
+heal)
+	# the watchdog's: heal DEVICE springboard|touch WHY
+	if [ "${3:-}" = springboard ]; then
+		touch "$HEALING"
+		heal_restart "${4:-}"
+		rm -f "$HEALING"
+	else
+		heal_phone "${4:-}"
+	fi
 	;;
 wait)
 	# A boot can stall for good: the screen stays on the Apple logo, SpringBoard waits on a service that never answers

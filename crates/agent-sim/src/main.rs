@@ -18,6 +18,7 @@ mod testenv;
 mod testrun;
 mod video;
 mod visual;
+mod watch;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -443,6 +444,9 @@ enum Command {
         #[arg(long, default_value_t = 4000)]
         bitrate: u32,
     },
+    /// The watchdog beside a phone (scripts/phone.sh starts it).
+    #[command(hide = true)]
+    Watch,
     /// Time the streaming path on synthetic frames (for tuning).
     #[command(hide = true)]
     EncodeBench {
@@ -729,6 +733,7 @@ fn main() -> Result<()> {
             fps.clamp(1, 60),
         )),
         Command::Down => cmd::down(&name),
+        Command::Watch => watch::run(&name),
         Command::Status => cmd::status(),
         Command::Snapshot { json, no_occlusion } => say(cmd::snapshot(&dev()?, json, no_occlusion)),
         Command::Screenshot {

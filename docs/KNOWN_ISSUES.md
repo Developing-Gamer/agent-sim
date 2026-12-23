@@ -73,7 +73,7 @@ cores it happened in most sessions, and two cores showed darlingserver freeing t
 interrupt was still being handled on, then running on another thread's frames
 (`patches/x86sim/0004-darlingserver-keep-the-interrupt-handlers-stack.patch`; docs/BENCHMARKS.md). Before that it had
 been seen twice in about six hours of heavy use of one phone, with nothing in the server's log; whether that was the
-same cause is not known. When it happens anyway, the phone's watchdog (`phone.sh watch`) restarts the phone in about
+same cause is not known. When it happens anyway, the phone's watchdog (`agent-sim watch`) restarts the phone in about
 45 s, `agent-sim status` says it is recovering, and touches wait for it; with `AGENT_SIM_WATCH=0`, `agent-sim status`
 reports the phone as crashed and `agent-sim up` brings it back.
 
