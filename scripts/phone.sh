@@ -44,7 +44,9 @@
 #   AGENT_SIM_HOST_MEMORY=1   let the phone swap to compressed RAM (zram, which scripts/setup-vm.sh sets up): some cloud
 #                             images forbid swap to every user service at boot (user.slice memory.swap.max=0, which
 #                             Boat writes again at every resume); without swap the kernel killed one phone in most
-#                             runs of eight on 16 GB. Only when zram swap is on and sudo needs no password; =0 leaves it
+#                             runs of eight on 16 GB. Only when zram swap is on and sudo needs no password; =0 leaves it.
+#                             The memory of a phone that has been paused for five minutes is moved there at once
+#                             (crates/agent-sim/src/watch.rs), =0 leaves that too
 # The frame ring lives under x86Sim's cache directory (~/.cache/x86sim) rather than /run/user: x86Sim's container does not always see the host's
 # /run/user (no login session on a server), and then no frame ever reaches the host.
 set -Eeuo pipefail
