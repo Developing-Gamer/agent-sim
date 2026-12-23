@@ -19,6 +19,8 @@ const EDGE: f64 = 0.04;
 const HEAL_WAIT: Duration = Duration::from_secs(180);
 /// How long the watchdog takes at most to notice that backboardd stopped serving the socket (three checks 5 s apart).
 const NOTICE_WAIT: Duration = Duration::from_secs(25);
+/// iOS repeats a key that is held for this long.
+const REPEATS: Duration = Duration::from_millis(400);
 
 /// The hardware buttons simhid presses.
 pub const BUTTONS: &[&str] = &[
@@ -44,6 +46,8 @@ pub struct Hid {
     /// phone.sh's watchdog for this phone: the file it keeps while it brings backboardd (which serves simhid)
     /// back, and whether it runs.
     watchdog: Option<(PathBuf, Box<dyn Fn() -> bool + Send>)>,
+    /// Tells the phone's apps whether a key is held down.
+    held: Box<dyn Fn(bool) + Send>,
     sock: Option<UnixStream>,
     last_down: Instant,
     /// When a key last went out on this connection. None when simhid may first wait before it takes the next one: after
@@ -133,6 +137,7 @@ impl Hid {
         Self {
             path,
             watchdog: None,
+            held: Box::new(|_| ()),
             sock: None,
             last_down: Instant::now(),
             last_key: None,
@@ -147,6 +152,13 @@ impl Hid {
         running: impl Fn() -> bool + Send + 'static,
     ) -> Self {
         self.watchdog = Some((marker, Box::new(running)));
+        self
+    }
+
+    /// `held` tells the phone's apps whether a key is held down: one that is busy hears late that a key was let go, and
+    /// repeats it until then.
+    pub fn telling_apps(mut self, held: impl Fn(bool) + Send + 'static) -> Self {
+        self.held = Box::new(held);
         self
     }
 
@@ -297,7 +309,17 @@ impl Hid {
         if down {
             self.warm_keys()?;
         }
+        (self.held)(down);
         self.send(&format!("key {} {usage}", if down { "down" } else { "up" }))
+    }
+
+    /// One key, held for `time`.
+    pub fn press(&mut self, usage: u8, time: Duration) -> Result<()> {
+        self.warm_keys()?;
+        (self.held)(time >= REPEATS);
+        self.send(&format!("key down {usage}"))?;
+        std::thread::sleep(time);
+        self.key(usage, false)
     }
 
     /// simhid sleeps on the first key command of a session for up to SIMHID_KB_TOUCH_GUARD_MS (1000 ms) after a touch
@@ -348,6 +370,7 @@ impl Hid {
             self.warm_keys()?;
         }
         for (usage, shift) in keys {
+            (self.held)(false);
             if shift {
                 self.send("key down 225")?;
                 std::thread::sleep(HOLD);
@@ -486,6 +509,36 @@ mod tests {
         let first = "key down 40\nkey up 40\nkey down 4\nkey up 4\nkey down 41\n";
         let said = served.join().unwrap();
         assert_eq!(said, format!("{ready}{first}{ready}key down 42\n"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_key_that_is_held_for_long_is_said_to_be_held() {
+        use std::os::unix::net::UnixListener;
+        let d = scratch("held");
+        let simhid = UnixListener::bind(d.join("simhid.sock")).unwrap();
+        let served = std::thread::spawn(move || {
+            let mut sock = simhid.accept().unwrap().0;
+            std::io::copy(&mut sock, &mut std::io::sink()).unwrap();
+        });
+        let (told, said) = std::sync::mpsc::channel();
+        let mut h = Hid::new(d.join("simhid.sock")).telling_apps(move |held| {
+            let _ = told.send(held);
+        });
+        let said = || said.try_iter().collect::<Vec<bool>>();
+        h.press(42, Duration::from_millis(60)).unwrap();
+        assert_eq!(said(), [false, false]);
+        h.press(42, REPEATS).unwrap();
+        assert_eq!(said(), [true, false]);
+        h.text("a\n").unwrap();
+        assert_eq!(said(), [false, false]);
+        h.key(26, true).unwrap();
+        assert_eq!(said(), [true]);
+        h.key(26, false).unwrap();
+        assert_eq!(said(), [false]);
+        drop(h);
+        served.join().unwrap();
         let _ = std::fs::remove_dir_all(&d);
     }
 

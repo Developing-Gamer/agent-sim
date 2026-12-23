@@ -22,6 +22,11 @@ const BELL_BYTES: u64 = 4096;
 const PASSES: usize = 4;
 /// Until when somebody does (Unix ms, 64 bits).
 const WATCHED: u64 = 8;
+/// Counts the keys that the process in `KEYS_OF` is done with.
+const KEYS: usize = 16;
+const KEYS_OF: u64 = 20;
+/// Until when no key is held (Unix ms, 64 bits).
+const LET_GO: u64 = 24;
 /// From here on, a pid and the count of its main thread: for each process one of the `TRIES` slots from its pid on.
 const MAINS: usize = 64;
 const SLOTS: usize = 504;
@@ -31,6 +36,12 @@ const WATCH_FOR: Duration = Duration::from_secs(3);
 /// How often a wait looks by itself: where no bell was ever rung (the phone runs an older hook), and where it was.
 const LOOK: Duration = Duration::from_millis(25);
 const LOOK_WITH_BELL: Duration = Duration::from_millis(250);
+
+/// The time `from_now` in the Unix ms the hook reads.
+fn unix_ms(from_now: Duration) -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    (now.unwrap_or_default() + from_now).as_millis() as u64
+}
 
 /// The directory the answers arrive in.
 pub struct Answers {
@@ -103,6 +114,46 @@ impl Answers {
         }
     }
 
+    /// Has the process `pid` count the keys it is done with from now on (it is with a key when that was let go and what it
+    /// does is done), and returns the count so far. None when the phone's processes do not count (an older hook).
+    pub fn count_keys(&self, pid: u32) -> Option<u32> {
+        let n = self.word(KEYS)?.load(Ordering::SeqCst);
+        let page = &self.bell.as_ref()?.0;
+        (n != 0 && page.write_all_at(&pid.to_le_bytes(), KEYS_OF).is_ok()).then_some(n)
+    }
+
+    /// Waits until it is done with `more` keys than when the count was `n`: whether it is. It gets `time` for that, which
+    /// does not run while its main thread is in the middle of something else.
+    pub fn keys_done(&self, pid: u32, n: u32, more: u32, time: Duration) -> bool {
+        const LONGEST: Duration = Duration::from_secs(20);
+        let start = Instant::now();
+        let mut free = start;
+        while let Some(word) = self.word(KEYS) {
+            let (count, now) = (word.load(Ordering::SeqCst), Instant::now());
+            if count.wrapping_sub(n) >= more {
+                return true;
+            }
+            if self.busy(pid) {
+                free = now;
+            }
+            if now - free >= time || now - start >= LONGEST {
+                break;
+            }
+            crate::ring::futex_wait(word, count, time.min(LOOK_WITH_BELL));
+        }
+        false
+    }
+
+    /// Tells the apps whether a key is held down. A held key repeats, and an app that is busy hears late that it was let
+    /// go. That none is held is good for half a minute: keys can come from elsewhere, too.
+    pub fn key_held(&self, held: bool) {
+        const GOOD_FOR: Duration = Duration::from_secs(30);
+        let until = if held { 0 } else { unix_ms(GOOD_FOR) };
+        if let Some((page, _)) = &self.bell {
+            let _ = page.write_all_at(&until.to_le_bytes(), LET_GO);
+        }
+    }
+
     /// Whether the main thread of `pid` is in the middle of something.
     pub fn busy(&self, pid: u32) -> bool {
         self.count(pid).is_some_and(|n| n % 2 == 1)
@@ -158,12 +209,8 @@ impl Answers {
 
     /// Has the phone's processes wake those who wait for `PASSES`, for a while.
     fn watch(&self) {
-        let until = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            + WATCH_FOR;
         if let Some((file, _)) = &self.bell {
-            let _ = file.write_all_at(&(until.as_millis() as u64).to_le_bytes(), WATCHED);
+            let _ = file.write_all_at(&unix_ms(WATCH_FOR).to_le_bytes(), WATCHED);
         }
     }
 
@@ -295,6 +342,67 @@ mod tests {
         assert!(e.to_string().contains("y.json did not appear"), "{e}");
         let took = start.elapsed();
         assert!(took >= Duration::from_millis(60) && took < Duration::from_secs(2));
+        let _ = std::fs::remove_dir_all(a.dir());
+    }
+
+    #[test]
+    fn keys_are_waited_for_until_an_app_is_done_with_them() {
+        let a = answers("keys");
+        let count = |n: u32| {
+            let page = OpenOptions::new().write(true).open(a.dir().join("bell"));
+            page.unwrap()
+                .write_all_at(&n.to_le_bytes(), KEYS as u64)
+                .unwrap();
+        };
+        let ms = Duration::from_millis;
+        assert_eq!(a.count_keys(123), None); // no hook that counts them
+        count(7);
+        assert_eq!(a.count_keys(123), Some(7));
+        let of = a.word(KEYS_OF as usize).unwrap();
+        assert_eq!(of.load(Ordering::SeqCst), 123);
+        assert!(a.keys_done(123, 7, 0, Duration::ZERO));
+        assert!(!a.keys_done(123, 7, 1, ms(30)));
+        count(8);
+        assert!(a.keys_done(123, 7, 1, Duration::ZERO));
+        assert!(!a.keys_done(123, 7, 2, ms(30)));
+        // past the largest number
+        count(1);
+        assert!(a.keys_done(123, u32::MAX, 2, Duration::ZERO));
+        let _ = std::fs::remove_dir_all(a.dir());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_key_is_waited_for_longer_while_the_app_is_at_something_else() {
+        let a = answers("busy-key");
+        let main = MAINS + 7 * 8;
+        for (at, n) in [(KEYS, 1), (main, 7), (main + 4, 3)] {
+            put(&a, at, n);
+        }
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(300));
+                put(&a, KEYS, 2);
+            });
+            assert!(a.keys_done(7, 1, 1, Duration::from_millis(30)));
+        });
+        let _ = std::fs::remove_dir_all(a.dir());
+    }
+
+    #[test]
+    fn the_apps_are_told_whether_a_key_is_held() {
+        let a = answers("held");
+        let let_go = || {
+            let mut until = [0; 8];
+            let (page, _) = a.bell.as_ref().unwrap();
+            page.read_exact_at(&mut until, LET_GO).unwrap();
+            u64::from_le_bytes(until)
+        };
+        assert_eq!(let_go(), 0); // nobody said anything: a key repeats as iOS sees it
+        a.key_held(false);
+        assert!(let_go() > unix_ms(Duration::from_secs(25)));
+        a.key_held(true);
+        assert_eq!(let_go(), 0);
         let _ = std::fs::remove_dir_all(a.dir());
     }
 

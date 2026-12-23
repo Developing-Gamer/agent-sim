@@ -781,9 +781,6 @@ fn type_keys(dev: &Device, text: &str) -> Result<()> {
     hid(dev).text(text)
 }
 
-/// Types into the field that has focus. The app inserts the text as the software keyboard does, which every field
-/// takes (web fields lost most hardware key events), and sends `\n` as a HID Return key so single-line fields submit;
-/// with no field in focus, or `keys`, it goes as key presses.
 /// "1 character", "9 characters".
 fn characters(text: &str) -> String {
     match text.chars().count() {
@@ -809,15 +806,33 @@ fn typing(text: &str) -> Kind {
     }
 }
 
+/// How long an app takes at most to be done with a Return, when it has nothing else to do.
+const RETURN: Duration = Duration::from_secs(5);
+
+/// Types into the field that has focus. The app inserts the text as the software keyboard does, which every field
+/// takes (web fields lost most hardware key events), and sends `\n` as a HID Return key so single-line fields submit;
+/// with no field in focus, or `keys`, it goes as key presses.
 fn type_into_focus(dev: &Device, text: &str, keys: bool) -> Result<String> {
     if !keys {
         let steps = type_steps(text);
         if steps.iter().any(|s| matches!(s, TypeStep::Text(_))) {
+            // text comes to the app by a shorter way than a Return before it, and waits until that is done
+            let app = match text.trim_end_matches('\n').contains('\n') {
+                true => App::in_front(dev)?,
+                false => None,
+            };
+            let mut done = app.as_ref().and_then(|a| a.answers.count_keys(a.pid));
+            let mut returns = 0;
             let mut sent_any = false;
             let mut fallback = false;
             for step in &steps {
                 match step {
                     TypeStep::Text(part) => {
+                        // (an app that does not say when it is done with one is not asked again)
+                        done = done.filter(|&n| {
+                            app.as_ref()
+                                .is_some_and(|a| a.answers.keys_done(a.pid, n, returns, RETURN))
+                        });
                         if insert_text(dev, part)? {
                             sent_any = true;
                         } else if !sent_any {
@@ -829,6 +844,7 @@ fn type_into_focus(dev: &Device, text: &str, keys: bool) -> Result<String> {
                     }
                     TypeStep::Return => {
                         hid(dev).text("\n")?;
+                        returns += 1;
                         sent_any = true;
                     }
                 }
@@ -861,6 +877,17 @@ pub fn fill(dev: &Device, target: &[String], text: &str, replace: bool) -> Resul
     fill_at(dev, (x, y), &what, &role, text, replace)
 }
 
+/// What an app says of the field it put `text` into ("UITextField 20.0 80.0 240.0 34.0 5", without the "ok"): its class,
+/// and what of the text it left: from the first Return on, which is a key.
+fn filled<'a, 't>(answer: &'a str, text: &'t str) -> (&'a str, &'t str) {
+    let mut words = answer.split_whitespace();
+    let class = words.next().unwrap_or("field");
+    // an older hook does not say how much it took: that was all of it
+    let taken = words.nth(4).and_then(|n| n.parse::<usize>().ok());
+    let rest = taken.and_then(|n| text.get(n..)).unwrap_or_default();
+    (class, rest)
+}
+
 /// Types into the field at a point, which `what` and `role` describe as the snapshot has it.
 pub(crate) fn fill_at(
     dev: &Device,
@@ -873,13 +900,18 @@ pub(crate) fn fill_at(
     // the app hit-tests in its own points (a zoomed app's differ from the screen's); the tap below uses the screen's
     let (ax, ay) = crate::ax::to_app_points(dev, x, y);
     let action = last::begin(dev);
-    let answer = ask_front_app(
-        dev,
-        &format!("fill\n{ax:.1} {ay:.1} {}\n{text}", u8::from(replace)),
-    )?;
+    let app = App::in_front(dev)?;
+    let ask = |req: String| app.as_ref().map_or(Ok(None), |app| app.ask(&req));
+    let answer = ask(format!(
+        "fill\n{ax:.1} {ay:.1} {} 1\n{text}",
+        u8::from(replace)
+    ))?;
     if let Some(a) = answer.as_deref().and_then(|a| a.strip_prefix("ok ")) {
+        let (class, rest) = filled(a, text);
+        if !rest.is_empty() {
+            type_into_focus(dev, rest, false)?;
+        }
         action.done(typing(text));
-        let class = a.split_whitespace().next().unwrap_or("field");
         return Ok(format!("typed {} into {what} ({class})", characters(text)));
     }
     // a web page's field, or a field the app does not answer for (SpringBoard's, an app that is busy): tap it, then
@@ -893,21 +925,48 @@ pub(crate) fn fill_at(
     }
     let (u, v) = upright_to_panel(Screen::of(dev)?, x, y, &input_orientation(dev));
     let mut h = hid(dev);
-    h.touch_edge("down", u, v, "none")?;
-    std::thread::sleep(Duration::from_millis(80));
-    h.touch("up", u, v)?;
-    // focus reaches a web field a moment after the tap; typing before it lands elsewhere
-    last::field_tapped(dev, (x, y));
-    let page = last::focus(dev).context(
-        "the text field that was tapped did not get the cursor, another one still has it: nothing was typed",
-    )?;
+    let mut tap = || {
+        h.touch_edge("down", u, v, "none")?;
+        std::thread::sleep(Duration::from_millis(80));
+        h.touch("up", u, v)?;
+        // focus reaches a web field a moment after the tap; typing before it lands elsewhere
+        last::field_tapped(dev, (x, y));
+        last::focus(dev).context(
+            "the text field that was tapped did not get the cursor, another one still has it: nothing was typed",
+        )
+    };
+    let mut page = tap()?;
+    if web && role == "textfield" && page.nowhere {
+        // a page that still slides in takes no taps
+        page = tap()?;
+        if page.nowhere {
+            bail!("the text field that was tapped did not get the cursor: nothing was typed");
+        }
+    }
+    if web {
+        // the text up to its first Return, in place of what the field holds or after it, in one go
+        let (first, rest) = text.split_at(text.find('\n').unwrap_or(text.len()));
+        let (replace, key) = (u8::from(replace), u8::from(!rest.is_empty()));
+        let said = ask(format!("web {replace} {key}\n{first}"))?
+            .context("the app is busy and did not take the text: nothing was typed")?;
+        if said == "ok" {
+            if !rest.is_empty() {
+                type_into_focus(dev, rest, false)?;
+            }
+            action.done(typing(text));
+            return Ok(match text {
+                "" => format!("tapped {what}, emptied it"),
+                _ => format!("tapped {what}, typed {}", characters(text)),
+            });
+        }
+        // an older hook, or the page has gone
+    }
+    page.rests();
     if replace {
         // select what the field holds (⌘A), so the text replaces it
         page.press(|| {
             h.key(crate::input::KEY_COMMAND, true)?;
-            h.key(4, true)?;
-            std::thread::sleep(Duration::from_millis(40));
-            h.key(4, false)?;
+            h.press(4, Duration::from_millis(40))?;
             h.key(crate::input::KEY_COMMAND, false)
         })?;
     }
@@ -951,28 +1010,51 @@ fn field_named(dev: &Device, text: &str) -> Result<(f64, f64, String, String, Op
 }
 
 /// Sends `req` to the hook in the app in front and returns its answer; None when no app is in front (the home screen,
-/// the lock screen) or it does not take the request within 3 s. One it took is waited for: the first field of an app
-/// that gets the focus brings up the keyboard, which can take longer, and what is typed after giving up on it would be
-/// typed twice.
+/// the lock screen) or it does not take the request (`App::ask`).
 fn ask_front_app(dev: &Device, req: &str) -> Result<Option<String>> {
-    springboard(dev, "front")?;
-    let answers = Answers::open(dev)?;
-    let dir = answers.dir();
-    let Some(pid) = answers.front()? else {
-        return Ok(None);
-    };
-    let Some(&linux) = phone::processes(dev, |inner, _| inner == pid)?.first() else {
-        return Ok(None);
-    };
-    let (cmd, answer) = (format!("cmd-{pid}.txt"), format!("answer-{pid}.txt"));
-    let _ = std::fs::remove_file(dir.join(&answer));
-    std::fs::write(dir.join(&cmd), req)?;
-    if phone::ask_hook(dir, linux, pid).is_err() {
-        return Ok(None);
+    App::in_front(dev)?.map_or(Ok(None), |app| app.ask(req))
+}
+
+/// An app that was in front.
+struct App {
+    answers: Answers,
+    /// its number in the phone, and to Linux
+    pid: u32,
+    linux: u32,
+}
+
+impl App {
+    fn in_front(dev: &Device) -> Result<Option<Self>> {
+        springboard(dev, "front")?;
+        let answers = Answers::open(dev)?;
+        let Some(pid) = answers.front()? else {
+            return Ok(None);
+        };
+        let linux = phone::processes(dev, |inner, _| inner == pid)?
+            .first()
+            .copied();
+        Ok(linux.map(|linux| Self {
+            answers,
+            pid,
+            linux,
+        }))
     }
-    let times = (Duration::from_secs(3), Duration::from_secs(20));
-    let alive = || Path::new(&format!("/proc/{linux}")).exists();
-    answers.reply(&cmd, &answer, times, alive)
+
+    /// Sends `req` to its hook and returns the answer; None when it does not take the request within 10 s. (An app that
+    /// brings up its first keyboard takes nothing for seconds.) One it took is waited for: what is typed after giving up
+    /// on it would be typed twice.
+    fn ask(&self, req: &str) -> Result<Option<String>> {
+        let (dir, pid, linux) = (self.answers.dir(), self.pid, self.linux);
+        let (cmd, answer) = (format!("cmd-{pid}.txt"), format!("answer-{pid}.txt"));
+        let _ = std::fs::remove_file(dir.join(&answer));
+        std::fs::write(dir.join(&cmd), req)?;
+        if phone::ask_hook(dir, linux, pid).is_err() {
+            return Ok(None);
+        }
+        let times = (Duration::from_secs(10), Duration::from_secs(20));
+        let alive = || Path::new(&format!("/proc/{linux}")).exists();
+        self.answers.reply(&cmd, &answer, times, alive)
+    }
 }
 
 pub fn press(dev: &Device, button: &str, ms: u64) -> Result<String> {
@@ -1057,9 +1139,7 @@ pub fn key(dev: &Device, name: &str, action: KeyAction) -> Result<String> {
             format!("{name} up")
         }
         KeyAction::Press(ms) => {
-            h.key(usage, true)?;
-            std::thread::sleep(Duration::from_millis(ms.clamp(20, 30_000)));
-            h.key(usage, false)?;
+            h.press(usage, Duration::from_millis(ms.clamp(20, 30_000)))?;
             format!("pressed {name}")
         }
     };
@@ -2332,7 +2412,7 @@ pub fn record(dev: &Device, out: &Path, secs: f64, fps: u32) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        TestRun, TypeStep, drag_progress, is_unknown_command, last_alone, launch_request,
+        TestRun, TypeStep, drag_progress, filled, is_unknown_command, last_alone, launch_request,
         on_screen, parse_lat_lon, rotate, scroll_segment, shows_something, test_args, type_steps,
         upright_bounds, upright_to_panel, validate_key_text, validate_pinch, validate_privacy,
         validate_push_payload,
@@ -2429,6 +2509,19 @@ mod tests {
         assert_eq!(last_alone("x"), ("", "x"));
         assert_eq!(last_alone("\n"), ("", "\n"));
         assert_eq!(last_alone(""), ("", ""));
+    }
+
+    #[test]
+    fn what_a_field_left_of_the_text_is_typed_as_keys() {
+        let said = |bytes: &str| format!("UITextField 20.0 80.0 240.0 34.0{bytes}");
+        assert_eq!(filled(&said(" 4"), "wifi\n"), ("UITextField", "\n"));
+        assert_eq!(filled(&said(" 6"), "Grüß\nb"), ("UITextField", "\nb"));
+        assert_eq!(filled(&said(" 4"), "wifi"), ("UITextField", ""));
+        assert_eq!(filled(&said(" 0"), "\n"), ("UITextField", "\n"));
+        // an older hook, and what cannot be
+        assert_eq!(filled(&said(""), "wifi\n"), ("UITextField", ""));
+        assert_eq!(filled(&said(" 99"), "wifi\n"), ("UITextField", ""));
+        assert_eq!(filled(&said(" 3"), "Grüß"), ("UITextField", ""));
     }
 
     #[test]
