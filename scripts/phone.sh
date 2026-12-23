@@ -22,6 +22,7 @@
 #                             services Photos, Wallet and Watch need to open (assetsd, passd, financed,
 #                             nanoregistryd, accounts, media).
 #   AGENT_SIM_HOOKS=1         load agent-sim's hooks (hooks/prebuilt) into SpringBoard
+#   AGENT_SIM_SIRI_ASSETS=0   what iOS downloads for Siri by itself is left out (siri_assets below); =1 lets it come
 #   AGENT_SIM_KSM=1           share identical memory pages with other phones (KSM, when the kernel's is on)
 #   A64_BOOTWATCH=0           x86Sim's boot watchdog off: it restarts a phone with no frame 180 s into its boot,
 #                             through x86Sim's MCP server and so outside this unit, which a first boot on a slower
@@ -188,6 +189,35 @@ ensure_penv() {
 	echo "* X86SIM_A64_DYLD_INSERT_LIBRARIES=${base:+$base:}$h/libagentsim-ax.dylib" >>"$PENV"
 	# AGENT_SIM_SB_EXTRA: more libraries (Darling paths, ':'-separated) and settings for SpringBoard, for debugging
 	echo "SpringBoard X86SIM_A64_DYLD_INSERT_LIBRARIES=${base:+$base:}$h/libagentsim-ax.dylib:$h/libagentsim-springboard.dylib${AGENT_SIM_SB_EXTRA:+:$AGENT_SIM_SB_EXTRA}$log" >>"$PENV"
+}
+
+# What Siri and Spotlight's sentence parser know about language is not in the iOS runtime. iOS downloads it while a
+# phone boots for the first time, about 400 MB and 870 on disk, and every copy of the phone carries it too. Siri does
+# not open here (docs/KNOWN_ISSUES.md), and Spotlight finds the same without it. iOS's asset daemon reads the server
+# for one kind of asset from its preferences, so these kinds get one where nobody answers; all others come as before.
+siri_assets() {
+	python3 -I - "$DIR/data/Library/Preferences/com.apple.MobileAsset.plist" "${AGENT_SIM_SIRI_ASSETS:-0}" <<'PY' ||
+import os, plistlib, sys
+path, wanted = sys.argv[1], sys.argv[2] == "1"
+nobody = "http://127.0.0.1:9/"
+try:
+    with open(path, "rb") as f:
+        old = plistlib.load(f)
+except FileNotFoundError:
+    old = {}
+new = {k: v for k, v in old.items() if v != nobody}
+if not wanted:
+    for kind in ("Siri.Understanding", "Siri.UnderstandingASRHammer",
+                 "SearchQueryUnderstanding", "SearchQueryUnderstandingOverrides"):
+        new.setdefault("PallasUrlOverrideV2-com.apple.MobileAsset.UAF." + kind, nobody)
+if new != old:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    os.umask(0o077)  # as iOS writes it
+    with open(path + ".new", "wb") as f:
+        plistlib.dump(new, f, fmt=plistlib.FMT_BINARY)
+    os.replace(path + ".new", path)
+PY
+		echo "phone.sh: $DEVICE: could not write the asset daemon's preferences; iOS will download Siri's data" >&2
 }
 
 # Darling's prefix (the container's root overlay, a cache) is made for one of x86Sim's two modes: one from the
@@ -411,6 +441,7 @@ start)
 		echo "phone.sh: the pre-translated iOS code is missing, so apps run slower; \`agent-sim setup\` builds it again" >&2
 	fi
 	ensure_penv
+	siri_assets
 	mkdir -p "$RINGS"
 	# a ring left from the last boot would look like a home screen already drawn
 	rm -f "$RING" "$RING".* "$DIR/data/framebuffer.bgra"
