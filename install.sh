@@ -4,7 +4,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/Developing-Gamer/agent-sim/main/install.sh | bash
 #
 # Puts the agent-sim command in ~/.local/bin and its scripts and hooks in ~/.local/share/agent-sim/src. Then run
-# `agent-sim setup` once (x86Sim, Apple's iOS runtime, a first phone; 6 to 10 minutes on 8 CPUs with a fast network),
+# `agent-sim setup` once (x86Sim, Apple's iOS runtime, a first phone; 4 to 10 minutes on 8 CPUs with a fast network),
 # or set AGENT_SIM_SETUP=1 to run it now.
 #
 # Environment: AGENT_SIM_VERSION (a release tag, default the latest), AGENT_SIM_HOME, AGENT_SIM_BIN,
@@ -51,6 +51,9 @@ ln -sf "$HOME_DIR/src/bin/agent-sim" "$BIN/agent-sim"
 case ":$PATH:" in *":$BIN:"*) ;; *) say "Add $BIN to your PATH: export PATH=\"$BIN:\$PATH\"" ;; esac
 if [ "${AGENT_SIM_SETUP:-0}" = 1 ]; then
 	"$BIN/agent-sim" setup
+elif compgen -G "$HOME_DIR/x86sim-*/AppRun" >/dev/null; then # an update
+	say "Next: agent-sim setup     (again: it brings this version's fixes to x86Sim, and keeps your phones)"
+	say "Then: agent-sim up"
 else
 	say "Next: agent-sim setup     (once: x86Sim, Apple's iOS runtime and a first phone)"
 	say "Then: agent-sim up && agent-sim snapshot"

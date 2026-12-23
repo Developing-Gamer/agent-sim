@@ -36,10 +36,12 @@ On an x86-64 Linux machine with Ubuntu 24.04 (8+ CPUs, 16 GB of memory, 40 GB of
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Developing-Gamer/agent-sim/main/install.sh | bash
-agent-sim setup      # once, 6 to 10 minutes: x86Sim, Apple's iOS runtime (8 GB, from Apple), a first phone
+agent-sim setup      # once, 4 to 10 minutes: x86Sim, Apple's iOS runtime (8 GB, from Apple), a first phone
 agent-sim up         # boot it: 12-30 s, depending on the CPU
 agent-sim snapshot
 ```
+
+To update, run the first three commands again: setup brings the new version's fixes to x86Sim and keeps your phones.
 
 From a checkout instead: `cargo build --release`, then `scripts/setup-vm.sh` and `target/release/agent-sim`. Install
 `nasm` first: without it the browser stream's encoder is built without its assembly and takes twice the time.

@@ -7,14 +7,14 @@ latency, CPU at rest and memory. It uses x86Sim's own `tests/perf.py` for the me
 Unless a section says otherwise, the numbers are of x86Sim 0.5.2, the iOS 27.2 runtime (24B8117) and 8 vCPU / 16 GB
 cloud VMs without a GPU, Ubuntu 24.04.
 
-## 0.3.1 and now, on one machine
+## 0.3.1 and 0.4.0, on one machine
 
-The same commands on a Boat `large` (AMD Ryzen 9 9950X, 8 vCPU / 16 GB, Ubuntu 24.04) with agent-sim 0.3.1 and with what
-came since (the "Unreleased" part of the [changelog](../CHANGELOG.md)), both on x86Sim 0.8.1. 0.3.1 no longer sets up a
-new machine (#71), so it had that repaired. Times are medians. Boots, launches and scrolling were measured in turns, a
-few minutes apart, because other guests of the host slow a phone down by up to a half.
+The same commands on a Boat `large` (AMD Ryzen 9 9950X, 8 vCPU / 16 GB, Ubuntu 24.04) with agent-sim 0.3.1 and with 0.4.0
+shortly before its release, both on x86Sim 0.8.1. 0.3.1 no longer sets up a new machine (#71), so it had that repaired.
+Times are medians. Boots, launches and scrolling were measured in turns, a few minutes apart, because other guests of the
+host slow a phone down by up to a half.
 
-| | 0.3.1 | Now |
+| | 0.3.1 | 0.4.0 |
 |---|---|---|
 | `scripts/setup-vm.sh` on a new machine | 762 s | 417 s |
 | First boot of a new phone, part of it | 335 s | 165 s |
@@ -31,7 +31,7 @@ few minutes apart, because other guests of the host slow a phone down by up to a
 How long a command takes, as a process of its own and as a call to `agent-sim mcp`, whose answer to an action is the
 screen once it is still (`bench/latency`):
 
-| Command | 0.3.1 | Now | MCP tool | 0.3.1 | Now |
+| Command | 0.3.1 | 0.4.0 | MCP tool | 0.3.1 | 0.4.0 |
 |---|---|---|---|---|---|
 | `snapshot` | 287 ms | 14 ms | `snapshot` | 289 ms | 17 ms |
 | `screenshot`, JPEG | 168 ms | 10 ms | `screenshot` | 166 ms | 7 ms |
@@ -47,7 +47,7 @@ A snapshot of a long web page takes 88 ms instead of 1136, and with a build besi
 Whole tasks as an agent does them over MCP, nine times each, three after each of three boots (`bench/latency --flows`).
 0.3.1 did not get to the end of some, because a tap or the typed text never reached the app; its times are of the others:
 
-| Task | 0.3.1 | Now |
+| Task | 0.3.1 | 0.4.0 |
 |---|---|---|
 | Settings: search, open a page, change a switch, go back | 16.8 s, 3 of 9 failed | 12.2 s |
 | Safari: open a page, fill in a form, send it | 18.9 s | 6.2 s |
