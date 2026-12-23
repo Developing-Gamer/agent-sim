@@ -40,6 +40,11 @@ pub fn cache_dir() -> Result<PathBuf> {
     Ok(PathBuf::from(home).join(".cache/x86sim"))
 }
 
+/// The phone's share of the CPU when others want it too (cgroup v2's cpu.weight, where a build has 100): while it is
+/// used, and while nobody uses it but something in it is at work.
+pub const USED: u32 = 100;
+pub const UNUSED: u32 = 10;
+
 /// This process's user: the owner of /proc/self (Linux only; elsewhere no phone runs under systemd).
 fn uid() -> u32 {
     std::fs::metadata("/proc/self").map_or(u32::MAX, |m| std::os::unix::fs::MetadataExt::uid(&m))
@@ -111,10 +116,19 @@ impl Device {
         )
     }
 
+    /// Gives the phone this share of the CPU (`USED`, `UNUSED`).
+    pub fn weigh(&self, share: u32) {
+        let file = self.cgroup().join("cpu.weight");
+        if std::fs::read_to_string(&file).is_ok_and(|w| w.trim() != share.to_string()) {
+            let _ = std::fs::write(file, share.to_string());
+        }
+    }
+
     /// Wakes the phone if it is paused, and keeps it awake until the result is dropped.
     pub fn hold(&self) -> Lease {
         // the lease first: once it is taken nobody pauses the phone, and a pause made just before is seen here
         let mut lease = Lease::take(&self.lease_file());
+        self.weigh(USED);
         // every process is runnable when the write returns; what a command sends meanwhile waits in their queues
         if std::fs::read_to_string(self.cgroup().join("cgroup.freeze"))
             .is_ok_and(|v| v.trim() == "1")

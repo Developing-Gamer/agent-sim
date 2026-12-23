@@ -6,6 +6,9 @@
 //! agent-sim command wakes it first (`Device::find`), which takes a few milliseconds; for what reaches the phone
 //! another way it is woken from here, within a second.
 //!
+//! An app at work keeps its phone awake. Once nobody has used such a phone for 15 s it gets a tenth of the CPU share a
+//! build beside it has (cgroup v2's cpu.weight), and with the next command its full share again.
+//!
 //! The watchdog (AGENT_SIM_WATCH=0: none) has phone.sh bring the phone back when, after the boot, backboardd stops
 //! serving the touch socket: a phone whose Darling server died (patches/x86sim/0004 fixes the cause measured with eight
 //! phones), or whose backboardd died and was not started again, drew no new frame and took no touch until someone
@@ -18,7 +21,7 @@
 //! is well, and never touches the phone: a probe connection would start and end a client thread in backboardd every
 //! few seconds.
 
-use crate::device::{Device, Lease};
+use crate::device::{Device, Lease, UNUSED, USED};
 use crate::idle::{Door, Idle};
 use crate::phone;
 use anyhow::{Context, Result};
@@ -36,6 +39,9 @@ const OFTEN: Duration = Duration::from_secs(30);
 /// notes what the boot read, for the next one, and checks its translated image), which would otherwise be left for
 /// the moment somebody uses the phone.
 const SETTLE: Duration = Duration::from_secs(120);
+
+/// A phone nobody has used for this long, but which something in it keeps awake, gets only what is left of the CPU.
+const YIELD: Duration = Duration::from_secs(15);
 
 /// What one check saw.
 #[derive(Debug, Clone, Copy)]
@@ -255,8 +261,9 @@ pub fn run(name: &str) -> Result<()> {
     let every = secs("AGENT_SIM_WATCH_SECS", 5).max(Duration::from_secs(1));
     let springboard_limit = secs("AGENT_SIM_WATCH_SPRINGBOARD_SECS", 60);
     let heals = std::env::var("AGENT_SIM_WATCH").map_or(true, |v| v != "0");
-    let mut after = secs("AGENT_SIM_PAUSE_AFTER", 60);
+    let after = secs("AGENT_SIM_PAUSE_AFTER", 60);
     let mut idle = Idle::new(&dev, after);
+    let mut rests = true;
     let mut phone = Phone {
         cgroup: dev.cgroup(),
         dev: dev.clone(),
@@ -283,14 +290,14 @@ pub fn run(name: &str) -> Result<()> {
             idle.hold_off(SETTLE);
             continue;
         }
-        if after.is_zero() || !(watchdog.booted || seen.paused) {
+        if !rests || !(watchdog.booted || seen.paused) {
             continue;
         }
-        if let Err(e) = rest(&dev, seen.paused, &mut idle, &mut nap) {
+        if let Err(e) = rest(&dev, seen.paused, !after.is_zero(), &mut idle, &mut nap) {
             // what cannot be told idle is not paused; a phone that was stopped is noticed by the next check
             if dev.cgroup().exists() {
                 println!("{name}: no longer paused when idle: {e:#}");
-                after = Duration::ZERO;
+                rests = false;
             }
             if nap.take().is_some() {
                 let _ = dev.freeze(false);
@@ -299,15 +306,20 @@ pub fn run(name: &str) -> Result<()> {
     }
 }
 
-/// Pauses the running phone if nobody uses it, or wakes the paused one if something came for it. `nap` is what waited
-/// at its sockets when it was paused, and since when it is.
+/// Pauses the running phone if nobody uses it (`pauses`: it may be), or wakes the paused one if something came for it.
+/// `nap` is what waited at its sockets when it was paused, and since when it is.
 fn rest(
     dev: &Device,
     paused: bool,
+    pauses: bool,
     idle: &mut Idle,
     nap: &mut Option<(Door, Instant)>,
 ) -> Result<()> {
     let name = dev.name();
+    if paused && !pauses {
+        // by hand (`phone.sh freeze`)
+        return Ok(());
+    }
     if paused {
         // (paused by the pool: no door yet)
         let (door, since) = match nap {
@@ -333,7 +345,11 @@ fn rest(
         );
         idle.restart(Duration::MAX);
     }
-    if idle.check()? {
+    let idles = idle.check()?;
+    // (each time: a command may have asked for its share just before it was taken away here)
+    let unused = idle.unused() >= YIELD;
+    dev.weigh(if unused { UNUSED } else { USED });
+    if idles && pauses {
         *nap = pause(dev, idle)?.map(|door| (door, Instant::now()));
         match nap {
             Some(_) => println!("{name}: paused, nobody uses it"),

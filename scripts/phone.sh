@@ -37,7 +37,8 @@
 #                             processes (`freeze` below), so it uses no CPU, and any agent-sim command wakes it in a few
 #                             milliseconds. A command at work, a touch, a viewer, a test run, an app that computes, loads
 #                             or plays audio all count as use (crates/agent-sim/src/idle.rs). Clocks go on meanwhile, as
-#                             on a locked phone: timers that ran out fire when it wakes. =0 never pauses it
+#                             on a locked phone: timers that ran out fire when it wakes. =0 never pauses it. A phone
+#                             that an app at work keeps awake gets a tenth of a build's CPU share while nobody uses it
 #   AGENT_SIM_WATCH=1         a watchdog beside the phone (`agent-sim watch`) restarts backboardd, or the phone, when
 #                             the touch socket stops being served after the boot; =0 leaves a stopped phone as it is
 #   AGENT_SIM_HOST_MEMORY=1   let the phone swap to compressed RAM (zram, which scripts/setup-vm.sh sets up): some cloud
@@ -545,7 +546,9 @@ start)
 	# SECS: how long x86Sim's boot script waits before it reports on the boot and ends. It is the unit's main process, and
 	# systemd ends the rest of a unit with that: at 7200, every phone went down two hours after its start. Ten years
 	# (the script adds to the number, so it cannot be "infinity").
-	systemd-run --user --quiet --unit="$UNIT" --collect --property=UMask=0022 "${passthrough[@]}" \
+	# CPUWeight: with one, the phone and a build beside it (another user service) share the CPUs as two, and not thread
+	# by thread; `agent-sim watch` lowers it while nobody uses the phone
+	systemd-run --user --quiet --unit="$UNIT" --collect --property=UMask=0022 --property=CPUWeight=100 "${passthrough[@]}" \
 		--setenv=SIMFB_RING="/Volumes/SystemRoot$RING" \
 		--setenv=LP_NUM_THREADS="${LP_NUM_THREADS:-$(n=$(($(nproc) - 2)); echo $((n < 2 ? 2 : n > 6 ? 6 : n)))}" \
 		--setenv=A64_JOBS="${A64_JOBS:-slim}" \
