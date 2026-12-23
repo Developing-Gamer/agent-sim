@@ -40,15 +40,18 @@ pub enum Kind {
     Load,
     /// Text for a field, which stays where it is
     Text,
+    /// An app that runs already brought to the front
+    Return,
 }
 
 impl Kind {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Touch,
         Self::Typing,
         Self::Button,
         Self::Load,
         Self::Text,
+        Self::Return,
     ];
 
     fn settle(self) -> Settle {
@@ -56,6 +59,7 @@ impl Kind {
             Self::Touch | Self::Typing | Self::Text => Settle::ACTION,
             Self::Button => Settle::BUTTON,
             Self::Load => Settle::LOAD,
+            Self::Return => Settle::RETURN,
         }
     }
 }
@@ -90,6 +94,13 @@ impl Action<'_> {
             std::fs::write(&new, last.to_bytes())?;
             Ok(std::fs::rename(new, f)?)
         });
+    }
+
+    /// The same, and waits here and now for what the phone does: for a command that is only done once that is over.
+    pub fn settle(self, kind: Kind) -> Option<Settled> {
+        let dev = self.dev;
+        self.done(kind);
+        settle(dev)
     }
 }
 

@@ -83,6 +83,19 @@ fn candidates(dev: &Device) -> Result<Vec<u32>> {
         .collect())
 }
 
+/// The pid inside the phone of a Linux process: the last of its `NSpid:` line (the Linux pid, then the pid in
+/// Darling's namespace).
+fn inner_pid(pid: u32) -> Option<u32> {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()?
+        .lines()
+        .find_map(|l| l.strip_prefix("NSpid:"))?
+        .split_whitespace()
+        .last()?
+        .parse()
+        .ok()
+}
+
 /// Like processes, with each one's Darling pid: (Linux pid, Darling pid).
 pub fn process_ids(dev: &Device, pick: impl Fn(u32, &str) -> bool) -> Result<Vec<(u32, u32)>> {
     let name = device_name(dev)?;
@@ -90,16 +103,7 @@ pub fn process_ids(dev: &Device, pick: impl Fn(u32, &str) -> bool) -> Result<Vec
     let mut out = Vec::new();
     for pid in candidates(dev)? {
         let base = PathBuf::from(format!("/proc/{pid}"));
-        let Ok(status) = std::fs::read_to_string(base.join("status")) else {
-            continue;
-        };
-        // NSpid: the Linux pid, then the pid inside Darling's namespace
-        let Some(inner) = status
-            .lines()
-            .find_map(|l| l.strip_prefix("NSpid:"))
-            .and_then(|l| l.split_whitespace().last())
-            .and_then(|s| s.parse::<u32>().ok())
-        else {
+        let Some(inner) = inner_pid(pid) else {
             continue;
         };
         let Ok(cmdline) = std::fs::read(base.join("cmdline")) else {
@@ -119,6 +123,38 @@ pub fn process_ids(dev: &Device, pick: impl Fn(u32, &str) -> bool) -> Result<Vec
         }
     }
     Ok(out)
+}
+
+/// The processes of the app `bundle`, as process_ids gives them: one, or none when it does not run (two for a moment, when
+/// it starts again while the last one is still ending). launchd calls an app's job `UIKitApplication:<bundle id>[..]` and
+/// tells each process its job's name, from before the app itself is loaded.
+pub fn app_processes(dev: &Device, bundle: &str) -> Vec<(u32, u32)> {
+    let (Ok(name), Ok(pids)) = (device_name(dev), candidates(dev)) else {
+        return Vec::new();
+    };
+    let phone = format!("SIMULATOR_DEVICE_NAME={name}");
+    let job = format!("XPC_SERVICE_NAME=UIKitApplication:{bundle}[");
+    let is_app = |pid: &u32| {
+        let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
+        let has = |what: &dyn Fn(&[u8]) -> bool| environ.split(|b| *b == 0).any(what);
+        has(&|v| v.starts_with(job.as_bytes())) && has(&|v| v == phone.as_bytes())
+    };
+    let ids = |pid: u32| Some((pid, inner_pid(pid)?));
+    pids.into_iter().filter(is_app).filter_map(ids).collect()
+}
+
+pub fn app_process(dev: &Device, bundle: &str) -> Option<(u32, u32)> {
+    app_processes(dev, bundle).first().copied()
+}
+
+/// Whether a Linux process still runs (one that ended and was not reaped yet does not).
+pub fn runs(pid: u32) -> bool {
+    // "pid (name) state ...": the name can hold spaces and parentheses
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
+        s.rsplit(") ")
+            .next()
+            .is_some_and(|rest| !rest.starts_with(['Z', 'X']))
+    })
 }
 
 /// How long to sleep before looking again for an answer that has not come after `waited`: most come within
@@ -662,6 +698,48 @@ mod tests {
             std::fs::write(d.join("AppRun"), "").unwrap();
         }
         home
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_apps_process_is_found_by_its_job_until_it_ends() {
+        let name = format!("apps{}", std::process::id());
+        let dir = std::env::temp_dir().join(format!("device-a64-{name}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("sim.env"),
+            format!("SIMULATOR_DEVICE_NAME={name}\n"),
+        )
+        .unwrap();
+        let dev = Device::unused(dir.clone());
+        let start = |service: &str| {
+            Command::new("sleep")
+                .arg("30")
+                .env("SIMULATOR_DEVICE_NAME", &name)
+                .env("XPC_SERVICE_NAME", service)
+                .spawn()
+                .unwrap()
+        };
+        let mut app = start("UIKitApplication:com.example.app[a1b2][rb-legacy]");
+        let mut other = start("UIKitApplication:com.example.app.extra[a1b3][rb-legacy]");
+        let mut daemon = start("com.example.app");
+        let found = app_processes(&dev, "com.example.app");
+        assert_eq!(found, [(app.id(), app.id())]);
+        assert_eq!(app_process(&dev, "com.example"), None);
+        assert!(runs(app.id()));
+        app.kill().unwrap();
+        // it stays in the list of processes until its parent has asked how it ended
+        let start = Instant::now();
+        while runs(app.id()) && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!runs(app.id()) && Path::new(&format!("/proc/{}", app.id())).exists());
+        assert_eq!(app_process(&dev, "com.example.app"), None);
+        for p in [&mut app, &mut other, &mut daemon] {
+            let _ = p.kill();
+            p.wait().unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

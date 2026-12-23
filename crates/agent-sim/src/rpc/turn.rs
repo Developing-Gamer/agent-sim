@@ -251,18 +251,13 @@ impl Turn<'_> {
         found.map_or(bundle, |a| &a.name).to_string()
     }
 
-    /// The app's first screen: once it is in front and answers. Without an app, where a link led: to another app, or to
-    /// another screen of the one that was in front.
+    /// The app's first screen: once it is in front and answers. Without an app, where a link led: whatever took it is up
+    /// by now.
     pub fn first_screen(&mut self, app: Option<&str>) -> Result<Value, Fail> {
-        let was = self.state.shown.clone();
-        let moved = self.phones.rest(self.phone).is_some_and(|s| s.changed);
         let start = Instant::now();
         loop {
             let s = self.glance()?;
-            let right = match app {
-                Some(a) => s.app.as_deref() == Some(a),
-                None => moved || s.app != was || start.elapsed() > PATIENCE,
-            };
+            let right = app.is_none_or(|a| s.app.as_deref() == Some(a));
             let there = right && !s.app_not_answering && !s.elements.is_empty();
             // one that was just launched comes to the front by itself, and then does not answer at first
             let most = match right {
