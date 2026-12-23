@@ -49,6 +49,7 @@ def main():
     env = dict(os.environ, XDG_RUNTIME_DIR=f"/run/user/{uid}", X86SIM_DEVICE=f"{data}/var/device-a64-{a.device}",
                SIMFB_RING_LINUX=ring)
     x = lambda *args, **kw: run([x86sim, "x86sim", *args], env, data, **kw)  # noqa: E731
+    a.out = os.path.abspath(a.out)  # x86sim runs in another directory
     os.makedirs(a.out, exist_ok=True)
 
     code, out = x("listapps", "--json")

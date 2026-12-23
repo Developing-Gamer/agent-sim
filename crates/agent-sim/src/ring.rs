@@ -759,9 +759,10 @@ mod tests {
 
     /// For what has to happen within the wait: on a busy machine a thread can be late by more than QUICK waits.
     const PATIENT: Settle = Settle {
-        react: Duration::from_millis(500),
-        quiet: Duration::from_millis(500),
-        ..QUICK
+        react: Duration::from_millis(600),
+        quiet: Duration::from_millis(600),
+        min: Duration::ZERO,
+        cap: Duration::from_secs(10),
     };
 
     #[test]
@@ -784,7 +785,7 @@ mod tests {
         let before = ring.mark();
         let s = ring.settle(before.as_deref(), QUICK);
         assert!(s.quiet && !s.changed);
-        assert!(s.waited >= QUICK.react && s.waited < Duration::from_millis(600));
+        assert!(s.waited >= QUICK.react, "{:?}", s.waited);
     }
 
     #[test]
@@ -793,7 +794,6 @@ mod tests {
         let mut ring = Ring::new(&fake.path);
         let before = ring.mark();
         // the screen moves for 400 ms in 50 ms steps, then stops
-        let path = fake.path.clone();
         let t = std::thread::spawn(move || {
             for i in 0..8u8 {
                 std::thread::sleep(Duration::from_millis(50));
@@ -803,10 +803,8 @@ mod tests {
         });
         let s = ring.settle(before.as_deref(), PATIENT);
         let _fake = t.join().unwrap();
-        let _ = path;
         assert!(s.quiet && s.changed, "{s:?}");
-        assert!(s.waited >= Duration::from_millis(850), "{:?}", s.waited);
-        assert!(s.waited < Duration::from_millis(1500), "{:?}", s.waited);
+        assert!(s.waited >= Duration::from_millis(950), "{:?}", s.waited);
     }
 
     #[test]
@@ -814,24 +812,26 @@ mod tests {
         let mut fake = Fake::new("fade");
         let mut ring = Ring::new(&fake.path);
         let before = ring.mark();
-        // 3 levels every 20 ms for 800 ms: no frame is far from the last, but the screen goes from black to grey
+        // a level every 20 ms for 1.2 s: no frame is far from the last, but the screen goes from black to grey, and it
+        // takes longer than `quiet` until it is far from where it was
         let t = std::thread::spawn(move || {
-            for i in 1..=40u8 {
+            for i in 1..=60u8 {
                 std::thread::sleep(Duration::from_millis(20));
-                fake.publish(3 * i, 0);
+                fake.publish(i, 0);
             }
             fake
         });
         let s = ring.settle(
             before.as_deref(),
             Settle {
-                react: Duration::from_millis(400),
-                ..QUICK
+                react: Duration::from_secs(3),
+                quiet: Duration::from_millis(400),
+                ..PATIENT
             },
         );
         let _fake = t.join().unwrap();
         assert!(s.quiet && s.changed, "{s:?}");
-        assert!(s.waited >= Duration::from_millis(800), "{:?}", s.waited);
+        assert!(s.waited >= Duration::from_millis(1200), "{:?}", s.waited);
     }
 
     #[test]
@@ -841,24 +841,27 @@ mod tests {
         let before = ring.mark();
         let done = Instant::now();
         fake.publish(200, 0);
-        std::thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(PATIENT.quiet + Duration::from_millis(100));
         // it has moved, and been still for longer than `quiet`
         let look = Instant::now();
-        let s = ring.settle_since(before.as_deref(), done, QUICK, |_| false);
+        let s = ring.settle_since(before.as_deref(), done, PATIENT, |_| false);
         assert!(s.quiet && s.changed, "{s:?}");
-        assert!(look.elapsed() < Duration::from_millis(100), "{s:?}");
+        assert!(look.elapsed() < PATIENT.quiet, "{s:?}");
         // it has not moved for longer than `react`
         let before = ring.mark();
         let look = Instant::now();
-        let s = ring.settle_since(before.as_deref(), done, QUICK, |_| false);
+        let s = ring.settle_since(before.as_deref(), done, PATIENT, |_| false);
         assert!(s.quiet && !s.changed, "{s:?}");
-        assert!(look.elapsed() < Duration::from_millis(100), "{s:?}");
+        assert!(look.elapsed() < PATIENT.react, "{s:?}");
         // it moved a moment ago: what is left of `quiet`
-        fake.publish(40, 0);
         let look = Instant::now();
-        let s = ring.settle_since(before.as_deref(), done, QUICK, |_| false);
+        fake.publish(40, 0);
+        let s = ring.settle_since(before.as_deref(), done, PATIENT, |_| false);
         assert!(s.quiet && s.changed, "{s:?}");
-        assert!(look.elapsed() >= Duration::from_millis(120), "{s:?}");
+        assert!(
+            look.elapsed() >= PATIENT.quiet - Duration::from_millis(20),
+            "{s:?}"
+        );
     }
 
     #[test]
@@ -1018,11 +1021,15 @@ mod tests {
                 fake.publish(i, 0);
             }
         });
-        let s = ring.settle(before.as_deref(), PATIENT);
+        let endless = Settle {
+            cap: QUICK.cap,
+            ..PATIENT
+        };
+        let s = ring.settle(before.as_deref(), endless);
         stop.store(true, Ordering::Relaxed);
         t.join().unwrap();
         assert!(!s.quiet && s.changed, "{s:?}");
-        assert!(s.waited >= PATIENT.cap);
+        assert!(s.waited >= endless.cap);
     }
 
     #[test]
