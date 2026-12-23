@@ -4,8 +4,8 @@
 #   curl -fsSL https://raw.githubusercontent.com/Developing-Gamer/agent-sim/main/install.sh | bash
 #
 # Puts the agent-sim command in ~/.local/bin and its scripts and hooks in ~/.local/share/agent-sim/src. Then run
-# `agent-sim setup` once (x86Sim, Apple's iOS runtime, a first phone; about half an hour), or set
-# AGENT_SIM_SETUP=1 to run it now.
+# `agent-sim setup` once (x86Sim, Apple's iOS runtime, a first phone; 6 to 10 minutes on 8 CPUs with a fast network),
+# or set AGENT_SIM_SETUP=1 to run it now.
 #
 # Environment: AGENT_SIM_VERSION (a release tag, default the latest), AGENT_SIM_HOME, AGENT_SIM_BIN,
 # AGENT_SIM_TARBALL (a local release tarball instead of downloading one).

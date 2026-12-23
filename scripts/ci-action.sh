@@ -59,7 +59,7 @@ cache-paths)
 prepare)
 	# setup-vm.sh is re-runnable: with a restored cache it installs packages and Darling and finds the rest done
 	DEVICE=base-pool X86SIM_VERSION=$X86SIM_VERSION RUNTIME_BUILD=$RUNTIME_BUILD FIDELITY=$FIDELITY \
-		"$HERE/setup-vm.sh"
+		AGENT_SIM_EXE=$BIN/agent-sim "$HERE/setup-vm.sh"
 	;;
 boot)
 	n=${2:?usage: ci-action.sh boot N}

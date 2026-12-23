@@ -14,6 +14,7 @@ mod mac;
 mod mcp;
 mod phone;
 mod ring;
+mod runtime;
 mod serve;
 mod shard;
 mod testenv;
@@ -449,6 +450,14 @@ enum Command {
     /// The watchdog beside a phone (scripts/phone.sh starts it).
     #[command(hide = true)]
     Watch,
+    /// Download an iOS simulator runtime from Apple and unpack it (scripts/setup-vm.sh runs this).
+    #[command(hide = true)]
+    RuntimeFetch {
+        /// The runtime's build, e.g. 24B8117.
+        build: String,
+        /// The directory runtimes are kept in, each in one of its own.
+        runtimes: PathBuf,
+    },
     /// Time the streaming path on synthetic frames (for tuning).
     #[command(hide = true)]
     EncodeBench {
@@ -843,6 +852,10 @@ fn main() -> Result<()> {
                 Some(text) => say(cmd::wait(&dev()?, &text, timeout, gone)),
                 None => say(cmd::wait_still(&dev()?, timeout)),
             }
+        }
+        Command::RuntimeFetch { build, runtimes } => {
+            println!("{}", runtime::fetch(&build, &runtimes)?.display());
+            Ok(())
         }
         Command::EncodeBench {
             width,

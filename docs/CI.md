@@ -32,7 +32,7 @@ FLAKY  AppUITests/FeedTests/testRefresh: failed 1 time, then passed
 |---|---|
 | CPU | x86-64; 4 vCPUs for one phone, 8 for three (docs/BENCHMARKS.md) |
 | Memory | about 2.5 GB a phone (three take 6.8 GB with KSM), plus what the runner uses |
-| Disk | 45 GB free for the iOS runtime (about 27 GB unpacked) and its pre-translated code (5.6 GB), 1.5 GB a phone |
+| Disk | 32 GB free for setup, which leaves 28 GB: the iOS runtime (18 GB unpacked), its pre-translated code (6.4 GB), x86Sim and a phone; 1 to 1.5 GB for each further phone |
 | OS | Ubuntu 24.04 (glibc 2.39 or newer), a systemd user session (setup turns on lingering) |
 | Rights | sudo without a password, once, for packages, Darling's system install and KSM |
 | Not needed | KVM, nested virtualization, a GPU, a Mac |
@@ -100,8 +100,8 @@ restored), saves the cache before any phone boots, and boots `phones` phones as 
 | `device` | the first one; `AGENT_SIM_DEVICE` is set to it for later steps |
 | `cache-hit` | whether the runtime came from the cache |
 
-**The cache is large.** The runtime is about 27 GB unpacked; with x86Sim, the pre-translated code and the phone the
-two cache entries hold some 34 GB before compression. GitHub's default limit is 10 GB a repository, so on hosted
+**The cache is large.** The runtime is about 18 GB unpacked; with x86Sim, the pre-translated code and the phone the
+two cache entries hold some 25 GB before compression. GitHub's default limit is 10 GB a repository, so on hosted
 runners the cache needs a higher limit, or `cache: false` and a fresh download from Apple (8 GB) each run. On a
 self-hosted runner the files stay on the machine between jobs and setup finds them: use `cache: false` there.
 

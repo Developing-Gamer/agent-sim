@@ -470,7 +470,7 @@ pub fn refresh_penv(dev: &Device) {
 pub fn script(name: &str, args: &[&str], env: &[(&str, &str)]) -> Result<()> {
     let path = scripts()?.join(name);
     let mut cmd = Command::new(&path);
-    // phone.sh runs this same program as the phone's watchdog
+    // phone.sh runs this same program as the phone's watchdog, setup-vm.sh downloads the runtime with it
     if let Ok(exe) = std::env::current_exe() {
         cmd.env("AGENT_SIM_EXE", exe);
     }

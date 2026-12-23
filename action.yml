@@ -25,13 +25,13 @@ inputs:
     default: 24B8117
   cache:
     description: >
-      Keep the iOS runtime (about 27 GB unpacked), x86Sim, its pre-translated code and the prepared phone in the
+      Keep the iOS runtime (about 18 GB unpacked), x86Sim, its pre-translated code and the prepared phone in the
       Actions cache. Needs a repository cache limit above GitHub's default 10 GB; on a self-hosted runner the files
       stay on the machine and this can be false.
     default: "true"
   data-dir:
     description: >
-      Where x86Sim keeps the runtime and phones (X86SIM_DATA). The runtime needs 45 GB free: on GitHub's hosted
+      Where x86Sim keeps the runtime and phones (X86SIM_DATA). Setup needs 32 GB free: on GitHub's hosted
       runners /mnt has the room, the home directory does not.
     default: ""
 
