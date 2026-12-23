@@ -1,0 +1,40 @@
+darlingserver: hand a waiting thread its Mach message when it asks for it
+
+agent-sim's own change, under Darling's license (GPL-3.0-or-later).
+
+libdispatch gets its Mach messages through kevent, and each event source has one buffer for them in the program. While a
+thread of the program waited, the server put the next message into that buffer before the thread asked, which saves a
+request. x86Sim 0.8.1's library is not made for it:
+
+- When the program cancels the source at that moment, the event still comes, but its buffer is unmapped already.
+  backboardd died of this, and SpringBoard and every app with it. (x86Sim's issue #375.)
+- With two threads waiting on one event queue, it lets the server do so again before the first one has taken its event
+  out. The second message replaces the first: it is handled twice, and the first one never. (x86Sim's issue #765. Its
+  test tests/arm64/machdup fails within 50 messages. No program of a phone was seen to wait with two threads.)
+
+The server now ignores the library's request for this, so a thread asks for each message, under the library's lock. That
+is what the library does anyway when it cannot make the request. x86Sim has repaired its library instead
+(darling-libkqueue 2d73857, f0e1734, a41105d and 7eae233), which takes a build of Darling.
+
+diff --git a/src/kqchan.cpp b/src/kqchan.cpp
+index 4a712a7..c82b088 100644
+--- a/src/kqchan.cpp
++++ b/src/kqchan.cpp
+@@ -419,13 +419,10 @@ void DarlingServer::Kqchan::MachPort::_processMessages() {
+ 			} break;
+ 
+ 			case dserver_kqchan_msgnum_mach_port_arm: {
+-				if (msg->data().size() < sizeof(dserver_kqchan_call_mach_port_arm_t)) {
+-					throw std::invalid_argument("Message buffer was too small for dserver_kqchan_call_mach_port_arm");
+-				}
+-
+-				auto arm = reinterpret_cast<dserver_kqchan_call_mach_port_arm_t*>(callhdr);
+-
+-				_arm(arm->shared_state, arm->default_buffer, arm->default_buffer_size, arm->header.tid);
++				// agent-sim: not granted, so the client asks for each message (dserver_kqchan_msgnum_mach_port_read), as it does
++				// for a knote it could not arm. Armed, we put the message into the knote's one buffer while a thread waits.
++				// x86Sim 0.8.1's libkqueue arms the knote anew for the next waiter before that thread has read the message, so
++				// a second one replaced it; and it frees the buffer of a knote that is deleted meanwhile.
+ 			} break;
+ 
+ 			case dserver_kqchan_msgnum_mach_port_detach: {
