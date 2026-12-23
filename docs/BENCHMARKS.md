@@ -205,8 +205,8 @@ Things that matter more than any setting:
   blocks) instead of 1720 (10.7 million): with it, eight phones played at 14 to 17 fps on 7.6 cores. `x86sim aot
   update --force` with no phone running rebuilt it. Check `x86sim aot status` when phones are slower than expected.
   On a fresh VM the parallel builders of the first setup raced (all but the first failed to reach the container's
-  shellspawn): 928 of 1725 chunks stayed "failed", which `--force` does not retry; `update --only / --force --workers 1`
-  built them (1530 chunks, 10.6 million blocks), and `setup-vm.sh` now does that when more than 300 failed.
+  shellspawn): 928 of 1725 chunks stayed "failed", which `--force` does not retry, but `update --only / --force` does.
+  `patches/x86sim/0011` ends the race, and `setup-vm.sh` builds an image again that lacks more than a tenth of its code.
 - **The host.** The VM moved between three physical hosts during this work (a resume can land anywhere), and on one
   of them the same eight phones ran at 0.59 instructions per cycle instead of 0.87.
 - **A phone lost in most sessions** (fixed; next section).

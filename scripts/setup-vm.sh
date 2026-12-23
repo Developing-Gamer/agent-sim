@@ -143,8 +143,10 @@ install_runtime_packages() {
 		return 0
 	fi
 	if command -v apt-get >/dev/null; then
-		sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
-		sudo DEBIAN_FRONTEND=noninteractive apt-get install -yqq \
+		# needrestart, which Ubuntu Server runs after every install, would restart the machine's services over these
+		local apt=(sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get)
+		"${apt[@]}" update -qq
+		"${apt[@]}" install -yqq \
 			python3 python3-pil python3-dnspython curl openssl jq mesa-vulkan-drivers ffmpeg >/dev/null
 	elif command -v pacman >/dev/null; then
 		local pkgs=(python python-pillow python-dnspython curl openssl jq vulkan-swrast ffmpeg)
@@ -316,26 +318,31 @@ if [ "$NATIVE_FIDELITY" = 1 ] && [ -f "$DIR/model" ] && [[ $(<"$DIR/model") == *
 	(cd "$DATA" && X86SIM_DEVICE=$DIR "$X" x86sim fidelity fast >/dev/null)
 fi
 
+aot() { "$X" aot --device "$DATA/var/device-a64-$DEVICE" "$@"; }
+# Reads the state of the pre-translated image: how many chunks of code it should have, how many of them are up to date,
+# how many were left out because their builder failed, and whether a pass of the builders would find anything to do
 aot_status() {
 	local s
-	s=$("$X" aot --device "$DATA/var/device-a64-$DEVICE" status 2>/dev/null) || true
-	grep -m1 '^image ' <<<"$s" || true
+	s=$(aot status 2>/dev/null) || true
+	image=$(grep -m1 '^image ' <<<"$s") || true
+	chunks=0 good=0 failed=0
+	[[ $image == "" || $image == *"(missing)" ]] && return
+	[[ $s =~ ([0-9]+)" chunks: "([0-9]+)" up to date" ]] && chunks=${BASH_REMATCH[1]} good=${BASH_REMATCH[2]}
+	[[ $s =~ ([0-9]+)" failed" ]] && failed=${BASH_REMATCH[1]}
+	return 0
 }
+# whether it has nearly all of its code, as last read
+pretranslated() { [ "$chunks" != 0 ] && [ $((good * 10)) -ge $((chunks * 9)) ]; }
 trained=$DIR/.agent-sim-trained
 calm=$DIR/.agent-sim-settings-2
 # Reduce Transparency and Reduce Motion (fast only): blurs and long animations are the costliest things to draw on a
-# CPU. And app accessibility, as Accessibility Inspector turns it on in Apple's simulator: UIKit then describes every
-# control, which `agent-sim snapshot` reads.
+# CPU. (App accessibility, which `agent-sim snapshot` reads, is turned on by `phone.sh wait` at every boot.)
 reduce_effects() {
 	local reduce=true
 	[ "$FIDELITY" = high ] && reduce=false
 	for key in ReduceMotionEnabled EnhancedBackgroundContrastEnabled; do
 		(cd "$DATA" && X86SIM_DEVICE=$DIR "$X" x86sim spawn "$RUNTIME_ROOT/usr/bin/defaults" \
 			write com.apple.Accessibility "$key" -bool $reduce >/dev/null)
-	done
-	for key in ApplicationAccessibilityEnabled AccessibilityEnabled; do
-		(cd "$DATA" && X86SIM_DEVICE=$DIR "$X" x86sim spawn "$RUNTIME_ROOT/usr/bin/defaults" \
-			write com.apple.Accessibility "$key" -bool true >/dev/null)
 	done
 	touch "$calm"
 }
@@ -359,52 +366,71 @@ walk(plistlib.load(open(sys.argv[1], "rb")))
 print(" ".join(out))
 PY
 )
-	for app in $apps; do
-		(cd "$DATA" && X86SIM_DEVICE=$DIR "$X" x86sim privacy grant all "$app" >/dev/null 2>&1) || true
-	done
+	# a program each, half a second to start: several at once
+	(cd "$DATA" && X86SIM_DEVICE=$DIR xargs -P 8 -n 1 "$X" x86sim privacy grant all <<<"$apps" >/dev/null 2>&1) || true
 	touch "$granted"
 }
-if [[ $(aot_status) != *"(current)"* ]] || [ ! -e "$calm" ] || [ ! -e "$granted" ]; then
-	if [ ! -e "$trained" ] || [ ! -e "$calm" ] || [ ! -e "$granted" ]; then
-		log "Booting the phone once: it learns what runs, gets Reduce Transparency and Motion, and its apps' permissions"
-		"$HERE/phone.sh" start "$DEVICE"
-		TIMEOUT=1800 "$HERE/phone.sh" wait "$DEVICE"
-		reduce_effects
-		grant_builtin
-		# a first phone runs a while so the pre-translation learns what it uses; later phones reuse that image
-		[ -e "$trained" ] || [[ $(aot_status) == *"(current)"* ]] || sleep 120
-		"$HERE/phone.sh" stop "$DEVICE"
-		touch "$trained"
+# Builds the image unless it has nearly all of its code. Every boot finds a little that would belong in it too (12,000
+# of 11.5 million blocks after the first): that is not worth a new image, which the next boot has to lay out in memory
+# before its first program runs, for 20 s and more. On every core: nothing else runs here. (x86Sim itself uses half of
+# them, beside a phone.) When a pass fails, the image stays as it was, and is used.
+pretranslate() {
+	local jc=$CACHE/jc-$RUNTIME_BUILD sizes=$HERE/image-sizes-$RUNTIME_BUILD.txt before args=()
+	rm -f "$jc/aot/measure.json" # of a setup that was stopped
+	aot_status
+	! pretranslated || return 0
+	log "Pre-translating the runtime's code, so the phone does not translate it as it runs"
+	if [ "$failed" -gt 0 ]; then
+		# most of the image on machines set up before patches/x86sim/0011; the builders do not try them again themselves
+		if [ -n "$(systemctl --user list-units 'agent-sim-phone-*' --state=active --no-legend 2>/dev/null)" ]; then
+			echo "setup-vm.sh: $failed of $chunks chunks of the image failed to build before; stop the phones and run" \
+				"setup again to build them" >&2
+			return 0
+		fi
+		echo "$failed of $chunks chunks failed to build before; building all of them again"
+		args=(--only / --force)
 	fi
-	log "Pre-translating the runtime's code, so apps do not translate it as they run"
 	# the builders run in a Darling prefix of their own
 	wait_restored "$CACHE"
 	drop_fallback_prefix "$CACHE/a64testprefix"
-	# the first pass can make more code worth translating: repeat until the image is current
-	# a failed pass leaves the image as it was (still used): a warning, not the end of the setup
-	for _ in 1 2 3; do
-		"$X" aot --device "$DATA/var/device-a64-$DEVICE" update ||
-			echo "setup-vm.sh: a pre-translation pass failed; the phone runs on the image as it is" >&2
-		[[ $(aot_status) == *"(current)"* ]] && break
-	done
-	aot_status
-fi
-# x86sim-aot's builders start together, and on a fresh machine all but the first could fail to reach the
-# container's shellspawn ("Error connecting to shellspawn ... No such file or directory" in their logs): 928 of
-# 1725 chunks were left out of the image as "failed" (their code is then translated as it runs), and
-# `update --force` does not retry them; the image still counts as current. One builder at a time builds them (about
-# 3 minutes on 8 vCPU). Checked at every setup, so running setup again repairs such an image.
-status=$("$X" aot --device "$DATA/var/device-a64-$DEVICE" status 2>/dev/null) || true
-failed=$(awk 'match($0, /[0-9]+ failed/) { print substr($0, RSTART, RLENGTH) + 0; exit }' <<<"$status")
-if [ "${failed:-0}" -gt 300 ]; then
-	if [ -n "$(systemctl --user list-units 'agent-sim-phone-*' --state=active --no-legend 2>/dev/null)" ]; then
-		echo "setup-vm.sh: $failed chunks of the pre-translated image failed to build; stop the phones and run setup" \
-			"again to build them" >&2
-	else
-		echo "setup-vm.sh: $failed chunks of the pre-translated image failed to build; building them one at a time"
-		"$X" aot --device "$DATA/var/device-a64-$DEVICE" update --only / --force --workers 1 ||
-			echo "setup-vm.sh: that pass failed too; the phone runs on the image as it is" >&2
+	if [ -f "$sizes" ]; then
+		# What the code of each library takes, measured: all of it fits, in one pass. x86Sim's own estimate is twice
+		# that until it has built a library, so its first pass takes half of the code and later ones build it again.
+		mkdir -p "$jc/aot"
+		jq -Rn '{chunks: [inputs | capture("^(?<kb>[0-9]+) (?<name>.+)$") | (.kb | tonumber * 1024) as $bytes |
+			{name, hot_used: $bytes, used: $bytes}]}' "$sizes" >"$jc/aot/measure.json"
+		# One small library first: x86Sim makes a few system libraries itself, which every process uses, and knows them
+		# once a builder has run.
+		compgen -G "$jc/*.stubs" >/dev/null ||
+			aot update --workers 1 --only CBORLibrary.framework/CBORLibrary >/dev/null 2>&1 || true
 	fi
+	# without the sizes a pass knows how big the code of the one before became, and fills the room left
+	for _ in 1 2 3 4; do
+		before=$good
+		aot update --workers "$(nproc)" "${args[@]}" ||
+			echo "setup-vm.sh: a pre-translation pass failed; the phone runs on the image as it is" >&2
+		args=()
+		aot_status
+		if [[ $image == *"(current)" ]] || [ "$good" -le "$before" ]; then break; fi
+	done
+	rm -f "$jc/aot/measure.json"
+	echo "$image"
+}
+# The first boot would take Metal's executable out of the runtime's shared cache, 5 s on one core: done beside the image
+A64_RUNTIME=$RUNTIME_ROOT "$X" shell -c cli/libexec/arm64/ensure-metal-framework.sh >/dev/null 2>&1 &
+metal=$!
+pretranslate
+wait "$metal" || true # the boot does it then
+if [ ! -e "$trained" ] || [ ! -e "$calm" ] || [ ! -e "$granted" ]; then
+	log "Booting the phone once: it sets itself up, gets Reduce Transparency and Motion, and its apps' permissions"
+	"$HERE/phone.sh" start "$DEVICE"
+	TIMEOUT=1800 "$HERE/phone.sh" wait "$DEVICE"
+	reduce_effects
+	grant_builtin
+	"$HERE/phone.sh" stop "$DEVICE"
+	touch "$trained"
+	# an x86Sim that ships no list of the code phones run most knows it only from that boot
+	pretranslated || pretranslate
 fi
 
 log "Done. Start the phone with:  scripts/phone.sh start $DEVICE && scripts/phone.sh wait $DEVICE"
