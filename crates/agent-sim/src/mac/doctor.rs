@@ -54,6 +54,11 @@ pub fn allow_old_kernel() -> bool {
     kernel().is_some_and(|k| k < (7, 2)) && cpu_vulkan()
 }
 
+/// The setting a sysfs file such as transparent_hugepage/shmem_enabled marks among those it lists: "always [advise] never".
+fn chosen(list: &str) -> Option<&str> {
+    list.split_once('[')?.1.split_once(']').map(|(c, _)| c)
+}
+
 pub fn run() -> Vec<Check> {
     let mut v = Vec::new();
     let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
@@ -216,6 +221,24 @@ pub fn run() -> Vec<Check> {
             ),
         },
     );
+    // Only where agent-sim asks for them: before Linux 7.2 a GPU's driver can take the wrong pages (mac-host.sh)
+    if cpu_vulkan() || kernel().is_some_and(|k| k >= (7, 2)) {
+        let shmem = "/sys/kernel/mm/transparent_hugepage/shmem_enabled";
+        match chosen(&std::fs::read_to_string(shmem).unwrap_or_default()) {
+            Some("never") => v.push(c(
+                Level::Warn,
+                "huge pages",
+                "none for guest memory (shmem_enabled is never), so its first use costs more: agent-sim mac build deps",
+            )),
+            // "deny" is an administrator's emergency brake: theirs to lift
+            None | Some("deny") => {}
+            Some(s) => v.push(c(
+                Level::Ok,
+                "huge pages",
+                format!("guest memory gets pages of 2 MiB (shmem_enabled is {s})"),
+            )),
+        }
+    }
     // the builds
     match super::vm::qemu_binary() {
         Ok(q) => {
@@ -307,6 +330,14 @@ pub fn run() -> Vec<Check> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_chosen_setting_of_a_sysfs_list() {
+        let list = "always within_size advise [never] deny force\n";
+        assert_eq!(chosen(list), Some("never"));
+        assert_eq!(chosen("always [advise] never"), Some("advise"));
+        assert_eq!(chosen(""), None);
+    }
 
     #[test]
     fn vulkaninfo_summary_parses() {

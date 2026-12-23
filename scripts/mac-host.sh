@@ -81,6 +81,16 @@ deps() { # release|source
 		command -v setfacl >/dev/null && sudo setfacl -m "u:$USER:rw" /dev/udmabuf || true
 	fi
 	[ -e /dev/udmabuf ] || sudo modprobe udmabuf 2>/dev/null || true
+	# Pages of 2 MiB for the guest's memory, whose first use then costs the host a fraction. Reims's QEMU asks for them,
+	# but the guest's memory is shared memory, which Ubuntu gives none. Not before Linux 7.2 on a host with a GPU: its
+	# driver can take the wrong pages of such memory there (docs/MAC.md, "Linux 7.2"), from any VM on the host.
+	local pages=/sys/kernel/mm/transparent_hugepage/shmem_enabled conf=/etc/tmpfiles.d/60-agent-sim-mac.conf
+	if grep -qs '\[never\]' "$pages" && { ! compgen -G '/dev/dri/renderD*' >/dev/null ||
+		printf '7.2\n%s\n' "$(uname -r)" | sort -CV; }; then
+		log "Allowing pages of 2 MiB for shared memory, for the programs that ask"
+		echo "w $pages - - - - advise" | sudo tee "$conf" >/dev/null && sudo systemd-tmpfiles --create "$conf" ||
+			echo "mac-host.sh: could not allow them; a Mac runs without" >&2
+	fi
 }
 
 # Reims's Linux release: the same programs `source` builds, without the build.

@@ -35,7 +35,7 @@ Every command takes `-m NAME` (or `$AGENT_SIM_MAC`; the default Mac is `mac`).
 
 | Command | What it does |
 |---|---|
-| `doctor` | Checks the CPU (AVX2, SSE4.2), KVM, memory, disk, the Vulkan device (a GPU, or lavapipe), the kernel, `/dev/udmabuf`, the QEMU build, reims-ctl, tesseract, ssh, and whether a golden image exists |
+| `doctor` | Checks the CPU (AVX2, SSE4.2), KVM, memory, disk, the Vulkan device (a GPU, or lavapipe), the kernel, `/dev/udmabuf`, huge pages, the QEMU build, reims-ctl, tesseract, ssh, and whether a golden image exists |
 | `build [deps\|reims\|source]` | Runs [scripts/mac-host.sh](../scripts/mac-host.sh): the Ubuntu packages, then Reims vGPU's own Linux release at a pinned version, checked against its SHA-256: its QEMU, reims-ctl and reims-util. `source` builds the same from their repositories, which a host with a glibc before 2.39, or `REIMS_REF`, does by itself |
 | `install` | The unattended install below; `--resume` picks up an install that stopped. It runs on QEMU's VMware SVGA (`--display reims` to install on Reims); Macs made from it run on Reims |
 | `create NAME [--checkpoints]` / `delete NAME` | A Mac from the golden image (overlays of the disk, the OpenCore image and OVMF's variables; its own SSH port and MAC address). `--checkpoints` makes one that can be checkpointed (below) |
@@ -140,6 +140,17 @@ command line uses a GPU where there is one.
 - **`/dev/udmabuf`.** Reims maps the guest's IOSurfaces in place through udmabuf; without it, it takes a mapping per
   4 KiB page (or copies). The Boat VM has it (`root:kvm`); `mac-host.sh` adds the user to its group, and an ACL
   for the running session.
+- **Pages of 2 MiB.** The guest's memory is shared memory, which Ubuntu gives only pages of 4 KiB, though Reims's QEMU
+  asks for larger ones. `mac-host.sh` sets `/sys/kernel/mm/transparent_hugepage/shmem_enabled` from `never` to
+  `advise`, for the programs that ask, now and at every start of the host (`/etc/tmpfiles.d/60-agent-sim-mac.conf`).
+  Memory a Mac has not used yet then costs a fraction: a program in Recovery wrote 4 GB of it in 9.3, 4.4 and 4.0 s of
+  CPU instead of 25.5, 18.8 and 21.9 (three boots each, taking turns; 7.0 kernel). Later uses, the time to Recovery's
+  window and QEMU's resident memory (2% more) hardly change. On a host with a GPU `mac-host.sh` does this from Linux
+  7.2 on only, because of the bug above. Without a GPU the guest's pages are only ever mapped for the CPU, and that
+  mapping finds the right one in the kernels before 7.2 too (`drivers/dma-buf/udmabuf.c` of 6.8, 6.11 and 7.0). On 7.0
+  a Mac in Recovery with its memory on such pages checked 2.5 GB with a known content for ten minutes while its Terminal
+  scrolled, and for six more beside a web page that redraws itself in every frame: nothing was wrong, in memory or on
+  screen. macOS's desktop is not tested. To undo it, delete that file and write `never` to `shmem_enabled`.
 - **Headless.** `REIMS_VGPU_WINDOW=0` and `-display none`: no window, and QMP's screendump reads the display back
   from the library.
 - **An idle Mac.** macOS asks its USB keyboard for a report every 24 ms even while no key moves. QEMU's keyboard sends
