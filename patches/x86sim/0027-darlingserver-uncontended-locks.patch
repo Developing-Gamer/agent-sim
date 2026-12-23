@@ -1,0 +1,689 @@
+darlingserver: take an uncontended lock with one atomic operation
+
+agent-sim's own change, under Darling's license (GPL-3.0-or-later).
+
+A small Mach message takes about 25 of the duct-taped kernel's locks, a request with its reply 90. Each was four atomic
+operations: a native lock around the owner, for taking and for releasing. The owner is now the lock: one compare-and-swap
+takes it when it is free and one releases it when nobody waits; a bit in it says that microthreads are queued, and only
+then the queue's native lock is needed.
+
+The locks of the server's own objects (processes, threads, their registries) were std::shared_mutex, glibc's
+reader-writer lock, at three atomic operations and two library calls each. SharedLock does the same with one operation to
+take it and one to release it. It keeps what the server relies on: a reader may lock it again while a writer waits, and a
+thread that locks what it holds for writing gets an exception. And the condition variable that says a thread stopped
+running is only signalled when somebody waits for it.
+
+diff --git a/duct-tape/internal-include/darlingserver/duct-tape/locks.h b/duct-tape/internal-include/darlingserver/duct-tape/locks.h
+index 349a9fa..7304bd3 100644
+--- a/duct-tape/internal-include/darlingserver/duct-tape/locks.h
++++ b/duct-tape/internal-include/darlingserver/duct-tape/locks.h
+@@ -13,7 +13,8 @@ typedef struct dtape_mutex_link {
+ typedef TAILQ_HEAD(dtape_mutex_head, dtape_mutex_link) dtape_mutex_head_t;
+ 
+ typedef struct dtape_mutex {
+-	volatile uintptr_t dtape_owner;
++	// not just the owner; see locks.c
++	uintptr_t dtape_owner;
+ 	libsimple_lock_t dtape_queue_lock;
+ 	dtape_mutex_head_t dtape_queue_head;
+ } dtape_mutex_t;
+@@ -30,6 +31,7 @@ void dtape_mutex_init(dtape_mutex_t* mutex);
+ void dtape_mutex_lock(dtape_mutex_t* mutex);
+ void dtape_mutex_unlock(dtape_mutex_t* mutex);
+ bool dtape_mutex_try_lock(dtape_mutex_t* mutex);
++bool dtape_mutex_held(const dtape_mutex_t* mutex);
+ void dtape_mutex_assert(dtape_mutex_t* mutex, bool should_be_owned);
+ 
+ #endif // _DARLINGSERVER_DUCT_TAPE_LOCKS_H_
+diff --git a/duct-tape/src/locks.c b/duct-tape/src/locks.c
+index 2a13e00..57ee07b 100644
+--- a/duct-tape/src/locks.c
++++ b/duct-tape/src/locks.c
+@@ -35,6 +35,44 @@
+ // the hook is supposed to unlock the lock passed in for that argument once the microthread is fully suspended.
+ // this way, we can be certain that we won't miss any wakeups (from someone trying to resume us just after we add ourselves to the queue but before we suspend).
+ 
++// a mutex nobody waits for is taken and released without the queue lock, with one atomic operation on the owner each (a
++// Mach message takes 25 of these locks, and with the queue lock each cost four). so the owner word also says whether
++// there is something to do in the queue:
++//   * 0: free, and nobody waits;
++//   * a thread: held by it, and nobody waits;
++//   * `dtape_mutex_native`: held by code without a microthread, which holds the queue lock as well for as long;
++//   * any of these with `dtape_mutex_waiters` added: microthreads are queued. whoever finds the bit set goes through the
++//     queue lock. the bit is only set and cleared with that lock held, and a waiter keeps the lock until it is fully
++//     suspended, so the unlock that sees the bit cannot miss the waiter.
++#define dtape_mutex_waiters ((uintptr_t)1)
++#define dtape_mutex_native ((uintptr_t)2)
++
++// the thread that holds the mutex, or `dtape_mutex_native`, or 0
++static inline uintptr_t dtape_mutex_holder(const dtape_mutex_t* mutex) {
++	return __atomic_load_n(&mutex->dtape_owner, __ATOMIC_RELAXED) & ~dtape_mutex_waiters;
++};
++
++// whether the caller holds the mutex. for code without a microthread this only says that no microthread does
++bool dtape_mutex_held(const dtape_mutex_t* mutex) {
++	uintptr_t holder = dtape_mutex_holder(mutex);
++	return (holder == dtape_mutex_native ? 0 : holder) == (uintptr_t)current_thread();
++};
++
++static inline uintptr_t dtape_mutex_waiting(dtape_mutex_t* mutex) {
++	return TAILQ_EMPTY(&mutex->dtape_queue_head) ? 0 : dtape_mutex_waiters;
++};
++
++// takes the mutex for `holder` if it is free. needs the queue lock
++static bool dtape_mutex_take_locked(dtape_mutex_t* mutex, uintptr_t holder) {
++	uintptr_t owner = __atomic_load_n(&mutex->dtape_owner, __ATOMIC_RELAXED);
++	while ((owner & ~dtape_mutex_waiters) == 0) {
++		if (__atomic_compare_exchange_n(&mutex->dtape_owner, &owner, holder | dtape_mutex_waiting(mutex), false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
++			return true;
++		}
++	}
++	return false;
++};
++
+ void dtape_mutex_init(dtape_mutex_t* mutex) {
+ 	mutex->dtape_owner = 0;
+ 	libsimple_lock_init(&mutex->dtape_queue_lock);
+@@ -42,7 +80,7 @@ void dtape_mutex_init(dtape_mutex_t* mutex) {
+ };
+ 
+ void dtape_mutex_assert(dtape_mutex_t* mutex, bool should_be_owned) {
+-	bool owned = mutex->dtape_owner == (uintptr_t)current_thread();
++	bool owned = dtape_mutex_held(mutex);
+ 
+ 	if (should_be_owned && !owned) {
+ 		panic("Lock assertion failed (not owned but expected to be owned)");
+@@ -51,50 +89,50 @@ void dtape_mutex_assert(dtape_mutex_t* mutex, bool should_be_owned) {
+ 	}
+ };
+ 
+-void dtape_mutex_lock(dtape_mutex_t* mutex) {
+-	thread_t xthread = current_thread();
+-	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
+-
+-	if (!thread) {
+-		// this is the intended path for code that runs outside a microthread. the server's main loop does this on each
+-		// reply to a server-to-client call (it signals the semaphore the waiting microthread sleeps on, which takes the
+-		// semaphore's spin lock, i.e. its waitq's lock, and then the lock of the thread it wakes; spin locks are mutexes here)
+-		// and when it checks a Mach port kqchan.
+-		// a run of a large application does that millions of times, so this is not reported above debug level.
+-		dtape_log_debug("Trying to lock mutex without an active thread!");
+-		// if we don't have an active thread, we fall back to using the queue lock (which is a native lock).
+-		// note that this means that any microthreads that want to lock the lock will sleep for real!
+-		// therefore, callers that try to do this must only lock the lock for short periods
+-		while (true) {
+-			// FIXME: we really should be using a condvar here; right now, we're just spinning until the owner drops the lock.
+-			//        we'd need to implement condvars in libsimple first, though.
+-			libsimple_lock_lock(&mutex->dtape_queue_lock);
+-			if (mutex->dtape_owner == 0) {
+-				return;
+-			}
+-			libsimple_lock_unlock(&mutex->dtape_queue_lock);
++static void dtape_mutex_lock_native(dtape_mutex_t* mutex) {
++	// this is the intended path for code that runs outside a microthread. the server's main loop does this on each
++	// reply to a server-to-client call (it signals the semaphore the waiting microthread sleeps on, which takes the
++	// semaphore's spin lock, i.e. its waitq's lock, and then the lock of the thread it wakes; spin locks are mutexes here)
++	// and when it checks a Mach port kqchan.
++	// a run of a large application does that millions of times, so this is not reported above debug level.
++	dtape_log_debug("Trying to lock mutex without an active thread!");
++	// if we don't have an active thread, we fall back to using the queue lock (which is a native lock).
++	// note that this means that any microthreads that want to lock the lock will sleep for real!
++	// therefore, callers that try to do this must only lock the lock for short periods
++	while (true) {
++		// FIXME: we really should be using a condvar here; right now, we're just spinning until the owner drops the lock.
++		//        we'd need to implement condvars in libsimple first, though.
++		libsimple_lock_lock(&mutex->dtape_queue_lock);
++		if (dtape_mutex_take_locked(mutex, dtape_mutex_native)) {
++			return;
++		}
++		libsimple_lock_unlock(&mutex->dtape_queue_lock);
+ #if __x86_64__ || __i386__
+-			__builtin_ia32_pause();
++		__builtin_ia32_pause();
+ #elif __aarch64__
+-			__asm__ volatile("yield");
++		__asm__ volatile("yield");
+ #endif
+-		}
+ 	}
++};
++
++static void dtape_mutex_lock_contended(dtape_mutex_t* mutex, thread_t xthread) {
++	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
+ 
+ 	dtape_mutex_assert(mutex, false);
+ 
+ 	libsimple_lock_lock(&mutex->dtape_queue_lock);
+ 
+-	while (true) {
+-		if (mutex->dtape_owner == 0 || mutex->dtape_owner == (uintptr_t)xthread) {
+-			// lock successfully acquired
+-			mutex->dtape_owner = (uintptr_t)xthread;
+-			libsimple_lock_unlock(&mutex->dtape_queue_lock);
+-			__atomic_thread_fence(__ATOMIC_ACQUIRE);
+-			return;
++	while (!dtape_mutex_take_locked(mutex, (uintptr_t)xthread)) {
++		// lock not acquired; let's wait. first make sure that the holder looks at the queue when it unlocks
++		uintptr_t owner = __atomic_load_n(&mutex->dtape_owner, __ATOMIC_RELAXED);
++		if ((owner & ~dtape_mutex_waiters) == 0) {
++			continue;
++		}
++		if ((owner & dtape_mutex_waiters) == 0 && !__atomic_compare_exchange_n(&mutex->dtape_owner, &owner, owner | dtape_mutex_waiters, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++			// it has just been released (or taken by someone else)
++			continue;
+ 		}
+ 
+-		// lock not acquired; let's wait
+ 		TAILQ_INSERT_TAIL(&mutex->dtape_queue_head, &thread->mutex_link, link);
+ 
+ 		// this call drops the lock
+@@ -112,78 +150,90 @@ void dtape_mutex_lock(dtape_mutex_t* mutex) {
+ 			}
+ 		}
+ 	}
++
++	libsimple_lock_unlock(&mutex->dtape_queue_lock);
++};
++
++void dtape_mutex_lock(dtape_mutex_t* mutex) {
++	thread_t xthread = current_thread();
++
++	if (!xthread) {
++		return dtape_mutex_lock_native(mutex);
++	}
++
++	uintptr_t owner = 0;
++	if (!__atomic_compare_exchange_n(&mutex->dtape_owner, &owner, (uintptr_t)xthread, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
++		dtape_mutex_lock_contended(mutex, xthread);
++	}
+ };
+ 
+ bool dtape_mutex_try_lock(dtape_mutex_t* mutex) {
+ 	thread_t xthread = current_thread();
+-	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
+ 
+-	if (!thread) {
+-		dtape_log_debug("Trying to lock mutex without an active thread!");
+-		// see lck_mtx_lock()
+-		if (libsimple_lock_try_lock(&mutex->dtape_queue_lock)) {
+-			if (mutex->dtape_owner == 0) {
+-				return TRUE;
+-			}
+-			libsimple_lock_unlock(&mutex->dtape_queue_lock);
++	if (xthread) {
++		uintptr_t owner = 0;
++		if (__atomic_compare_exchange_n(&mutex->dtape_owner, &owner, (uintptr_t)xthread, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
++			return true;
+ 		}
+-		return FALSE;
+-	}
+ 
+-	dtape_mutex_assert(mutex, false);
++		dtape_mutex_assert(mutex, false);
+ 
+-	// the owner may only be examined with the queue lock held: a holder without an active thread
+-	// (see lck_mtx_lock()) owns the mutex by holding the queue lock, while the owner field stays 0
++		if ((owner & ~dtape_mutex_waiters) != 0) {
++			return false;
++		}
++	} else {
++		dtape_log_debug("Trying to lock mutex without an active thread!");
++	}
++
++	// either the mutex is free but has waiters, or this isn't a microthread, which holds the mutex with its queue lock
+ 	if (!libsimple_lock_try_lock(&mutex->dtape_queue_lock)) {
+-		return FALSE;
++		return false;
+ 	}
+ 
+-	if (mutex->dtape_owner == 0 || mutex->dtape_owner == (uintptr_t)xthread) {
+-		// lock successfully acquired
+-		mutex->dtape_owner = (uintptr_t)xthread;
++	bool taken = dtape_mutex_take_locked(mutex, xthread ? (uintptr_t)xthread : dtape_mutex_native);
++	if (xthread || !taken) {
+ 		libsimple_lock_unlock(&mutex->dtape_queue_lock);
+-		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+-		return TRUE;
+ 	}
+-
+-	// lock not acquired
+-	libsimple_lock_unlock(&mutex->dtape_queue_lock);
+-	return FALSE;
++	return taken;
+ };
+ 
+ void dtape_mutex_unlock(dtape_mutex_t* mutex) {
+-	thread_t xcurr_thread = current_thread();
+-	dtape_thread_t* curr_thread = dtape_thread_for_xnu_thread(xcurr_thread);
++	thread_t xthread = current_thread();
+ 
+-	if (!curr_thread) {
++	if (!xthread) {
+ 		dtape_log_debug("Trying to unlock mutex without an active thread!");
+-		// see lck_mtx_lock()
++		// see dtape_mutex_lock_native(). if others are queued, one that was already woken is on its way to take the mutex
++		// and wakes the next one when it releases it
++		__atomic_store_n(&mutex->dtape_owner, dtape_mutex_waiting(mutex), __ATOMIC_RELEASE);
+ 		return libsimple_lock_unlock(&mutex->dtape_queue_lock);
+ 	}
+ 
++	uintptr_t owner = (uintptr_t)xthread;
++	if (__atomic_compare_exchange_n(&mutex->dtape_owner, &owner, 0, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
++		// uncontended case
++		// no one is waiting for the lock, so we don't need to wake anyone up.
++		return;
++	}
++
+ 	dtape_mutex_assert(mutex, true);
+ 
++	// contended case
++	// one or more microthreads are waiting; wake the oldest waiter (the one at the head of queue).
+ 	libsimple_lock_lock(&mutex->dtape_queue_lock);
+-	mutex->dtape_owner = 0;
+ 
+ 	dtape_mutex_link_t* link = TAILQ_FIRST(&mutex->dtape_queue_head);
+-
+-	if (!link) {
+-		// uncontended case
+-		// no one is waiting for the lock, so we don't need to wake anyone up.
+-		goto out;
++	if (link) {
++		TAILQ_REMOVE(&mutex->dtape_queue_head, link, link);
+ 	}
+ 
+-	// contended case
+-	// one or more microthreads are waiting; wake the oldest waiter (the one at the head of queue).
+-	TAILQ_REMOVE(&mutex->dtape_queue_head, link, link);
+-	dtape_thread_t* thread = __container_of(link, dtape_thread_t, mutex_link);
+-	dtape_hooks->thread_resume(thread->context);
++	__atomic_store_n(&mutex->dtape_owner, dtape_mutex_waiting(mutex), __ATOMIC_RELEASE);
++
++	if (link) {
++		dtape_thread_t* thread = __container_of(link, dtape_thread_t, mutex_link);
++		dtape_hooks->thread_resume(thread->context);
++	}
+ 
+-out:
+ 	libsimple_lock_unlock(&mutex->dtape_queue_lock);
+-	__atomic_thread_fence(__ATOMIC_RELEASE);
+-	return;
+ };
+ 
+ void lck_mtx_init(lck_mtx_t* lock, lck_grp_t* grp, lck_attr_t* attr) {
+@@ -191,7 +241,7 @@ void lck_mtx_init(lck_mtx_t* lock, lck_grp_t* grp, lck_attr_t* attr) {
+ };
+ 
+ void lck_mtx_destroy(lck_mtx_t* lock, lck_grp_t* grp) {
+-	if (lock->dtape_mutex.dtape_owner != 0) {
++	if (dtape_mutex_holder(&lock->dtape_mutex) != 0) {
+ 		panic("Attempt to destroy lock while being held");
+ 	}
+ };
+diff --git a/duct-tape/src/misc.c b/duct-tape/src/misc.c
+index 709c2c3..2975d19 100644
+--- a/duct-tape/src/misc.c
++++ b/duct-tape/src/misc.c
+@@ -142,7 +142,7 @@ void Assert(const char* file, int line, const char* expression) {
+ };
+ 
+ unsigned int waitq_held(struct waitq* wq) {
+-	return wq->dtape_waitq_interlock.dtape_interlock.dtape_interlock.dtape_mutex.dtape_owner == (uintptr_t)current_thread();
++	return dtape_mutex_held(&wq->dtape_waitq_interlock.dtape_interlock.dtape_interlock.dtape_mutex);
+ };
+ 
+ #if __x86_64__
+diff --git a/internal-include/darlingserver/process.hpp b/internal-include/darlingserver/process.hpp
+index 3af1148..54174d8 100644
+--- a/internal-include/darlingserver/process.hpp
++++ b/internal-include/darlingserver/process.hpp
+@@ -31,6 +31,7 @@
+ #include <unordered_map>
+ #include <unordered_set>
+ 
++#include <darlingserver/shared-lock.hpp>
+ #include <darlingserver/duct-tape.h>
+ #include <darlingserver/utility.hpp>
+ #include <darlingserver/kqchan.hpp>
+@@ -117,7 +118,7 @@ namespace DarlingServer {
+ 		pid_t _nspid;
+ 		EternalID _eid;
+ 		std::shared_ptr<FD> _pidfd;
+-		mutable std::shared_mutex _rwlock;
++		mutable SharedLock _rwlock;
+ 		std::unordered_map<uint64_t, std::weak_ptr<Thread>> _threads;
+ 		std::string _cachedVchrootPath;
+ 		std::shared_ptr<FD> _vchrootDescriptor;
+diff --git a/internal-include/darlingserver/registry.hpp b/internal-include/darlingserver/registry.hpp
+index 9a2d09e..986c463 100644
+--- a/internal-include/darlingserver/registry.hpp
++++ b/internal-include/darlingserver/registry.hpp
+@@ -33,6 +33,7 @@
+ 
+ #include <sys/types.h>
+ 
++#include <darlingserver/shared-lock.hpp>
+ #include <darlingserver/message.hpp>
+ 
+ namespace DarlingServer {
+@@ -48,7 +49,7 @@ namespace DarlingServer {
+ 		std::unordered_map<EternalID, std::shared_ptr<Entry>> _emap;
+ 		// this is only accessed with the lock held, so no need for atomics
+ 		uint64_t _eternalCounter = 0;
+-		mutable std::shared_mutex _rwlock;
++		mutable SharedLock _rwlock;
+ 
+ 		// sometimes, the factory used with registerIfAbsent needs to be able to look up other entries
+ 		// (and the factory is called with the lock held, so trying to acquire the lock again would be a deadlock)
+@@ -328,7 +329,7 @@ namespace DarlingServer {
+ 			_rwlock.unlock();
+ 		};
+ 
+-		using ScopedLock = std::unique_lock<std::shared_mutex>;
++		using ScopedLock = std::unique_lock<SharedLock>;
+ 
+ 		/**
+ 		 * Locks the registry like lock(), but employs the RAII idiom to automatically unlock it at the end of the scope.
+diff --git a/internal-include/darlingserver/shared-lock.hpp b/internal-include/darlingserver/shared-lock.hpp
+new file mode 100644
+index 0000000..48e000b
+--- /dev/null
++++ b/internal-include/darlingserver/shared-lock.hpp
+@@ -0,0 +1,155 @@
++/**
++ * This file is part of Darling.
++ *
++ * Copyright (C) 2026 Darling developers
++ *
++ * Darling is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * Darling is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with Darling.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#ifndef _DARLINGSERVER_SHARED_LOCK_HPP_
++#define _DARLINGSERVER_SHARED_LOCK_HPP_
++
++#include <atomic>
++#include <climits>
++#include <cstdint>
++#include <system_error>
++
++#include <linux/futex.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++namespace DarlingServer {
++	/**
++	 * A std::shared_mutex for the locks every call takes several times: one atomic operation to take it and one to
++	 * release it when nobody else holds it, inlined, where glibc's rwlock behind std::shared_mutex needs three and two
++	 * library calls.
++	 *
++	 * It keeps the behaviour the server has with the glibc lock: readers get in while others read even if a writer waits
++	 * (so a reader may lock it again), and a thread that locks it again while it holds it for writing gets
++	 * std::errc::resource_deadlock_would_occur as an exception instead of standing still.
++	 */
++	class SharedLock {
++	private:
++		static constexpr uint32_t writer = 1u << 31;
++		// someone sleeps until the lock is released
++		static constexpr uint32_t waiting = 1u << 30;
++
++		// `writer`, or the number of readers; and `waiting`
++		std::atomic<uint32_t> _state{0};
++		std::atomic<const void*> _writer{nullptr};
++
++		// The host thread. Read anew each time: a microthread can move to another host thread at any suspension, and the
++		// compiler may keep pthread_self() or the address of a thread_local variable across it.
++		static const void* _self() {
++			const void* self;
++#if __x86_64__
++			__asm__ volatile("movq %%fs:0, %0" : "=r"(self));
++#elif __aarch64__
++			__asm__ volatile("mrs %0, tpidr_el0" : "=r"(self));
++#else
++			#error Unsupported architecture
++#endif
++			return self;
++		};
++
++		void _checkNotWriter(const void* self) const {
++			if (__builtin_expect(_writer.load(std::memory_order_relaxed) == self, 0)) {
++				throw std::system_error(std::make_error_code(std::errc::resource_deadlock_would_occur));
++			}
++		};
++
++		// sleeps while the lock stands as in `state`, which needs a holder
++		void _wait(uint32_t state) {
++			if (!(state & waiting)) {
++				if (!_state.compare_exchange_weak(state, state | waiting, std::memory_order_relaxed)) {
++					return;
++				}
++			}
++			syscall(SYS_futex, &_state, FUTEX_WAIT_PRIVATE, state | waiting, nullptr, nullptr, 0);
++		};
++
++		void _wakeAll() {
++			syscall(SYS_futex, &_state, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
++		};
++
++		[[gnu::noinline, gnu::cold]] void _lockContended() {
++			while (true) {
++				uint32_t state = _state.load(std::memory_order_relaxed);
++				if (state & ~waiting) {
++					_wait(state);
++				} else if (_state.compare_exchange_weak(state, writer | state, std::memory_order_acquire, std::memory_order_relaxed)) {
++					return;
++				}
++			}
++		};
++
++	public:
++		SharedLock() = default;
++		SharedLock(const SharedLock&) = delete;
++		SharedLock& operator=(const SharedLock&) = delete;
++
++		void lock() {
++			const void* self = _self();
++			_checkNotWriter(self);
++			uint32_t state = 0;
++			if (__builtin_expect(!_state.compare_exchange_strong(state, writer, std::memory_order_acquire, std::memory_order_relaxed), 0)) {
++				_lockContended();
++			}
++			_writer.store(self, std::memory_order_relaxed);
++		};
++
++		bool try_lock() {
++			uint32_t state = _state.load(std::memory_order_relaxed);
++			if ((state & ~waiting) || !_state.compare_exchange_strong(state, writer | state, std::memory_order_acquire, std::memory_order_relaxed)) {
++				return false;
++			}
++			_writer.store(_self(), std::memory_order_relaxed);
++			return true;
++		};
++
++		void unlock() {
++			_writer.store(nullptr, std::memory_order_relaxed);
++			// whoever sleeps is woken and sets `waiting` again if it has to go on waiting
++			if (__builtin_expect((_state.exchange(0, std::memory_order_release) & waiting) != 0, 0)) {
++				_wakeAll();
++			}
++		};
++
++		void lock_shared() {
++			_checkNotWriter(_self());
++			uint32_t state = _state.load(std::memory_order_relaxed);
++			while (true) {
++				if (__builtin_expect((state & writer) != 0, 0)) {
++					_wait(state);
++					state = _state.load(std::memory_order_relaxed);
++				} else if (_state.compare_exchange_weak(state, state + 1, std::memory_order_acquire, std::memory_order_relaxed)) {
++					return;
++				}
++			}
++		};
++
++		void unlock_shared() {
++			if (__builtin_expect(_state.fetch_sub(1, std::memory_order_release) == (waiting | 1), 0)) {
++				// the last reader is out and someone sleeps. if anybody takes the lock before this clears the bit, it stays
++				// set and that holder's release wakes the sleepers
++				uint32_t state = waiting;
++				if (_state.compare_exchange_strong(state, 0, std::memory_order_relaxed)) {
++					_wakeAll();
++				}
++			}
++		};
++	};
++};
++
++#endif // _DARLINGSERVER_SHARED_LOCK_HPP_
+diff --git a/internal-include/darlingserver/thread.hpp b/internal-include/darlingserver/thread.hpp
+index 5162085..3e83841 100644
+--- a/internal-include/darlingserver/thread.hpp
++++ b/internal-include/darlingserver/thread.hpp
+@@ -33,6 +33,7 @@
+ #include <vector>
+ #include <optional>
+ 
++#include <darlingserver/shared-lock.hpp>
+ #include <darlingserver/message.hpp>
+ #include <darlingserver/duct-tape.h>
+ #include <darlingserver/logging.hpp>
+@@ -85,7 +86,7 @@ namespace DarlingServer {
+ 		std::shared_ptr<Process> _process;
+ 		std::shared_ptr<Call> _pendingCall;
+ 		Address _address;
+-		mutable std::shared_mutex _rwlock;
++		mutable SharedLock _rwlock;
+ 		StackPool::Stack _stack;
+ 		bool _suspended = false;
+ 		ucontext_t _resumeContext;
+@@ -145,6 +146,8 @@ namespace DarlingServer {
+ 		// (see the `current_thread_take_s2c_interrupted` duct-tape hook); only used by the thread's own microthread
+ 		bool _s2cInterrupted = false;
+ 		std::condition_variable_any _runningCondvar;
++		// how many wait on `_runningCondvar`; they count themselves with `_rwlock` held, before they look at `_running`
++		mutable std::atomic<size_t> _runningWaiters{0};
+ 		DeferralState _deferralState = DeferralState::NotDeferred;
+ 		uint32_t _bsdReturnValue = 0;
+ 		bool _interruptedForSignal = false;
+@@ -207,8 +210,18 @@ namespace DarlingServer {
+ 		int _mprotect(uintptr_t address, size_t length, int protection, int& outErrno);
+ 		int _msync(uintptr_t address, size_t size, int sync_flags, int& outErrno);
+ 
+-		void _deferLocked(bool wait, std::unique_lock<std::shared_mutex>& lock);
+-		void _undeferLocked(std::unique_lock<std::shared_mutex>& lock);
++		// after a change of `_running` (which is made with `_rwlock` held): wakes whoever waits for it. every call changes it
++		// twice and next to nobody ever waits, so look before broadcasting
++		void _runningChanged() {
++			if (_runningWaiters.load(std::memory_order_relaxed) > 0) {
++				_runningCondvar.notify_all();
++			}
++		};
++		template<class Lock>
++		void _waitForRunning(Lock& lock, bool running);
++
++		void _deferLocked(bool wait, std::unique_lock<SharedLock>& lock);
++		void _undeferLocked(std::unique_lock<SharedLock>& lock);
+ 
+ 		void _deactivateCallLocked(std::shared_ptr<Call> expectedCall);
+ 
+diff --git a/src/thread.cpp b/src/thread.cpp
+index 0587275..526ba15 100644
+--- a/src/thread.cpp
++++ b/src/thread.cpp
+@@ -657,7 +657,7 @@ void DarlingServer::Thread::doWork() {
+ 	returningToThreadTop = false;
+ 	_rwlock.unlock();
+ 
+-	_runningCondvar.notify_all();
++	_runningChanged();
+ 
+ 	getcontext(&_topContext);
+ 
+@@ -825,7 +825,7 @@ doneWorking:
+ 	if (unlockMe) {
+ 		libsimple_lock_unlock(unlockMe);
+ 	}
+-	_runningCondvar.notify_all();
++	_runningChanged();
+ 	if (canRelease) {
+ 		_scheduleRelease();
+ 	}
+@@ -970,7 +970,7 @@ void DarlingServer::Thread::impersonate(std::shared_ptr<Thread> thread) {
+ 			thread->_deferLocked(true, lock);
+ 			thread->_running = true;
+ 		}
+-		thread->_runningCondvar.notify_all();
++		thread->_runningChanged();
+ 	}
+ 
+ 	{
+@@ -986,7 +986,7 @@ void DarlingServer::Thread::impersonate(std::shared_ptr<Thread> thread) {
+ 			oldThread->_running = false;
+ 			oldThread->_undeferLocked(lock);
+ 		}
+-		oldThread->_runningCondvar.notify_all();
++		oldThread->_runningChanged();
+ 	}
+ };
+ 
+@@ -1981,29 +1981,32 @@ void DarlingServer::Thread::syncMemory(uintptr_t address, size_t size, int sync_
+ 	}
+ };
+ 
+-void DarlingServer::Thread::waitUntilRunning() {
+-	std::shared_lock lock(_rwlock);
++template<class Lock>
++void DarlingServer::Thread::_waitForRunning(Lock& lock, bool running) {
++	++_runningWaiters;
+ 	_runningCondvar.wait(lock, [&]() {
+-		return _running;
++		return _running == running;
+ 	});
++	--_runningWaiters;
++};
++
++void DarlingServer::Thread::waitUntilRunning() {
++	std::shared_lock lock(_rwlock);
++	_waitForRunning(lock, true);
+ };
+ 
+ void DarlingServer::Thread::waitUntilNotRunning() {
+ 	std::shared_lock lock(_rwlock);
+-	_runningCondvar.wait(lock, [&]() {
+-		return !_running;
+-	});
++	_waitForRunning(lock, false);
+ };
+ 
+-void DarlingServer::Thread::_deferLocked(bool wait, std::unique_lock<std::shared_mutex>& lock) {
++void DarlingServer::Thread::_deferLocked(bool wait, std::unique_lock<SharedLock>& lock) {
+ 	if (_deferralState == DeferralState::NotDeferred) {
+ 		_deferralState = DeferralState::DeferredNotPending;
+ 	}
+ 
+ 	if (wait) {
+-		_runningCondvar.wait(lock, [&]() {
+-			return !_running;
+-		});
++		_waitForRunning(lock, false);
+ 	}
+ };
+ 
+@@ -2012,7 +2015,7 @@ void DarlingServer::Thread::defer(bool wait) {
+ 	_deferLocked(wait, lock);
+ };
+ 
+-void DarlingServer::Thread::_undeferLocked(std::unique_lock<std::shared_mutex>& lock) {
++void DarlingServer::Thread::_undeferLocked(std::unique_lock<SharedLock>& lock) {
+ 	DeferralState previousDeferralState;
+ 
+ 	previousDeferralState = _deferralState;
