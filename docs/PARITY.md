@@ -101,7 +101,7 @@ Status: **same** as on a Mac, **close** (works, with a noted difference), **gap*
 | Scrolling | 60–120 fps | about 55 fps on Zen 5 |
 | Touch to screen | a frame or two | about 14 ms on Zen 5 |
 | Rendering | 3x, all effects | 2x with Reduce Transparency and Reduce Motion by default; `setup --fidelity high` for 3x and all effects (half the scrolling frame rate) |
-| `snapshot` | (none) | 35 ms home screen, 60 ms Settings, about 0.5 s a long web page (settled, Zen 5); seconds while the phone is busy |
+| `snapshot` | (none) | 30 to 50 ms home screen, Settings and long lists, about 80 ms a long web page (settled, Zen 5); seconds while the phone is busy |
 
 ## Next, in order
 

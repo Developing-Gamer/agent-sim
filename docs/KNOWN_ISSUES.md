@@ -94,11 +94,12 @@ not in decoding. Not investigated further yet. (YouTube asks a datacenter IP to 
 
 ### `snapshot` is slow while the phone is busy
 
-Once the phone has settled, a snapshot takes 35 ms on the home screen, 60 ms in Settings and about half a second on a
-long web page (Zen 5). Right after a boot or while a page loads, the phone keeps every core busy (load 10-12 on 8
-vCPUs) and the app answers in seconds; the first walk of an app also translates accessibility code on first use.
-Measured inside the processes: an idle process wakes in under a millisecond, so this is CPU time, not a wake-up
-problem. `snapshot` waits up to 10 s for the app (8 s for web content) rather than leave it out.
+Once the phone has settled, a snapshot takes 30 to 50 ms on the home screen, in Settings and in a list of 1000 rows, and
+about 80 ms on a long web page (Zen 5). An app reads its elements on its main thread, so one that is still starting, or a
+page that loads, answers when that thread gets to it: right after a boot the phone keeps every core busy (load 10-12 on
+8 vCPUs), and that takes seconds. The first snapshot of an app also translates its accessibility code (0.2-0.4 s).
+`snapshot` waits up to 3 s for an app, 5 s for SpringBoard and 8 s for web content; the first line then says that the app
+is "not answering yet".
 
 ### A pre-translation pass can fail
 

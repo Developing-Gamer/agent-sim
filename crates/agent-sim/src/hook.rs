@@ -2,6 +2,9 @@
 //! names in the phone's tmp/agent-sim and renames into place. It then rings a bell, so that whoever waits for one looks
 //! at once instead of every few milliseconds: a counter in a file both sides map (`bell`), whose waiters it wakes.
 //! (Not inotify: every process of a phone takes an instance, and Linux gives a user 128.)
+//!
+//! The same file counts what each process's main thread does: a process shows what it showed as long as its count is
+//! what it was.
 
 use crate::device::Device;
 use crate::phone;
@@ -12,8 +15,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-/// The bell's file: a page, whose first word counts the answers so far.
+/// The bell's file: a page of 32-bit words (`Bell` in hooks/ax.c). The first counts the answers so far.
 const BELL_BYTES: u64 = 4096;
+/// From here on, a pid and the count of its main thread: for each process one of the `TRIES` slots from its pid on.
+const MAINS: usize = 64;
+const SLOTS: usize = 504;
+const TRIES: usize = 16;
 /// How often a wait looks by itself: where no bell was ever rung (the phone runs an older hook), and where it was.
 const LOOK: Duration = Duration::from_millis(25);
 const LOOK_WITH_BELL: Duration = Duration::from_millis(250);
@@ -41,12 +48,26 @@ impl Answers {
         &self.dir
     }
 
-    fn rung(&self) -> Option<&AtomicU32> {
-        let page = self.bell.as_ref()?.as_ptr() as *const AtomicU32;
-        // SAFETY: the start of a page-aligned map of a whole page is aligned, and inside it.
+    /// The 32-bit word at byte `at` of the bell's page.
+    fn word(&self, at: usize) -> Option<&AtomicU32> {
+        let word = self.bell.as_ref()?.get(at..at + 4)?.as_ptr() as *const AtomicU32;
+        // SAFETY: the map starts at a page, `at` is a multiple of 4, and the four bytes lie inside it.
         #[allow(unsafe_code)]
-        let word = unsafe { &*page };
-        Some(word)
+        Some(unsafe { &*word })
+    }
+
+    fn rung(&self) -> Option<&AtomicU32> {
+        self.word(0)
+    }
+
+    /// What the main thread of `pid` (Darling's) did: even while it sleeps, odd while it works, and never again the same
+    /// after it did something. None when it does not say (an older hook, or a process still starting).
+    pub fn count(&self, pid: u32) -> Option<u32> {
+        (0..TRIES).find_map(|i| {
+            let at = MAINS + (pid as usize + i) % SLOTS * 8;
+            (self.word(at)?.load(Ordering::SeqCst) == pid)
+                .then(|| self.word(at + 4).map(|n| n.load(Ordering::SeqCst)))?
+        })
     }
 
     /// Looks with `look` each time an answer arrives, until it finds something or `timeout` passes.
@@ -97,7 +118,7 @@ fn map_bell(path: &Path) -> Option<Mmap> {
     if file.metadata().ok()?.len() < BELL_BYTES {
         file.set_len(BELL_BYTES).ok()?;
     }
-    // SAFETY: the file is only ever read through this map, as an atomic word; nothing makes it shorter.
+    // SAFETY: the file is only ever read through this map, as atomic words; nothing makes it shorter.
     #[allow(unsafe_code)]
     unsafe {
         Mmap::map(&file).ok()
@@ -146,40 +167,58 @@ mod tests {
         let _ = std::fs::remove_dir_all(a.dir());
     }
 
-    /// The bell as the hook rings it: from another map of the same file.
+    /// Writes a word of the bell's page and wakes those who wait for it, as the hook does: through another map of the
+    /// same file.
+    #[cfg(target_os = "linux")]
+    fn put(a: &Answers, at: usize, n: u32) {
+        let path = a.dir().join("bell");
+        let map = map_bell(&path).unwrap();
+        let file = OpenOptions::new().write(true).open(path).unwrap();
+        std::os::unix::fs::FileExt::write_all_at(&file, &n.to_le_bytes(), at as u64).unwrap();
+        // SAFETY: FUTEX_WAKE takes the address of a word in a live map and wakes its waiters.
+        #[allow(unsafe_code)]
+        unsafe {
+            libc::syscall(
+                libc::SYS_futex,
+                map.as_ptr().add(at),
+                libc::FUTEX_WAKE,
+                i32::MAX,
+            );
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn the_bell_wakes_a_wait_at_once() {
         let a = answers("bell");
-        let ring = |n: u32| {
-            let other = map_bell(&a.dir().join("bell")).unwrap();
-            std::os::unix::fs::FileExt::write_all_at(
-                &OpenOptions::new()
-                    .write(true)
-                    .open(a.dir().join("bell"))
-                    .unwrap(),
-                &n.to_le_bytes(),
-                0,
-            )
-            .unwrap();
-            // SAFETY: FUTEX_WAKE takes the address of a word in a live map and wakes its waiters.
-            #[allow(unsafe_code)]
-            unsafe {
-                libc::syscall(libc::SYS_futex, other.as_ptr(), libc::FUTEX_WAKE, i32::MAX);
-            }
-        };
-        ring(1);
+        put(&a, 0, 1);
         std::thread::scope(|s| {
             s.spawn(|| {
                 std::thread::sleep(Duration::from_millis(30));
                 std::fs::write(a.dir().join("z.json"), "there").unwrap();
-                ring(2);
+                put(&a, 0, 2);
             });
             let start = Instant::now();
             assert_eq!(a.read("z.json", Duration::from_secs(5)).unwrap(), "there");
             // well before it would have looked by itself
             assert!(start.elapsed() < LOOK_WITH_BELL - Duration::from_millis(50));
         });
+        let _ = std::fs::remove_dir_all(a.dir());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_is_found_by_its_pid() {
+        let a = answers("counts");
+        // pids 7 and 511 want the same place: the second one takes the next
+        for (slot, pid, n) in [(7, 7, 20), (8, 511, 4)] {
+            put(&a, MAINS + slot * 8, pid);
+            put(&a, MAINS + slot * 8 + 4, n);
+        }
+        assert_eq!(
+            (a.count(7), a.count(511), a.count(9)),
+            (Some(20), Some(4), None)
+        );
         let _ = std::fs::remove_dir_all(a.dir());
     }
 }

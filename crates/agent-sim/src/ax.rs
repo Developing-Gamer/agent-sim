@@ -105,6 +105,9 @@ struct HostedScene {
 #[derive(Deserialize)]
 struct RawDump {
     process: String,
+    /// what `Answers::count` was for the process as it answered (0 from an older hook)
+    #[serde(default)]
+    count: u32,
     windows: Vec<RawWindow>,
     /// the app's web views on screen: x, y, width, height (screen points)
     #[serde(default)]
@@ -112,6 +115,9 @@ struct RawDump {
     /// guest PIDs of the WebContent processes backing the app's visible WKWebViews
     #[serde(default)]
     webview_pids: Vec<u32>,
+    /// where the pages of `webviews` lie, one for each (none from an older hook)
+    #[serde(default)]
+    pages: Vec<Page>,
     /// remote scenes hosted inside the app's visible UI (for example UIActivityViewController / SharingUIService)
     #[serde(default)]
     hosted_scenes: Vec<HostedScene>,
@@ -122,10 +128,23 @@ struct RawDump {
     #[serde(default)]
     screen: Option<[f64; 4]>,
 }
+/// A web page as its app draws it: the process that lays it out and what WebKit calls it (empty while it is being made),
+/// where its first point lies on the screen, how large one of its points is drawn, and how large it is in them.
+#[derive(Deserialize, PartialEq)]
+struct Page {
+    pid: u32,
+    name: String,
+    origin: [f64; 2],
+    scale: [f64; 2],
+    size: [f64; 2],
+}
 #[derive(Deserialize, Clone)]
 struct RawWindow {
     class: String,
     level: f64,
+    /// a web page read in its own points: which of the web views the request named it is in
+    #[serde(default)]
+    view: Option<usize>,
     elements: Vec<RawElement>,
     /// the switches drawn in the window (screen frames)
     #[serde(default)]
@@ -177,20 +196,11 @@ fn role(traits: &[String]) -> &'static str {
     }
 }
 
-/// Unix time in ms, written into a request so the hook can report how long the request waited.
-fn sent_stamp() -> String {
-    let t = std::time::SystemTime::now()
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    format!("{:.0}", t.as_secs_f64() * 1e3)
-}
-
-fn req_payload(stamp: &str, no_occlusion: bool) -> String {
-    if no_occlusion {
-        format!("{stamp} no-occlusion")
-    } else {
-        stamp.to_string()
-    }
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 fn env_no_occlusion() -> bool {
@@ -202,7 +212,7 @@ fn env_no_occlusion() -> bool {
 const SPRINGBOARD: &str = "ax-springboard.json";
 const WEB_CONTENT: &str = "com.apple.WebKit.WebContent";
 
-/// The phone's processes a snapshot asks for their elements, each at most once, and their answers.
+/// The phone's processes a snapshot asks for their elements, and their answers.
 struct Readers<'a> {
     dev: &'a Device,
     answers: &'a Answers,
@@ -221,12 +231,9 @@ impl Readers<'_> {
         Ok(self.known.iter().find(|p| p.1 == inner).map(|p| p.0))
     }
 
-    /// Asks a process (Darling pid) for its elements and does not wait: several can answer at the same time. False
-    /// when there is no such process any more.
-    fn ask(&mut self, inner: u32) -> Result<bool> {
-        if self.asked.contains(&inner) {
-            return Ok(true);
-        }
+    /// Asks a process (Darling pid) for its elements and does not wait: several can answer at the same time. `what`
+    /// is what the request says beside its time. False when there is no such process any more.
+    fn ask_for(&mut self, inner: u32, what: &str) -> Result<bool> {
         let Some(linux) = self.linux_pid(inner)? else {
             return Ok(false);
         };
@@ -234,11 +241,25 @@ impl Readers<'_> {
         let _ = std::fs::remove_file(dir.join(format!("ax-{inner}.json")));
         let _ = std::fs::write(
             dir.join(format!("req-{inner}")),
-            req_payload(&sent_stamp(), self.no_occlusion),
+            // the time lets the hook report how long the request waited
+            format!("{}{what}", unix_ms()),
         );
         phone::ask_hook(dir, linux, inner)?;
         self.asked.insert(inner);
         Ok(true)
+    }
+
+    /// The same, unless it was asked already.
+    fn ask(&mut self, inner: u32) -> Result<bool> {
+        if self.asked.contains(&inner) {
+            return Ok(true);
+        }
+        let what = if self.no_occlusion {
+            " no-occlusion"
+        } else {
+            ""
+        };
+        self.ask_for(inner, what)
     }
 
     fn answer(&self, inner: u32, name: &str, timeout: Duration) -> Result<RawDump> {
@@ -270,47 +291,104 @@ impl Readers<'_> {
         self.answer(inner, &format!("ax-{inner}.json"), timeout)
             .map(Some)
     }
-}
 
-/// Narrows WebContent candidates to the guest PIDs backing the foreground app's visible WKWebViews.
-/// Falls back to all WebContent processes when the hook did not report any PIDs (older hooks or cold web views).
-fn filter_web_procs(procs: Vec<(u32, u32)>, webview_pids: &[u32]) -> Vec<(u32, u32)> {
-    if webview_pids.is_empty() {
-        return procs;
+    /// The same with the web pages it shows, which WebKit lays out in processes of their own, before its windows and in
+    /// its points.
+    fn read_with_pages(&mut self, inner: u32, timeout: Duration) -> Result<Option<RawDump>> {
+        let Some(mut app) = self.read(inner, timeout)? else {
+            return Ok(None);
+        };
+        let mut pages = Vec::new();
+        for again in 0..3 {
+            if app.webviews.is_empty() {
+                break;
+            }
+            pages = web_windows(self, &app);
+            if app.count == 0 || again == 2 || self.answers.count(inner) == Some(app.count) {
+                break;
+            }
+            // It did something meanwhile. A page that loads, scrolls or zooms lies elsewhere by now, and is read again.
+            self.asked.remove(&inner);
+            let Ok(Some(now)) = self.read(inner, timeout) else {
+                break;
+            };
+            let still = now.webviews == app.webviews && now.pages == app.pages;
+            app = now;
+            if still {
+                break;
+            }
+        }
+        pages.append(&mut app.windows);
+        app.windows = pages;
+        Ok(Some(app))
     }
-    procs
-        .into_iter()
-        .filter(|&(_, inner)| webview_pids.contains(&inner))
-        .collect()
 }
 
-/// The elements of the web pages shown in `webviews` (x, y, w, h), in screen points (WebKit reports them so).
-fn web_windows(
-    dev: &Device,
-    answers: &Answers,
-    known: &[(u32, u32)],
-    webviews: &[[f64; 4]],
-    webview_pids: &[u32],
-) -> Vec<RawWindow> {
-    // the processes seen at the start of the snapshot, unless one of the pages' has started since
-    let seen = |pid: &u32| known.iter().any(|p| p.1 == *pid);
-    let procs = if !webview_pids.is_empty() && webview_pids.iter().all(seen) {
-        known.to_vec()
-    } else {
-        phone::process_ids(dev, |_, exe| exe == WEB_CONTENT).unwrap_or_default()
-    };
-    let procs = filter_web_procs(procs, webview_pids);
+/// What a WebContent process is asked for: of each of its pages in `app`'s web views, the size and the part that shows, in
+/// the page's points, where the page lies on the screen, and its name, which tells it from the process's other pages (the
+/// size does when it has none yet).
+fn views_asked(app: &RawDump, pid: u32) -> (String, Vec<usize>) {
+    let (mut what, mut views) = (String::new(), Vec::new());
+    for (i, (p, v)) in app.pages.iter().zip(&app.webviews).enumerate() {
+        if p.pid != pid || p.scale[0] <= 0.0 || p.scale[1] <= 0.0 {
+            continue;
+        }
+        views.push(i);
+        what.push_str(&format!(
+            " view={:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.2},{:.2},{:.6},{:.6},{}",
+            p.size[0],
+            p.size[1],
+            (v[0] - p.origin[0]) / p.scale[0],
+            (v[1] - p.origin[1]) / p.scale[1],
+            v[2] / p.scale[0],
+            v[3] / p.scale[1],
+            p.origin[0],
+            p.origin[1],
+            p.scale[0],
+            p.scale[1],
+            p.name,
+        ));
+    }
+    (what, views)
+}
+
+/// From a page's points to the points of the app that draws it.
+fn place_page(w: &mut RawWindow, page: &Page) {
+    let ([ox, oy], [kx, ky]) = (page.origin, page.scale);
+    for e in &mut w.elements {
+        let [x, y, width, height] = e.frame;
+        e.frame = [ox + x * kx, oy + y * ky, width * kx, height * ky];
+        if let Some(p) = &mut e.point {
+            *p = [ox + p[0] * kx, oy + p[1] * ky];
+        }
+    }
+}
+
+/// The class of a window that is a web page (as the hook in WebKit's process names it).
+const WEB_PAGE: &str = "WebPage";
+
+/// The web pages `app` shows, one window each, in its points.
+fn web_windows(readers: &mut Readers, app: &RawDump) -> Vec<RawWindow> {
+    let mut procs: Vec<u32> = app.webview_pids.clone();
     if procs.is_empty() {
-        return Vec::new();
+        // an older hook, or a web view that has no process yet
+        let web = |_: u32, exe: &str| exe == WEB_CONTENT;
+        let found = phone::process_ids(readers.dev, web).unwrap_or_default();
+        procs = found.iter().map(|p| p.1).collect();
+        readers.known.extend(found);
     }
-    // a page still loading or zooming moves under the reading: read again until two readings agree
-    let (mut last, mut live) = read_web(answers, &procs, webviews, Duration::from_secs(8));
+    let mut last = read_web(readers, app, &mut procs, Duration::from_secs(8));
+    if app.count > 0 {
+        return last;
+    }
+    // An older hook gives screen points, which move under the reading while a page loads or zooms, and does not say
+    // whether they did: another reading, until two agree.
     for _ in 0..3 {
-        if live.is_empty() {
+        if procs.is_empty() {
             break;
         }
         std::thread::sleep(Duration::from_millis(250));
-        let (next, still) = read_web(answers, &live, webviews, Duration::from_secs(3));
+        let next = read_web(readers, app, &mut procs, Duration::from_secs(3));
         let frames = |v: &[RawWindow]| -> Vec<[i64; 4]> {
             v.iter()
                 .flat_map(|w| w.elements.iter())
@@ -321,7 +399,6 @@ fn web_windows(
         if !next.is_empty() {
             last = next;
         }
-        live = still;
         if same {
             break;
         }
@@ -329,75 +406,58 @@ fn web_windows(
     last
 }
 
-/// One reading: signals each WebContent process and takes the answers that come within `budget`. Returns the
-/// windows and the processes that have pages (worth asking again).
+/// One reading: asks each WebContent process and takes the answers that come within `budget`. Leaves in `procs` those
+/// that have pages (worth asking again).
 fn read_web(
-    answers: &Answers,
-    procs: &[(u32, u32)],
-    webviews: &[[f64; 4]],
+    readers: &mut Readers,
+    app: &RawDump,
+    procs: &mut Vec<u32>,
     budget: Duration,
-) -> (Vec<RawWindow>, Vec<(u32, u32)>) {
-    let dir = answers.dir();
-    let file = |inner: u32| dir.join(format!("ax-{inner}.json"));
-    let stamp = |inner: u32| {
-        std::fs::metadata(file(inner))
-            .and_then(|m| m.modified())
-            .ok()
-    };
-    // an answer is new when its file changed after the signal; an in-flight one is never deleted
-    let before: Vec<_> = procs.iter().map(|&(_, i)| stamp(i)).collect();
-    for &(linux, inner) in procs {
-        // the hook's watcher thread picks this up within 150 ms; the signal is the fast path when it gets through
-        let _ = std::fs::write(dir.join(format!("req-{inner}")), sent_stamp());
-        let _ = phone::ask_hook(dir, linux, inner);
-    }
-    let mut pending: Vec<usize> = (0..procs.len()).collect();
+) -> Vec<RawWindow> {
+    let start = Instant::now();
+    let asked: Vec<(u32, Vec<usize>)> = procs
+        .iter()
+        .filter_map(|&pid| {
+            let (what, views) = views_asked(app, pid);
+            matches!(readers.ask_for(pid, &what), Ok(true)).then_some((pid, views))
+        })
+        .collect();
+    procs.clear();
     let mut out = Vec::new();
-    let mut live = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    answers.until(budget, || {
-        pending.retain(|&k| {
-            let (_, inner) = procs[k];
-            let now = stamp(inner);
-            if now.is_none() || now == before[k] {
-                return true;
+    let mut seen = HashSet::new();
+    for (pid, views) in asked {
+        let left = budget.saturating_sub(start.elapsed());
+        let Ok(d) = readers.answer(pid, &format!("ax-{pid}.json"), left) else {
+            continue;
+        };
+        if d.windows.iter().any(|w| !w.elements.is_empty()) {
+            procs.push(pid);
+        }
+        for mut w in d.windows {
+            // the web view it is in; an older hook gives screen points and does not say
+            let view = w.view.and_then(|v| views.get(v)).copied();
+            if let Some(i) = view {
+                place_page(&mut w, &app.pages[i]);
             }
-            let Ok(d) = std::fs::read_to_string(file(inner))
-                .map_err(anyhow::Error::from)
-                .and_then(|t| Ok(serde_json::from_str::<RawDump>(&t)?))
-            else {
-                return true; // written but not complete yet
+            let shown = match view {
+                Some(i) => &app.webviews[i..=i],
+                None => &app.webviews[..],
             };
-            if d.windows.iter().any(|w| !w.elements.is_empty()) {
-                live.push(procs[k]);
-            }
-            for w in d.windows {
-                let mut elements = Vec::new();
-                for e in w.elements {
-                    let (cx, cy) = (e.frame[0] + e.frame[2] / 2.0, e.frame[1] + e.frame[3] / 2.0);
-                    let inside = webviews.iter().any(|v| {
-                        cx >= v[0] && cx <= v[0] + v[2] && cy >= v[1] && cy <= v[1] + v[3]
-                    });
-                    let key = format!(
-                        "{:?}{:?}{:.0}{:.0}",
+            w.elements.retain(|e| {
+                let (cx, cy) = (e.frame[0] + e.frame[2] / 2.0, e.frame[1] + e.frame[3] / 2.0);
+                let inside = shown
+                    .iter()
+                    .any(|v| cx >= v[0] && cx <= v[0] + v[2] && cy >= v[1] && cy <= v[1] + v[3]);
+                inside
+                    && seen.insert(format!(
+                        "{:?}{:?}{:.0} {:.0}",
                         e.label, e.value, e.frame[0], e.frame[1]
-                    );
-                    if inside && seen.insert(key) {
-                        elements.push(e);
-                    }
-                }
-                out.push(RawWindow {
-                    class: "WebPage".into(),
-                    level: 0.0,
-                    elements,
-                    switches: Vec::new(),
-                });
-            }
-            false
-        });
-        pending.is_empty().then_some(())
-    });
-    (out, live)
+                    ))
+            });
+            out.push(w);
+        }
+    }
+    out
 }
 
 /// Whether the Linux process `pid` runs the executable `exe`.
@@ -406,6 +466,25 @@ fn runs(pid: u32, exe: &str) -> bool {
         let argv0 = c.split(|b| *b == 0).next().unwrap_or_default();
         argv0.rsplit(|b| *b == b'/').next() == Some(exe.as_bytes())
     })
+}
+
+/// The windows of an app and whose they are, in reading order: the web pages it shows, then its own, topmost first.
+fn windows_of(app: &RawDump) -> Vec<(&str, &RawWindow)> {
+    let page = |w: &RawWindow| w.class == WEB_PAGE;
+    let owner = |w| {
+        if page(w) {
+            "WebContent"
+        } else {
+            app.process.as_str()
+        }
+    };
+    let mut v: Vec<_> = app.windows.iter().map(|w| (owner(w), w)).collect();
+    v.sort_by(|a, b| {
+        page(b.1)
+            .cmp(&page(a.1))
+            .then(b.1.level.total_cmp(&a.1.level))
+    });
+    v
 }
 
 fn on_screen(frame: [f64; 4], bounds: (f64, f64)) -> bool {
@@ -672,7 +751,7 @@ fn take(dev: &Device, no_occlusion: bool, last: bool) -> Result<Option<Snapshot>
     let modal = if front.hosted_pid > 0 && !cover_sheet && !switcher {
         // its frames are in its own scene's points: the app's view showing that scene says where it is
         let _ = readers.ask(front.pid);
-        match readers.read(front.hosted_pid, Duration::from_secs(3)) {
+        match readers.read_with_pages(front.hosted_pid, Duration::from_secs(3)) {
             Ok(Some(mut d)) => {
                 if let Some(f) = host_scene_frame(&mut readers, front.pid, front.hosted_pid) {
                     translate_scene_windows(&mut d.windows, f);
@@ -693,7 +772,7 @@ fn take(dev: &Device, no_occlusion: bool, last: bool) -> Result<Option<Snapshot>
     let app = if cover_sheet || switcher || modal.is_some() || modal_not_answering || !in_front {
         None
     } else {
-        match readers.read(front.pid, Duration::from_secs(3)) {
+        match readers.read_with_pages(front.pid, Duration::from_secs(3)) {
             Ok(Some(d)) => Some(d),
             // (SpringBoard did not read the home screen, as it took the app to be over it)
             Ok(None) if !last => return Ok(None),
@@ -712,7 +791,7 @@ fn take(dev: &Device, no_occlusion: bool, last: bool) -> Result<Option<Snapshot>
             let _ = readers.ask(scene.pid);
         }
         for scene in a.hosted_scenes.iter().rev() {
-            if let Ok(Some(mut d)) = readers.read(scene.pid, Duration::from_secs(3))
+            if let Ok(Some(mut d)) = readers.read_with_pages(scene.pid, Duration::from_secs(3))
                 && d.windows.iter().any(|w| !w.elements.is_empty())
             {
                 translate_scene_windows(&mut d.windows, scene.frame);
@@ -720,14 +799,6 @@ fn take(dev: &Device, no_occlusion: bool, last: bool) -> Result<Option<Snapshot>
             }
         }
     }
-
-    // web views: their content is in WebKit's WebContent processes, in points from the web view's content origin
-    let mut web = match &app {
-        Some(a) if !a.webviews.is_empty() => {
-            web_windows(dev, &answers, &readers.known, &a.webviews, &a.webview_pids)
-        }
-        _ => Vec::new(),
-    };
 
     // an app built for an older iOS lays out on an older phone's screen that the phone zooms up to its own: its
     // points (and those of the scenes and web pages it shows) become screen points
@@ -741,9 +812,7 @@ fn take(dev: &Device, no_occlusion: bool, last: bool) -> Result<Option<Snapshot>
         zoom_windows(&mut m.windows, zoom(m.screen, screen));
     }
     if let Some(a) = &mut app {
-        let k = zoom(a.screen, screen);
-        zoom_windows(&mut a.windows, k);
-        zoom_windows(&mut web, k);
+        zoom_windows(&mut a.windows, zoom(a.screen, screen));
     }
 
     // reading order: system alerts (and the Cover Sheet when locked / Notification Center) over everything,
@@ -766,20 +835,13 @@ fn take(dev: &Device, no_occlusion: bool, last: bool) -> Result<Option<Snapshot>
     if cover_sheet {
         // the Cover Sheet (Lock Screen or Notification Center) and status bar only: what is behind it cannot be reached
     } else if let Some(m) = &modal {
-        let mut v: Vec<_> = m.windows.iter().map(|w| (m.process.as_str(), w)).collect();
-        v.sort_by(|x, y| y.1.level.total_cmp(&x.1.level));
-        parts.extend(v);
+        parts.extend(windows_of(m));
     } else if !modal_not_answering {
         for m in &scene_modals {
-            let mut v: Vec<_> = m.windows.iter().map(|w| (m.process.as_str(), w)).collect();
-            v.sort_by(|x, y| y.1.level.total_cmp(&x.1.level));
-            parts.extend(v);
+            parts.extend(windows_of(m));
         }
-        parts.extend(web.iter().map(|w| ("WebContent", w)));
         if let Some(a) = &app {
-            let mut v: Vec<_> = a.windows.iter().map(|w| (a.process.as_str(), w)).collect();
-            v.sort_by(|x, y| y.1.level.total_cmp(&x.1.level));
-            parts.extend(v);
+            parts.extend(windows_of(a));
         } else if !app_not_answering {
             parts.extend(sb_windows(&|w| {
                 w.level <= 1000.0
@@ -1206,14 +1268,47 @@ mod tests {
     }
 
     #[test]
-    fn filter_web_procs_scopes_to_visible_webviews() {
-        let procs = vec![(1001, 24445), (1002, 24999)];
-        assert_eq!(filter_web_procs(procs.clone(), &[]), procs);
+    fn a_web_page_is_asked_for_by_name_and_placed_on_the_screen() {
+        // a page 980 points wide shown at 0.4 of its size, scrolled 200 points down, and another process's page
+        let app: RawDump = serde_json::from_str(
+            r#"{"process":"App","windows":[{"class":"UIWindow","level":0,"elements":[]}],
+                "webviews":[[0,62,402,812],[10,10,100,100]],"webview_pids":[7,8],
+                "pages":[{"pid":7,"name":"7FE57019","origin":[0,-138],"scale":[0.4,0.4],"size":[980,4000]},
+                         {"pid":8,"name":"","origin":[10,10],"scale":[1,1],"size":[100,100]}]}"#,
+        )
+        .unwrap();
+        let (what, views) = views_asked(&app, 7);
         assert_eq!(
-            filter_web_procs(procs.clone(), &[24999]),
-            vec![(1002, 24999)]
+            what,
+            " view=980.0,4000.0,0.0,500.0,1005.0,2030.0,0.00,-138.00,0.400000,0.400000,7FE57019"
         );
-        assert!(filter_web_procs(procs, &[99999]).is_empty());
+        assert_eq!(views, [0]);
+        assert_eq!(views_asked(&app, 8).1, [1]);
+        let d: RawDump = serde_json::from_str(
+            r#"{"process":"WebContent","windows":[{"class":"WebPage","level":0,"view":0,"elements":[
+                {"label":"Go","value":null,"hint":null,"id":null,"traits":["link"],
+                 "frame":[100,600,50,20],"point":[105,605]}]}]}"#,
+        )
+        .unwrap();
+        let mut page = d.windows[0].clone();
+        assert_eq!(page.view, Some(0));
+        place_page(&mut page, &app.pages[0]);
+        let close = |a: &[f64], b: &[f64]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9);
+        assert!(close(&page.elements[0].frame, &[40.0, 102.0, 20.0, 8.0]));
+        assert!(close(&page.elements[0].point.unwrap(), &[42.0, 104.0]));
+        // the page is read before the app's own windows, whatever their level
+        let mut app = app;
+        app.windows.insert(0, page);
+        app.windows[1].level = 10.0;
+        let owners: Vec<_> = windows_of(&app).iter().map(|(o, _)| *o).collect();
+        assert_eq!(owners, ["WebContent", "App"]);
+        // an older hook says neither where its pages are nor which one it answers for
+        let old: RawDump = serde_json::from_str(
+            r#"{"process":"App","windows":[{"class":"WebPage","level":0,"elements":[]}],"webviews":[[0,62,402,812]]}"#,
+        )
+        .unwrap();
+        assert_eq!(views_asked(&old, 7), (String::new(), vec![]));
+        assert_eq!(old.windows[0].view, None);
     }
 
     #[test]
@@ -1253,6 +1348,7 @@ mod tests {
         let portrait_win = RawWindow {
             class: "UIWindow".into(),
             level: 0.0,
+            view: None,
             elements: vec![
                 RawElement {
                     label: Some("Top".into()),
@@ -1278,6 +1374,7 @@ mod tests {
         let landscape_win = RawWindow {
             class: "UIWindow".into(),
             level: 0.0,
+            view: None,
             elements: vec![RawElement {
                 label: Some("Tabs".into()),
                 value: None,
@@ -1322,19 +1419,11 @@ mod tests {
     }
 
     #[test]
-    fn req_payload_encodes_no_occlusion_flag() {
-        assert_eq!(req_payload("1700000000000", false), "1700000000000");
-        assert_eq!(
-            req_payload("1700000000000", true),
-            "1700000000000 no-occlusion"
-        );
-    }
-
-    #[test]
     fn translate_scene_windows_offsets_popover_local_frames() {
         let mut wins = vec![RawWindow {
             class: "_UIHostedWindow".into(),
             level: 0.0,
+            view: None,
             elements: vec![RawElement {
                 label: Some("Copy".into()),
                 value: None,
@@ -1375,6 +1464,7 @@ mod tests {
         let mut wins = vec![RawWindow {
             class: "UIWindow".into(),
             level: 0.0,
+            view: None,
             elements: vec![RawElement {
                 label: Some("Cancel".into()),
                 value: None,
