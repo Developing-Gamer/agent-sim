@@ -259,18 +259,15 @@ runtime_root() {
 	return 1
 }
 
-# Apps and ExtensionKit extensions translate their own code as they run, without x86Sim's pre-translated image, in a full code
-# cache of their own. x86Sim gives each process one code cache of at most 2000 MB and puts the image (up to about
-# 1736 MB) in it, leaving about 260 MB for what the process translates itself. With app accessibility on, which
-# snapshot needs, apps ran past that (SpringBoard, Safari, Maps, Photos, Files, the photo picker): dynarmic stopped them
-# ("shared code cache full"), and SpringBoard restarted over and over. Daemons, most of a phone's memory, keep the
-# image. Programs are named by executable, from the runtime's and the installed apps' bundles; AGENT_SIM_JIT_LIVE=0
-# keeps the image for every program.
-# x86Sim 0.8.0 reworked the code cache's overflow handling: on 0.8.1 the same apps launch and snapshot with
-# AGENT_SIM_JIT_LIVE=0 and no "cache full" in the log. The setting stays on by default because every benchmark in
-# docs/BENCHMARKS.md ran with it, and it is needed on 0.7.x.
+# Every program runs on x86Sim's pre-translated image. With AGENT_SIM_JIT_LIVE=1, apps and ExtensionKit extensions do
+# not: each translates the system's code itself as it runs, into a code cache of its own, which x86Sim keeps in a file.
+# That was the default while x86Sim stopped a program whose own translations did not fit beside the image ("shared code
+# cache full"): with app accessibility on, which snapshot needs, SpringBoard, Safari, Maps, Photos and Files got there.
+# Since 0.8.0 the cache goes on in a second region when it is full. The files were what made apps start slowly: an app
+# reads its own on its main thread before anything else, and it grows with use (348 MB for Settings: 13 to 20 s).
+# Programs are named by executable, from the runtime's and the installed apps' bundles.
 live_room_lines() {
-	[ "${AGENT_SIM_JIT_LIVE:-1}" = 1 ] || return 0
+	[ "${AGENT_SIM_JIT_LIVE:-0}" = 1 ] || return 0
 	local rr
 	rr=$(runtime_root) || rr=
 	python3 -I - "$rr" "$DIR/data/Containers/Bundle/Application" <<'PY' >>"$PENV" || true
@@ -583,7 +580,7 @@ wait)
 	done
 	;;
 penv)
-	# after an install: the new app's executable gets its own code cache too (live_room_lines)
+	# after an install: with AGENT_SIM_JIT_LIVE=1 the new app's executable gets its own code cache too (live_room_lines)
 	ensure_penv
 	;;
 accessibility)

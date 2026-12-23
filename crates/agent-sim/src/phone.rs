@@ -262,17 +262,13 @@ pub fn x86sim_command(dev: &Device, args: &[&str]) -> Result<Command> {
 }
 
 /// x86Sim's `X86SIM_APP_AOT` for the commands that install or uninstall an app (`test` installs the app and the test
-/// runner): "0" unless installed apps use the shared pre-translated image. x86Sim translates an installed app ahead of
-/// time into that image and rebuilds the image after an uninstall (20 to 64 s an install, 14 to 16 s an uninstall,
-/// measured with a one-screen app), but phone.sh runs every installed app on its own code cache without the image
-/// (X86SIM_A64_AOT=0, docs/KNOWN_ISSUES.md), so that work was never used: without it an install takes 2 to 3 s and an
-/// uninstall half a second. An app a test run installs keeps the image, without its own code in it, until phone.sh makes
-/// its list of installed apps again. With `AGENT_SIM_JIT_LIVE=0` apps use the image, and x86Sim's default stands; an
-/// `X86SIM_APP_AOT` set by the caller always does.
+/// runner): "0", unless the caller set it. x86Sim translates an installed app's own code ahead of time into the
+/// pre-translated image, and rebuilds the image after an uninstall: 20 to 64 s an install and 14 to 16 s an uninstall,
+/// measured with a one-screen app, against 2 to 3 s and half a second without. The system's code, which is most of what
+/// an app runs, is in the image either way; its own is translated as it runs.
 fn app_aot(args: &[&str]) -> Option<&'static str> {
     let installs = matches!(args.first(), Some(&"install" | &"uninstall" | &"test"));
-    let live = std::env::var("AGENT_SIM_JIT_LIVE").map_or(true, |v| v != "0");
-    (installs && live && std::env::var_os("X86SIM_APP_AOT").is_none()).then_some("0")
+    (installs && std::env::var_os("X86SIM_APP_AOT").is_none()).then_some("0")
 }
 
 /// Like x86sim_run, but fails with x86Sim's own message when it fails.
