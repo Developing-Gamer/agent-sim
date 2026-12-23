@@ -1,0 +1,12 @@
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ arm64-ios-simulator ]
+install-name:    '/usr/lib/libSystem.B.dylib'
+exports:
+  - targets:         [ arm64-ios-simulator ]
+    symbols:         [ __exit, _atoi, _clock_gettime_nsec_np, _fflush, _fork, _kill, _mach_host_self,
+                       _mach_make_memory_entry_64, _mach_msg, _mach_port_allocate, _mach_port_deallocate,
+                       _mach_port_extract_right, _mach_port_mod_refs, _mach_reply_port, _mach_task_self_,
+                       _mach_vm_allocate, _mach_vm_deallocate, _mach_vm_map, _memset, _mmap, _mprotect, _printf,
+                       _strcmp, _task_for_pid, _usleep, _waitpid, dyld_stub_binder ]
+...
