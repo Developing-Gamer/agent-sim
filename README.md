@@ -250,5 +250,5 @@ LGPL-3.0-or-later), with [Tesseract](https://github.com/tesseract-ocr/tesseract)
 
 ## License
 
-[Apache-2.0](LICENSE), except the patches in `patches/x86sim`, which follow x86Sim's GPL-3.0-or-later, and the patch
-in `patches/reims-qemu`, which follows QEMU's GPL-2.0-or-later.
+[Apache-2.0](LICENSE), except the patches in `patches/x86sim`, which follow x86Sim's GPL-3.0-or-later, and what is in
+`patches/reims-qemu`, which follows QEMU's GPL-2.0-or-later.

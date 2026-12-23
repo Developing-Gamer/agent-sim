@@ -25,9 +25,10 @@ use vm::{Config, Display};
 pub enum MacCmd {
     /// Check what a macOS VM needs on this host (KVM, the CPU, Vulkan, the kernel, the builds) and say what is missing.
     Doctor,
-    /// Build the host side: QEMU with Reims vGPU, reims-ctl and reims-util, and the OCR tools (scripts/mac-host.sh).
+    /// Set up the host side: Reims vGPU's own release of its QEMU, reims-ctl and reims-util, and the OCR tools
+    /// (scripts/mac-host.sh). `source` builds Reims from source instead.
     Build {
-        #[arg(value_parser = ["all", "deps", "reims"], default_value = "all")]
+        #[arg(value_parser = ["all", "deps", "reims", "source"], default_value = "all")]
         what: String,
     },
     /// Install macOS 26 from Apple's recovery image with no clicks, provision it, and keep it as the golden image

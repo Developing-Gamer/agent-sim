@@ -8,7 +8,8 @@
 //!   own while it is being installed), its own OpenCore overlay and OVMF variables, `qmp.sock`, `qemu.pid`,
 //!   `qemu.log`.
 //! - `id_ed25519`: the SSH key every Mac authorises for its user.
-//! - `qemu`: a link to the QEMU build, and `ReimsGraphics.rom`, that build's option ROM (scripts/mac-host.sh).
+//! - `qemu` and `reims-ctl`: links to the programs in use, and `ReimsGraphics.rom`, the option ROM that belongs to them
+//!   (scripts/mac-host.sh).
 
 use super::qmp::Qmp;
 use anyhow::{Context, Result, bail};
@@ -49,7 +50,7 @@ pub fn pick(name: Option<&str>) -> String {
         .unwrap_or_else(|| "mac".into())
 }
 
-/// The QEMU binary: `$AGENT_SIM_MAC_QEMU`, else the build scripts/mac-host.sh linked.
+/// The QEMU binary: `$AGENT_SIM_MAC_QEMU`, else the one scripts/mac-host.sh linked.
 pub fn qemu_binary() -> Result<PathBuf> {
     if let Some(q) = std::env::var_os("AGENT_SIM_MAC_QEMU") {
         return Ok(PathBuf::from(q));
@@ -57,7 +58,7 @@ pub fn qemu_binary() -> Result<PathBuf> {
     let q = home()?.join("qemu/bin/qemu-system-x86_64");
     if !q.exists() {
         bail!(
-            "QEMU with Reims vGPU is not built ({} is missing): run `agent-sim mac build`",
+            "QEMU with Reims vGPU is not set up ({} is missing): run `agent-sim mac build`",
             q.display()
         );
     }
@@ -74,7 +75,7 @@ pub fn qemu_img() -> Result<PathBuf> {
     })
 }
 
-/// The option ROM of the build scripts/mac-host.sh made.
+/// The option ROM of the Reims scripts/mac-host.sh set up.
 pub fn graphics_rom() -> Option<PathBuf> {
     let rom = home().ok()?.join("ReimsGraphics.rom");
     rom.is_file().then_some(rom)
@@ -373,11 +374,11 @@ impl Config {
     }
 }
 
-/// Where scripts/mac-host.sh keeps reims-ctl's source, relative to the Mac home.
+/// Where scripts/mac-host.sh keeps reims-ctl's source (this one file of it with a release), relative to the Mac home.
 const REIMS_CTL_QEMU_RS: &str = "src/reims-vgpu/crates/reims-ctl/src/qemu.rs";
 
 /// The key macOS reads from the SMC. agent-sim doesn't carry it: `$AGENT_SIM_MAC_SMC_KEY` when set, else `smc-key` in
-/// the Mac home, which is copied the first time from the reims-ctl source `agent-sim mac build` fetched and built.
+/// the Mac home, which is copied the first time from the reims-ctl source `agent-sim mac build` fetched.
 pub fn smc_key() -> Result<String> {
     let key = match std::env::var("AGENT_SIM_MAC_SMC_KEY") {
         Ok(k) => k,
