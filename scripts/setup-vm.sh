@@ -331,6 +331,21 @@ aot_status() {
 	[[ $s =~ ([0-9]+)" failed" ]] && failed=${BASH_REMATCH[1]}
 	return 0
 }
+# Clears away what an earlier translator made in $1, x86Sim's cache for this runtime, as nothing reads it any more. The
+# records of its image have to go as well: by them x86Sim gives each library the place it had before, and what then does
+# not fit is left out (a quarter of the libraries after an update from 0.3.1).
+drop_other_translators() {
+	local now old
+	[[ $image =~ ^"image "([0-9a-f]+-[0-9a-f]+)\.aot ]] || return 0
+	now=${BASH_REMATCH[1]}
+	find "$1" -maxdepth 1 -type f \( -name '*.bin' -o -name '*.live' -o -name '*.stubs' \) ! -name "$now.*" -delete \
+		2>/dev/null || true
+	old=$(jq -r '.image.file // empty' "$1/aot/manifest.json" 2>/dev/null) || true
+	old=${old##*/}
+	if [ -n "$old" ] && [ "$old" != "$now.aot" ]; then
+		flock "$1/aot/lock" rm -rf "$1/aot/manifest.json" "$1/aot/chunks" "$1/$old" "$1/$old".*
+	fi
+}
 # whether it has nearly all of its code, as last read
 pretranslated() { [ "$chunks" != 0 ] && [ $((good * 10)) -ge $((chunks * 9)) ]; }
 trained=$DIR/.agent-sim-trained
@@ -380,6 +395,7 @@ pretranslate() {
 	rm -f "$jc/aot/measure.json" # of a setup that was stopped
 	find "$jc" -maxdepth 1 -name '*.x86sim-spawn-*' -delete 2>/dev/null || true # left by spawned programs before patches/x86sim/0048
 	aot_status
+	drop_other_translators "$jc"
 	! pretranslated || return 0
 	log "Pre-translating the runtime's code, so the phone does not translate it as it runs"
 	if [ "$failed" -gt 0 ]; then
