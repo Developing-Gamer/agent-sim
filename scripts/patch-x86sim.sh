@@ -87,33 +87,61 @@ marked() {
 	for f in "$@"; do [ "$(cat "$f.patches" 2>/dev/null)" = "$sha" ] || return 1; done
 }
 
+# Puts the patches $@ (none: x86Sim's own scripts again) on the scripts in each installed copy of x86Sim, the AppImage's
+# payload and x86Sim's data directory. Each script is made anew from x86Sim's own, which is kept as <file>.orig, and
+# replaced by rename when it comes out different from what is there: so a patch can build on the one before it, and be
+# another one in the next agent-sim.
+patch_scripts() {
+	local root work f p i
+	local -a files
+	mapfile -t files < <(sed -n 's|^+++ b/\([^\t]*\).*|\1|p' /dev/null "${CLI_PATCHES[@]}" | sort -u)
+	for root in "$ROOT/x86sim-$X86SIM_VERSION/usr/share/x86sim/payload" "$DATA"/app/"$X86SIM_VERSION"*; do
+		[ -d "$root/cli" ] || continue
+		work=$(mktemp -d)
+		for f in "${files[@]}"; do
+			[ -f "$root/$f" ] || continue
+			mkdir -p "$work/$(dirname "$f")"
+			cp -p "$root/$f" "$work/$f"
+			[ ! -e "$root/$f.orig" ] || cp -p "$root/$f.orig" "$work/$f"
+		done
+		# agent-sim up to 0.3.1 patched them in place and kept no original: its patches are undone first, the last one first
+		for ((i = ${#CLI_PATCHES[@]} - 1; i >= 0; i--)); do
+			p=${CLI_PATCHES[i]}
+			if patch -s -p1 -d "$work" --dry-run -R -f <"$p" >/dev/null 2>&1; then
+				patch -s -p1 -d "$work" -R -f --no-backup-if-mismatch <"$p" >/dev/null
+			fi
+		done
+		for f in "${files[@]}"; do
+			[ ! -f "$work/$f" ] || [ -e "$root/$f.orig" ] || cp -p "$work/$f" "$root/$f.orig"
+		done
+		for p in "$@"; do
+			if patch -s -p1 -d "$work" --dry-run -f <"$p" >/dev/null 2>&1; then
+				patch -s -p1 -d "$work" -f --no-backup-if-mismatch <"$p" >/dev/null
+			else
+				echo "patch-x86sim.sh: $(basename "$p") does not apply to $root (that script changed); skipping it" >&2
+			fi
+		done
+		for f in "${files[@]}"; do
+			if [ -f "$work/$f" ] && ! cmp -s "$work/$f" "$root/$f"; then
+				cp -p "$work/$f" "$root/$f.new" && mv -f "$root/$f.new" "$root/$f"
+				[ $# -eq 0 ] || echo "patch-x86sim.sh: installed the patched $f in $root"
+			fi
+		done
+		rm -rf "$work"
+	done
+}
+
 if [ "${1:-}" = restore ]; then
 	restore "${LIBS[@]}"
 	restore "${SERVERS[@]}"
-	for p in "${CLI_PATCHES[@]}"; do
-		for root in "$ROOT/x86sim-$X86SIM_VERSION/usr/share/x86sim/payload" "$DATA"/app/"$X86SIM_VERSION"*; do
-			[ -d "$root/cli" ] || continue
-			patch -s -p1 -d "$root" --dry-run -R -f <"$p" >/dev/null 2>&1 &&
-				patch -s -p1 -d "$root" -R -f --no-backup-if-mismatch <"$p" >/dev/null
-		done
-	done
+	patch_scripts
 	exit 0
 fi
 
 sha_of() { [ $# -eq 0 ] || cat "$@" | sha256sum | cut -d' ' -f1; }
 
-# --- x86Sim's scripts: patched in place in each installed copy (the AppImage's payload and x86Sim's data directory).
-# Cheap and idempotent, so done on every run, before the builds' early exit.
-for p in "${CLI_PATCHES[@]}"; do
-	for root in "$ROOT/x86sim-$X86SIM_VERSION/usr/share/x86sim/payload" "$DATA"/app/"$X86SIM_VERSION"*; do
-		[ -d "$root/cli" ] || continue
-		if patch -s -p1 -d "$root" --dry-run -f <"$p" >/dev/null 2>&1; then
-			patch -s -p1 -d "$root" -f --no-backup-if-mismatch <"$p" >/dev/null && echo "patch-x86sim.sh: $(basename "$p") in $root"
-		elif ! patch -s -p1 -d "$root" --dry-run -R -f <"$p" >/dev/null 2>&1; then
-			echo "patch-x86sim.sh: $(basename "$p") does not apply to $root (that script changed); skipping it" >&2
-		fi
-	done
-done
+# --- x86Sim's scripts. Cheap, so done on every run, before the builds' early exit.
+patch_scripts "${CLI_PATCHES[@]}"
 
 JIT_SHA=$(sha_of "${JIT_PATCHES[@]}" ${DYNARMIC:+"$PATCHES/dynarmic.commit"})
 DS_SHA=$(sha_of "${DS_PATCHES[@]}")
