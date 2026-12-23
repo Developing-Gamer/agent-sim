@@ -1134,8 +1134,22 @@ static id hit_at(id wins, Pt p) {
 	return hit;
 }
 
+// Whether the view that gets a touch at p (`hit`) has a list there that shows and is on, and so should get it. SwiftUI
+// brings a list back before it lets touches through to it: in Settings that takes up to 0.6 s after its search. It never
+// does at the edge of the screen that a list goes on behind. (A list that is only a picture on a button looks the same.)
+static bool asleep(id v, Pt p, bool hit) {
+	if (!v || (!hit && (!is_visible(v) || !getb(v, "isUserInteractionEnabled")))) return false;
+	if (!hit && kind(v, "UIScrollView")) {
+		Rect f = frame_of(v);
+		return p.x >= f.x && p.x <= f.x + f.w && p.y >= f.y && p.y <= f.y + f.h;
+	}
+	id subs = get(v, "subviews");
+	for (unsigned long i = count(subs); i-- > 0;) if (asleep(at(subs, i), p, false)) return true;
+	return false;
+}
+
 // What gets a touch at p that is meant for something on a page of the app (or on a web page): "keyboard", "bar" (*bar is
-// which one) or, when nothing lies over it there, NULL.
+// which one), "asleep" when the list there takes none, or NULL when it gets where it is meant to.
 static const char *covers(id wins, Pt p, bool web, bool keyboard, id *bar) {
 	Rect k = g_keyboard;
 	if (keyboard && k.h > 0 && p.x >= k.x && p.x <= k.x + k.w && p.y >= k.y && p.y <= k.y + k.h) return "keyboard";
@@ -1146,7 +1160,8 @@ static const char *covers(id wins, Pt p, bool web, bool keyboard, id *bar) {
 		*bar = v;
 		return "bar";
 	}
-	return web && hit ? "bar" : NULL;  // (a browser's own bar need be none of UIKit's)
+	if (web) return hit ? "bar" : NULL;  // (a browser's own bar need be none of UIKit's)
+	return asleep(hit, p, true) ? "asleep" : NULL;
 }
 
 // The view that the element with this frame is in, of those read last.
@@ -1191,8 +1206,8 @@ static bool scroll_around(id view, double by) {
 // the element with this frame (<web>: of a web page)? A snapshot has what lies behind the bars and the keyboard, too; and
 // the bar at the bottom of a page stays for up to a second after that page has made way for another. The answer: "ok <x>
 // <y>", where a touch does get to it: there, or at another place of the element. "moved": nowhere, so what it is in was
-// scrolled. Else what lies over it: "bar" or "keyboard" (with <keyboard> 0 that does not count: text gets into a field
-// behind it).
+// scrolled. "asleep": the list that it is in takes no touches at all, yet. Else what lies over it: "bar" or "keyboard"
+// (with <keyboard> 0 that does not count: text gets into a field behind it).
 static void reach(const char *req, const char *answer) {
 	Pt p;
 	Rect f;
