@@ -103,6 +103,7 @@ static const struct { unsigned long bit; const char *name; } kTraits[] = {
 	{1ul << 9, "updates-frequently"}, {1ul << 10, "search-field"}, {1ul << 12, "adjustable"},
 	{1ul << 13, "allows-direct-interaction"}, {1ul << 14, "causes-page-turn"}, {1ul << 16, "header"},
 	{1ul << 18, "text-field"},  // UIKit's private text entry trait: native and web text fields, search fields
+	{1ul << 21, "editing"},     // another private one: a text field that has the cursor
 };
 
 // From one coordinate system into another: where its corner lies, and how large its points are.

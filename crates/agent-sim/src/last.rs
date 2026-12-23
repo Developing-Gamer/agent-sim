@@ -19,6 +19,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// How long the focus takes to reach a text field that was tapped (a web field above all): what is typed before that
 /// lands elsewhere.
 const FOCUS: Duration = Duration::from_millis(1200);
+/// The same while another field still has it: a busy page can take longer, and what is typed would go there.
+const ELSEWHERE: Duration = Duration::from_secs(5);
 /// How long a key takes at most until the app has it. Text goes to the app by a shorter way and could overtake it.
 const KEY: Duration = Duration::from_millis(100);
 /// How long an app does nothing once it is done with the text it got: longer than from one step to the next of what it
@@ -203,12 +205,79 @@ fn app_done(dev: &Device, timeout: Duration) -> bool {
     let Ok(answers) = Answers::open(dev) else {
         return false;
     };
-    matches!(answers.front(), Ok(Some(pid)) if answers.rests(pid, DONE, timeout))
+    matches!(answers.front(), Ok(Some(pid)) if answers.rests(&[pid], DONE, timeout))
 }
 
-/// A text field was tapped: `before_typing` waits until it has the focus.
-pub fn field_tapped(dev: &Device) {
-    let _ = file(dev, "field-tapped").and_then(|f| Ok(std::fs::write(f, "")?));
+/// The text field at this point was tapped: `focus` waits until it has the cursor.
+pub fn field_tapped(dev: &Device, at: (f64, f64)) {
+    // by its reference, which it keeps when the page makes room for the keyboard
+    let field = ax::field_at(dev, at).unwrap_or_default();
+    let _ = file(dev, "field-tapped").and_then(|f| Ok(std::fs::write(f, field)?));
+}
+
+/// The processes that a text field's page is in, to know when they are done with something. (None of them where the field
+/// does not say that it has the cursor.)
+pub struct Page {
+    answers: Option<Answers>,
+    pids: Vec<u32>,
+}
+
+impl Page {
+    /// Presses keys and waits until the page has done what they do: text goes to it by a shorter way, and would come
+    /// before them on a busy phone.
+    pub fn press(&self, keys: impl FnOnce() -> Result<()>) -> Result<()> {
+        let before = self.answers.as_ref().and_then(|a| a.counts(&self.pids));
+        keys()?;
+        match (&self.answers, before) {
+            (Some(answers), Some(before)) if !before.is_empty() => {
+                answers.changed(&before, FOCUS);
+                answers.rests(&self.pids, DONE, FOCUS);
+            }
+            _ => std::thread::sleep(DONE),
+        }
+        Ok(())
+    }
+}
+
+/// Waits until the text field that was tapped has the cursor, and its page is done with giving it to it, for up to FOCUS
+/// from the tap on (a field that is neither UIKit's nor a web page's does not say so). None when another field still
+/// has it after ELSEWHERE.
+pub fn focus(dev: &Device) -> Option<Page> {
+    let mut page = Page {
+        answers: Answers::open(dev).ok(),
+        pids: Vec::new(),
+    };
+    let tapped = file(dev, "field-tapped").ok().and_then(|f| {
+        let at = std::fs::metadata(&f).ok()?.modified().ok()?;
+        Some((std::fs::read_to_string(&f).ok()?, at))
+    });
+    let Some((field, at)) = tapped else {
+        return Some(page);
+    };
+    let left = |most: Duration| most.checked_sub(at.elapsed().ok()?);
+    let known = left(FOCUS).filter(|_| !field.is_empty());
+    let mut watch = known.and_then(|_| ax::Watch::new(dev).ok());
+    let mut most = FOCUS;
+    while let Some(time) = left(most) {
+        let Some(watch) = &mut watch else {
+            std::thread::sleep(time);
+            break;
+        };
+        most = match watch.look().ok().and_then(|s| s.has_focus(&field)) {
+            Some(true) => {
+                page.pids = watch.who();
+                if let Some(answers) = &page.answers {
+                    let time = left(FOCUS).unwrap_or_default().max(2 * DONE);
+                    answers.rests(&page.pids, DONE, time);
+                }
+                return Some(page);
+            }
+            Some(false) => ELSEWHERE,
+            None => FOCUS,
+        };
+        watch.sleep(left(most).unwrap_or_default());
+    }
+    (most == FOCUS).then_some(page)
 }
 
 /// Waits until what is typed next goes where the last action led: into the page that came up, and there into the
@@ -225,12 +294,7 @@ pub fn before_typing(dev: &Device) {
             settle(dev);
         }
     }
-    let tapped = file(dev, "field-tapped")
-        .ok()
-        .and_then(|f| std::fs::metadata(f).ok()?.modified().ok());
-    if let Some(at) = tapped {
-        rest(FOCUS, at);
-    }
+    focus(dev);
 }
 
 #[cfg(test)]
