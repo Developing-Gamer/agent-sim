@@ -1074,7 +1074,7 @@ static bool app_request(void) {
 	static char req[65536];
 	size_t n = fread(req, 1, sizeof req - 1, f);
 	fclose(f);
-	unlink(path);
+	if (unlink(path)) return false; // agent-sim took it back, and types the text another way
 	req[n] = 0;
 	snprintf(name, sizeof name, "answer-%d.txt", getpid());
 	if (!strncmp(req, "fill\n", 5)) {
