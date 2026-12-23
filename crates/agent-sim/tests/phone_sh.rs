@@ -65,3 +65,47 @@ fn a_launch_can_bring_its_own_libraries() {
     assert!(!penv.contains(" DYLD_INSERT_LIBRARIES="), "{penv}");
     std::fs::remove_dir_all(home).unwrap();
 }
+
+/// x86Sim with nothing but `x86sim spawn .../defaults`, on settings kept in `now`. The third look at them is the last
+/// one before a UI test's session ends, which leaves them as XCTest does.
+const DEFAULTS: &str = r#"#!/usr/bin/env bash
+cd "$(dirname "$0")"
+case $4 in
+read)
+    cat now
+    echo >>looks
+    [ "$(wc -l <looks)" != 3 ] || sed -i "s/ = 1;/ = 0;/" now
+    ;;
+write) sed -i "s/^$6 = 0;/$6 = 1;/" now ;;
+esac
+"#;
+
+/// XCTest turns app accessibility off as a UI test's session ends, a moment after the run has returned, and `snapshot`
+/// reads nothing without it.
+#[test]
+fn accessibility_is_on_again_after_a_ui_test() {
+    let home = home("accessibility");
+    let app_run = app_run(&home);
+    program(&app_run, DEFAULTS);
+    program(
+        &home.join("x86sim/runtimes/iOS/RuntimeRoot/usr/bin/defaults"),
+        "",
+    );
+    let file = |name| app_run.with_file_name(name);
+    let keys = |app, automation| {
+        format!(
+            "AccessibilityEnabled = {app};\nApplicationAccessibilityEnabled = {app};\nAutomationEnabled = {automation};\n"
+        )
+    };
+
+    std::fs::write(file("now"), keys(1, 1)).unwrap();
+    phone_sh(&home, "accessibility");
+    assert_eq!(std::fs::read_to_string(file("now")).unwrap(), keys(1, 0));
+
+    // after any other run there is no session to wait for
+    std::fs::write(file("looks"), "").unwrap();
+    phone_sh(&home, "accessibility");
+    assert_eq!(std::fs::read_to_string(file("now")).unwrap(), keys(1, 0));
+    assert_eq!(std::fs::read_to_string(file("looks")).unwrap(), "\n");
+    std::fs::remove_dir_all(home).unwrap();
+}

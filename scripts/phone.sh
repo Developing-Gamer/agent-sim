@@ -273,10 +273,22 @@ PY
 # (setup turns it on, as Accessibility Inspector does in Apple's simulator). On a phone's first boot a preferences
 # migration can reset both keys to 0 after setup wrote them, and every snapshot is then empty (issue #8). Each boot
 # checks them and writes them back; a running phone takes the change at once.
+# A UI test leaves both at 0 too: XCTest turns them on for its session and off as that ends, which can be two seconds
+# after `x86sim test` has returned. With "session" this waits for the end of one first, 5 s at most.
 ensure_accessibility() {
-	local rr cur key off=0
+	local rr cur key off=0 open=0 i
 	rr=$(runtime_root) || return 0
-	cur=$(cd "$DATA" && X86SIM_DEVICE=$DIR "$X" x86sim spawn "$rr/usr/bin/defaults" read com.apple.Accessibility 2>/dev/null) || true
+	for ((i = 0; i < 15; i++)); do
+		cur=$(cd "$DATA" && X86SIM_DEVICE=$DIR "$X" x86sim spawn "$rr/usr/bin/defaults" read com.apple.Accessibility 2>/dev/null) || true
+		if [ "${1:-}" = session ] && grep -q "^ *AutomationEnabled = 1;" <<<"$cur"; then
+			open=1
+		elif [ "$open" = 1 ]; then
+			open=0 # one more look: the keys may go one after another
+		else
+			break
+		fi
+		sleep 0.2
+	done
 	for key in ApplicationAccessibilityEnabled AccessibilityEnabled; do
 		grep -q "^ *$key = 1;" <<<"$cur" || off=1
 	done
@@ -542,6 +554,10 @@ wait)
 penv)
 	# after an install: the new app's executable gets its own code cache too (live_room_lines)
 	ensure_penv
+	;;
+accessibility)
+	# after a test run: a UI test leaves app accessibility off (ensure_accessibility)
+	ensure_accessibility session
 	;;
 stop)
 	stop_phone

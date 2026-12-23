@@ -456,9 +456,21 @@ pub fn scripts() -> Result<PathBuf> {
 /// installed after the phone booted gets its own code cache too. Best effort: quiet, and a failure only leaves the
 /// app on the shared one.
 pub fn refresh_penv(dev: &Device) {
+    quietly("penv", dev);
+}
+
+/// Turns app accessibility back on after a test run (phone.sh accessibility): a UI test leaves it off, and every
+/// `snapshot` would then be empty until the phone's next boot. Best effort, as above.
+pub fn after_tests(dev: &Device) {
+    if is_running(dev) {
+        quietly("accessibility", dev);
+    }
+}
+
+fn quietly(action: &str, dev: &Device) {
     if let Ok(dir) = scripts() {
         let _ = Command::new(dir.join("phone.sh"))
-            .args(["penv", &short_name(dev)])
+            .args([action, &short_name(dev)])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())

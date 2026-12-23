@@ -1701,6 +1701,7 @@ pub fn test_streamed(dev: &Device, args: &[String]) -> Result<i32> {
     if unknown {
         bail!("{TEST_NEEDS}");
     }
+    phone::after_tests(dev);
     Ok(code)
 }
 
@@ -1719,6 +1720,7 @@ pub fn test_captured(dev: &Device, args: &[String]) -> Result<String> {
     if is_unknown_command(&text) {
         bail!("{TEST_NEEDS}");
     }
+    phone::after_tests(dev);
     let code = out.status.code().unwrap_or(2);
     let status = match code {
         0 => "every test passed",
