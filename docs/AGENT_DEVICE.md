@@ -86,7 +86,7 @@ What is not served says so by name (`UNSUPPORTED_OPERATION`), and so does an opt
 ## Versions
 
 The protocol is version 3, which agent-device speaks since 0.21.40 (November 2026); a client refuses any other. Checked
-with 0.22.10 and 0.21.45.
+with 0.22.11 and 0.21.45.
 
 ## Security
 
