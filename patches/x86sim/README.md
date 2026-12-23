@@ -7,8 +7,8 @@ that carries every Mach call of a phone (`external/darling/src/external/darlings
 patch relative to it); one named `NNNN-cli-*.patch` changes x86Sim's own scripts (`cli/` in its tree), patched in place
 where x86Sim is installed; the others change x86Sim's ARM translator (`linux/arm64jit`), and `NNNN-dynarmic-*.patch` the
 code generator it is built on (`external/dynarmic`, paths relative to it). `dynarmic.commit` names the dynarmic commit
-the translator builds against when the patches need a newer one than the release's. 0036 is a script that edits a
-library where x86Sim is installed, because building that one takes all of Darling.
+the translator builds against when the patches need a newer one than the release's. 0036 and 0041 are scripts that edit
+a library where x86Sim is installed, because building that one takes all of Darling.
 
 `patch-x86sim.sh` applies each patch on its own. A patch that the x86Sim release already contains, or that no longer
 matches because that code changed, is skipped with a note, and when none apply x86Sim's own file is used, so a patch
@@ -61,6 +61,7 @@ That is a 70 MB fetch and a build of under a minute on 8 cores (Zen 5), with the
 | `0038-translator-write-shared-files-under-own-names.patch` | What the translator keeps on disk is shared by all phones: the code `launchd_sim` had translated, what each program used of the pre-translated image. It writes such a file as `<file>.tmp.<pid>` first and then renames it. Every phone counts its processes for itself, so the same program can have the same pid in two of them, and both wrote into one file. With a broken `launchd_sim` file no phone starts any more ([x86Sim #843](https://github.com/x86sim/x86sim/issues/843)). The name now has a random number too, and a file that could not be written to its end is deleted instead of used. From x86Sim 1076c27c. |
 | `0039-dynarmic-write-shared-files-under-own-names.patch` | The same for the files dynarmic writes: the translated code itself and the image's tables. From x86Sim's dynarmic 4b326384. |
 | `0040-translator-jump-out-of-a-signal-handler.patch` | A program that catches a signal and leaves the handler with `siglongjmp`, as code does that tries an instruction or an address, was ended by the next signal of that kind: `setjmp` did not save which signals are blocked, and the translator never left the call the handler ran in. From x86Sim 120c542f ([#846](https://github.com/x86sim/x86sim/issues/846)). |
+| `0041-libsystem-kernel-cpu-features.py` | `sysctlbyname` said that the CPU has no DotProd, SHA3 and SHA512 (`hw.optional.arm.FEAT_DotProd` and four more), though the translator runs them, so an app with a library that insists on one of them quit when it started. The script changes five pointers in the library 0036 edits, and refuses any other file. From x86Sim's darling-xnu 15bc863e. |
 
 After a change to the code the translator makes (its codegen version), the pre-translated runtime image no longer matches
 it and is rebuilt (`x86sim aot update`, which `setup-vm.sh` runs after patching). 0008 has x86Sim's version, 0x4d; 0019

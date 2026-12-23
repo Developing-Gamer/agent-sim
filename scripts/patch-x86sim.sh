@@ -13,10 +13,10 @@
 # The patches change x86Sim source and are under x86Sim's license (GPL-3.0-or-later). A patch named
 # NNNN-darlingserver-*.patch applies to Darling's server (external/darling/src/external/darlingserver in x86Sim's
 # tree), one named NNNN-dynarmic-*.patch to the translator's code generator (external/dynarmic, at dynarmic.commit);
-# the others to x86Sim itself. 0036 is a script that edits the installed copies of a library, because building that one
-# takes all of Darling. The translator build fetches x86Sim's tagged source and dynarmic from GitHub and needs about
-# 2 GB; the server build fetches the few parts of x86Sim's Darling it uses (about 70 MB) and builds them with
-# patches/x86sim/darlingserver. On 8 cores of a Zen 5 server the two take about two minutes.
+# the others to x86Sim itself. NNNN-libsystem-kernel-*.py are scripts that edit the installed copies of a library,
+# because building that one takes all of Darling. The translator build fetches x86Sim's tagged source and dynarmic from
+# GitHub and needs about 2 GB; the server build fetches the few parts of x86Sim's Darling it uses (about 70 MB) and
+# builds them with patches/x86sim/darlingserver. On 8 cores of a Zen 5 server the two take about two minutes.
 #
 # Everything comes from public repositories: no GitHub account or key is used, and git never asks for one.
 set -Eeuo pipefail
@@ -39,7 +39,7 @@ mapfile -t DYN_PATCHES < <(find "$PATCHES" -maxdepth 1 -name '[0-9][0-9][0-9][0-
 mapfile -t DS_PATCHES < <(find "$PATCHES" -maxdepth 1 -name '[0-9][0-9][0-9][0-9]-darlingserver-*.patch' | sort)
 # x86Sim's own scripts (cli/ in its tree), patched where they are installed
 mapfile -t CLI_PATCHES < <(find "$PATCHES" -maxdepth 1 -name '[0-9][0-9][0-9][0-9]-cli-*.patch' | sort)
-KERNEL_EDIT=$PATCHES/0036-libsystem-kernel-512-worker-threads.py
+mapfile -t KERNEL_EDITS < <(find "$PATCHES" -maxdepth 1 -name '[0-9][0-9][0-9][0-9]-libsystem-kernel-*.py' | sort)
 # the dynarmic commit the translator builds against, when the patches need a newer one than the release's
 DYNARMIC=$(cat "$PATCHES/dynarmic.commit" 2>/dev/null || true)
 # the unpacked AppImage, the copy x86Sim installs under its data directory on first run (userns mode), and the
@@ -155,16 +155,19 @@ patch_scripts() {
 
 # Makes each copy of libsystem_kernel.dylib from x86Sim's own, as the scripts
 edit_kernels() {
-	local work f from
+	local work f p
 	work=$(mktemp -d)
 	for f in "${KERNELS[@]}"; do
-		from=$f
-		[ ! -e "$f.orig" ] || from=$f.orig
-		if ! python3 -I "$KERNEL_EDIT" "$from" "$work/new"; then
-			echo "patch-x86sim.sh: skipping $(basename "$KERNEL_EDIT")" >&2
-		elif ! cmp -s "$work/new" "$f"; then
-			install_over "$work/new" "$f"
-		fi
+		cp "$f" "$work/lib"
+		[ ! -e "$f.orig" ] || cp "$f.orig" "$work/lib"
+		for p in "${KERNEL_EDITS[@]}"; do
+			if python3 -I "$p" "$work/lib" "$work/new"; then
+				mv "$work/new" "$work/lib"
+			else
+				echo "patch-x86sim.sh: skipping $(basename "$p")" >&2
+			fi
+		done
+		cmp -s "$work/lib" "$f" || install_over "$work/lib" "$f"
 	done
 	rm -rf "$work"
 }
