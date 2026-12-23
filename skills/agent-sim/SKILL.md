@@ -35,8 +35,9 @@ Every command takes `--device NAME` (default `p`, or `$AGENT_SIM_DEVICE`).
 
 ## Tips
 
-- Prefer `snapshot` over `screenshot`; use `screenshot -o screen.png` to check visual details or to show a human
-  (`-o screen.jpg --scale 1` is a small JPEG whose pixels are screen points).
+- Prefer `snapshot` over `screenshot`. To check visual details, `screenshot -o screen.jpg --scale 1` is a small JPEG
+  whose pixels are screen points: a quarter of the pixels, so fewer tokens to look at. Add `--region X,Y,W,H` for a part
+  of the screen, and use `screenshot -o screen.png`, at full size, for fine print or to show a human.
 - System alerts (permission prompts) appear first in the snapshot; answer them with `tap "Allow"` or
   `tap "Don't Allow"`.
 - A tap on an element that does not react: check it is not `disabled` in the snapshot, or scroll it into view.
