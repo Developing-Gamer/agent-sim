@@ -808,6 +808,13 @@ pub fn fill(dev: &Device, target: &[String], text: &str, replace: bool) -> Resul
     fill_at(dev, (x, y), &what, &role, text, replace)
 }
 
+/// How long ⌘A has to reach a web page's field. The keys go through the phone's keyboard, the text after them straight
+/// to the app: when they came after the text, the last character replaced all of it (3 of 6 times with 150 ms).
+const SELECT_ALL: Duration = Duration::from_millis(400);
+/// How long the edit menu of such a field has to open after text was typed (see `fill_at`). 50 ms were enough on 8 CPUs;
+/// with the last character right behind the rest it opened after that, and stayed.
+const EDIT_MENU: Duration = Duration::from_millis(200);
+
 /// Types into the field at a point, which `what` and `role` describe as the snapshot has it.
 pub(crate) fn fill_at(
     dev: &Device,
@@ -852,7 +859,7 @@ pub(crate) fn fill_at(
         std::thread::sleep(Duration::from_millis(40));
         h.key(4, false)?;
         h.key(crate::input::KEY_COMMAND, false)?;
-        std::thread::sleep(Duration::from_millis(150));
+        std::thread::sleep(SELECT_ALL);
     }
     let typed = match last_alone(text) {
         // nothing in place of what is selected
@@ -864,9 +871,10 @@ pub(crate) fn fill_at(
         }
         // An empty field of a web page (one that shows a placeholder is empty, too) has nothing for ⌘A to select. The
         // text that comes next then opens the edit menu, over what is next to the field, and more text closes it
-        // again: the last character goes in by itself.
+        // again: the last character goes in by itself, once the menu is there.
         (start, last) if replace && !start.is_empty() => {
             let said = type_into_focus(dev, start, false)?;
+            std::thread::sleep(EDIT_MENU);
             type_into_focus(dev, last, false)?;
             said.replace(&characters(start), &characters(text))
         }
