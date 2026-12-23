@@ -21,7 +21,7 @@ const APP_READY: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 80
 const APP_STARTING: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 20_000 });
 /// How long a screen that may lack something is looked at again before it is believed. The service that hides an app
 /// after a sign-in (`Turn::unsure`) did so for up to 4.3 s.
-const UNSURE: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 10_000 });
+const UNSURE: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 10_000 });
 /// How long the phone may take to lock once its button was pressed (it took 1.6 to 2.8 s).
 const LOCKING: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 8000 });
 /// Two presses of the home button open the app switcher when the second comes within this time (0.15 s after the first
@@ -2229,7 +2229,7 @@ mod tests {
         let gone = |ms: &str| run(&s, "wait", &["absent", "id=email", ms], NONE);
         let f = gone("5").unwrap_err();
         assert!(f.message.ends_with("shows nothing yet"), "{}", f.message);
-        assert!(gone("2000").unwrap()["waitedMs"].as_u64().unwrap() >= 20);
+        assert!(gone("2000").unwrap()["waitedMs"].as_u64().unwrap() >= 200);
         let got = run(&s, "snapshot", &[], NONE).unwrap();
         assert_eq!(got["appBundleId"], "com.apple.SafariViewService");
         assert_eq!(got["warnings"].as_array().unwrap().len(), 1);
