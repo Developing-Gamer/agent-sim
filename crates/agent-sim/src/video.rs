@@ -9,7 +9,10 @@ use openh264::encoder::{
 };
 use openh264::formats::YUVSlices;
 
+use crate::wide::wide;
+
 /// I420 planes of a frame scaled down by an integer factor.
+#[derive(Default)]
 pub struct Yuv {
     pub width: usize,
     pub height: usize,
@@ -30,9 +33,11 @@ impl Yuv {
 }
 
 /// BT.601 limited range, from 8-bit sums of `n` pixels.
+#[inline(always)]
 fn luma(r: u32, g: u32, b: u32, n: u32) -> u8 {
     (((66 * r + 129 * g + 25 * b) / n + 128) >> 8) as u8 + 16
 }
+#[inline(always)]
 fn chroma(r: u32, g: u32, b: u32, n: u32) -> (u8, u8) {
     let (r, g, b) = ((r / n) as i32, (g / n) as i32, (b / n) as i32);
     let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
@@ -40,62 +45,56 @@ fn chroma(r: u32, g: u32, b: u32, n: u32) -> (u8, u8) {
     (u.clamp(0, 255) as u8, v.clamp(0, 255) as u8)
 }
 
-/// Converts packed BGRA to I420, averaging `scale` x `scale` blocks; output sizes are rounded down to even.
-/// Rows are split across up to four threads.
-pub fn bgra_to_i420(bgra: &[u8], width: usize, height: usize, scale: usize) -> Yuv {
+/// A frame with more pixels than this is split between threads, up to four. A 2x phone's has fewer: one thread takes
+/// 0.6 ms for it, and four would save a third of that time for half as much CPU time again.
+const PIXELS_PER_THREAD: usize = 2_000_000;
+
+/// Converts packed BGRA to I420, averaging `scale` x `scale` blocks; output sizes are rounded down to even. The planes
+/// go into `yuv`, over what it had, so a stream does not need new memory for every frame.
+pub fn bgra_to_i420(bgra: &[u8], width: usize, height: usize, scale: usize, yuv: &mut Yuv) {
     match scale {
-        0 | 1 => convert::<1>(bgra, width, height),
-        2 => convert::<2>(bgra, width, height),
-        3 => convert::<3>(bgra, width, height),
-        _ => convert::<4>(bgra, width, height),
+        0 | 1 => convert::<1>(bgra, width, height, yuv),
+        2 => convert::<2>(bgra, width, height, yuv),
+        3 => convert::<3>(bgra, width, height, yuv),
+        _ => convert::<4>(bgra, width, height, yuv),
     }
 }
 
-fn convert<const S: usize>(bgra: &[u8], width: usize, height: usize) -> Yuv {
+fn convert<const S: usize>(bgra: &[u8], width: usize, height: usize, yuv: &mut Yuv) {
     let ow = (width / S) & !1;
     let oh = (height / S) & !1;
-    let mut y = vec![0u8; ow * oh];
-    let mut u = vec![0u8; ow / 2 * oh / 2];
-    let mut v = vec![0u8; ow / 2 * oh / 2];
+    (yuv.width, yuv.height) = (ow, oh);
+    yuv.y.resize(ow * oh, 0);
+    yuv.u.resize(ow / 2 * (oh / 2), 0);
+    yuv.v.resize(ow / 2 * (oh / 2), 0);
     if ow == 0 || oh == 0 {
-        return Yuv {
-            width: ow,
-            height: oh,
-            y,
-            u,
-            v,
-        };
+        return;
     }
+    let convert = match S {
+        1 => convert_full_wide,
+        2 => convert_half_wide,
+        _ => convert_band::<S>,
+    };
     let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
+        .map_or(1, |n| n.get())
+        .min((width * height).div_ceil(PIXELS_PER_THREAD))
         .clamp(1, 4);
     // bands of whole 2-row blocks
     let band = (oh / 2).div_ceil(threads) * 2;
     std::thread::scope(|s| {
-        let bands = y
-            .chunks_mut(band * ow)
-            .zip(u.chunks_mut(band / 2 * (ow / 2)))
-            .zip(v.chunks_mut(band / 2 * (ow / 2)))
-            .enumerate();
-        for (i, ((yb, ub), vb)) in bands {
-            s.spawn(move || {
-                let convert = if S == 1 {
-                    convert_full
-                } else {
-                    convert_band::<S>
-                };
-                convert(bgra, width, ow, i * band, yb, ub, vb)
-            });
+        let mut bands = (yuv.y.chunks_mut(band * ow))
+            .zip(yuv.u.chunks_mut(band / 2 * (ow / 2)))
+            .zip(yuv.v.chunks_mut(band / 2 * (ow / 2)))
+            .enumerate()
+            .map(|(i, ((y, u), v))| move || convert(bgra, width, ow, i * band, y, u, v));
+        let first = bands.next();
+        for band in bands {
+            s.spawn(band);
+        }
+        if let Some(mut first) = first {
+            first(); // on this thread
         }
     });
-    Yuv {
-        width: ow,
-        height: oh,
-        y,
-        u,
-        v,
-    }
 }
 
 /// Converts output rows from `first` on into this band's slices of the three planes.
@@ -143,6 +142,7 @@ fn convert_band<const S: usize>(
 
 /// `convert_band` for a frame at full size, which is how a 2x phone streams: the same planes, from loops the compiler
 /// can turn into vector instructions.
+#[inline(always)]
 fn convert_full(
     bgra: &[u8],
     width: usize,
@@ -173,6 +173,75 @@ fn convert_full(
             (*u, *v) = chroma(sum(16), sum(8), sum(0), 4);
         }
     }
+}
+
+wide! {
+    fn convert_full_wide = convert_full(
+        bgra: &[u8],
+        width: usize,
+        ow: usize,
+        first: usize,
+        y: &mut [u8],
+        u: &mut [u8],
+        v: &mut [u8],
+    )
+}
+
+/// `convert_band` for a frame at half size, which is how a 3x phone streams: as in `convert_full`, the same planes from
+/// loops for vector instructions.
+#[inline(always)]
+fn convert_half(
+    bgra: &[u8],
+    width: usize,
+    ow: usize,
+    first: usize,
+    y: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+) {
+    // two output rows: for each of their pixels, blue and red of the four pixels behind it, summed in one number, and
+    // green in another
+    let (mut br, mut ga) = (vec![0u32; 2 * ow], vec![0u32; 2 * ow]);
+    let rows = bgra.chunks_exact(4 * width * 4).skip(first / 2);
+    let planes = (y.chunks_exact_mut(2 * ow))
+        .zip(u.chunks_exact_mut(ow / 2))
+        .zip(v.chunks_exact_mut(ow / 2));
+    for (rows, ((y, u), v)) in rows.zip(planes) {
+        let sums = br.chunks_exact_mut(ow).zip(ga.chunks_exact_mut(ow));
+        for (rows, (br, ga)) in rows.chunks_exact(2 * width * 4).zip(sums) {
+            let (top, bottom) = rows.split_at(width * 4);
+            let fours = (top.as_chunks::<8>().0.iter()).zip(bottom.as_chunks::<8>().0);
+            for ((br, ga), (t, b)) in br.iter_mut().zip(ga).zip(fours) {
+                let at = |px: &[u8]| u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+                let four = [at(t), at(&t[4..]), at(b), at(&b[4..])];
+                let two = |shift: u32| four.iter().map(|px| px >> shift & 0x00ff_00ff).sum();
+                (*br, *ga) = (two(0), two(8));
+            }
+        }
+        for (y, (br, ga)) in y.iter_mut().zip(br.iter().zip(&ga)) {
+            *y = luma(br >> 16, ga & 0xffff, br & 0xffff, 4);
+        }
+        let ((br0, br1), (ga0, ga1)) = (br.split_at(ow), ga.split_at(ow));
+        let br = br0.as_chunks::<2>().0.iter().zip(br1.as_chunks::<2>().0);
+        let ga = ga0.as_chunks::<2>().0.iter().zip(ga1.as_chunks::<2>().0);
+        for ((u, v), ((br0, br1), (ga0, ga1))) in u.iter_mut().zip(v).zip(br.zip(ga)) {
+            let br = br0[0] + br0[1] + br1[0] + br1[1];
+            let ga = ga0[0] + ga0[1] + ga1[0] + ga1[1];
+            (*u, *v) = chroma(br >> 16, ga & 0xffff, br & 0xffff, 16);
+        }
+    }
+}
+
+wide! {
+    fn convert_half_wide = convert_half(
+        bgra: &[u8],
+        width: usize,
+        ow: usize,
+        first: usize,
+        y: &mut [u8],
+        u: &mut [u8],
+        v: &mut [u8],
+    )
 }
 
 pub struct Encoded {
@@ -243,37 +312,69 @@ mod tests {
 
     #[test]
     fn white_and_black_map_to_limited_range() {
-        let white = vec![255u8; 4 * 4 * 4];
-        let yuv = bgra_to_i420(&white, 4, 4, 2);
+        let mut yuv = Yuv::default();
+        bgra_to_i420(&[255; 4 * 4 * 4], 4, 4, 2, &mut yuv);
         assert_eq!((yuv.width, yuv.height), (2, 2));
         assert_eq!(yuv.y[0], 235);
         assert_eq!((yuv.u[0], yuv.v[0]), (128, 128));
-        let black = vec![0u8; 4 * 4 * 4];
-        assert_eq!(bgra_to_i420(&black, 4, 4, 2).y[0], 16);
+        bgra_to_i420(&[0; 4 * 4 * 4], 4, 4, 2, &mut yuv);
+        assert_eq!(yuv.y[0], 16);
+    }
+
+    type Convert = fn(&[u8], usize, usize, usize, &mut [u8], &mut [u8], &mut [u8]);
+
+    /// What `convert`, one of the fast loops, makes of a whole frame, and what `convert_band` does.
+    fn both<const S: usize>(convert: Convert) -> [[Vec<u8>; 3]; 2] {
+        // an odd width, so that each row leaves something over, and enough pixels for the widest vectors
+        let (width, height) = (S * 74 + 1, S * 26);
+        let bgra = crate::wide::noise(width * height * 4);
+        [convert, convert_band::<S>].map(|convert| {
+            let (mut y, mut u, mut v) = (vec![0; 74 * 26], vec![0; 37 * 13], vec![0; 37 * 13]);
+            // in two parts, as threads do
+            let ((y0, y1), (u0, u1), (v0, v1)) = (
+                y.split_at_mut(74 * 12),
+                u.split_at_mut(37 * 6),
+                v.split_at_mut(37 * 6),
+            );
+            convert(&bgra, width, 74, 0, y0, u0, v0);
+            convert(&bgra, width, 74, 12, y1, u1, v1);
+            [y, u, v]
+        })
     }
 
     #[test]
-    fn full_size_frames_get_the_same_colours() {
-        // pixels without a pattern, an odd width, and more rows than one band has
-        let (width, height) = (37, 26);
-        let mut x = 1u32;
-        let bgra: Vec<u8> = std::iter::repeat_with(|| {
-            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            (x >> 24) as u8
-        })
-        .take(width * height * 4)
-        .collect();
-        let got = bgra_to_i420(&bgra, width, height, 1);
-        assert_eq!((got.width, got.height), (36, 26));
-        let (mut y, mut u, mut v) = (vec![0; 36 * 26], vec![0; 18 * 13], vec![0; 18 * 13]);
-        convert_band::<1>(&bgra, width, 36, 0, &mut y, &mut u, &mut v);
-        assert_eq!((got.y, got.u, got.v), (y, u, v));
+    fn the_fast_loops_give_the_same_colours() {
+        for [fast, plain] in [
+            both::<1>(convert_full),
+            both::<1>(convert_full_wide),
+            both::<2>(convert_half),
+            both::<2>(convert_half_wide),
+        ] {
+            assert_eq!(fast, plain);
+        }
+    }
+
+    #[test]
+    fn a_frames_bands_come_together() {
+        // wide enough for more than one thread, then a small one into the same planes
+        let bgra = crate::wide::noise(2001 * 1102 * 4);
+        let mut got = Yuv::default();
+        for (width, height, oh) in [(2001, 1102, 1102), (37, 27, 26)] {
+            bgra_to_i420(&bgra, width, height, 1, &mut got);
+            let ow = width - 1;
+            assert_eq!((got.width, got.height), (ow, oh));
+            let (mut y, mut u) = (vec![0; ow * oh], vec![0; ow / 2 * (oh / 2)]);
+            let mut v = u.clone();
+            convert_band::<1>(&bgra, width, ow, 0, &mut y, &mut u, &mut v);
+            assert!((&got.y, &got.u, &got.v) == (&y, &u, &v));
+        }
     }
 
     #[test]
     fn encodes_a_keyframe_first() {
         let frame = vec![128u8; 64 * 64 * 4];
-        let yuv = bgra_to_i420(&frame, 64, 64, 1);
+        let mut yuv = Yuv::default();
+        bgra_to_i420(&frame, 64, 64, 1, &mut yuv);
         let mut enc = VideoEncoder::new(1_000_000).unwrap();
         let out = enc.encode(&yuv).unwrap();
         assert!(out.keyframe);

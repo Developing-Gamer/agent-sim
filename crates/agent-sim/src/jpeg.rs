@@ -5,6 +5,8 @@
 //! scaled by quality as is usual, and the Annex K Huffman tables. The arithmetic goes eight values at a time, in loops
 //! the compiler turns into vector instructions: most of an agent's screenshot used to be spent here.
 
+use crate::wide::wide;
+
 /// Annex K.1 luminance and chrominance quantisation tables, in natural (row by row) order.
 const Q_LUMA: [u16; 64] = [
     16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56,
@@ -86,6 +88,7 @@ struct Bits {
 
 impl Bits {
     /// Writes the low `len` (at most 32) bits of `code`.
+    #[inline(always)]
     fn put(&mut self, code: u64, len: u32) {
         self.acc = (self.acc << len) | (code & ((1 << len) - 1));
         self.n += len;
@@ -120,6 +123,7 @@ type Block = [[f32; 8]; 8];
 /// The DCT of T.81 A.3.3 over the rows of `b`, for its eight columns at once: `b[u][i]` becomes the sum over x of
 /// c(u)/2 * cos((2x+1)uπ/16) * `b[x][i]`, with c(0) = 1/√2, else 1. Samples 7-x and x share their cosines, up to the
 /// sign, so their sums give the even coefficients and their differences the odd ones.
+#[inline(always)]
 fn dct(b: &mut Block) {
     // half the cosine of uπ/16; c4 / 2 is also c(0)/2
     const C1: f32 = 0.490_392_64;
@@ -146,6 +150,7 @@ fn dct(b: &mut Block) {
     }
 }
 
+#[inline(always)]
 fn transpose(b: &Block) -> Block {
     std::array::from_fn(|y| std::array::from_fn(|x| b[x][y]))
 }
@@ -169,6 +174,7 @@ impl Tables {
 }
 
 /// Transforms, quantises and writes one block (level-shifted samples, `b[y][x]`); returns its DC value.
+#[inline(always)]
 fn block(bits: &mut Bits, t: &Tables, mut b: Block, prev_dc: i32) -> i32 {
     dct(&mut b);
     let mut c = transpose(&b);
@@ -254,6 +260,16 @@ pub fn encode(bgra: &[u8], w: usize, h: usize, quality: u8) -> Vec<u8> {
     let luma = Tables::new(&qy, &DC_LUMA_BITS, (&AC_LUMA_BITS, &AC_LUMA_VALS));
     let chroma = Tables::new(&qc, &DC_CHROMA_BITS, (&AC_CHROMA_BITS, &AC_CHROMA_VALS));
     let mut bits = Bits { out, acc: 0, n: 0 };
+    scan_wide(&mut bits, bgra, w, h, &luma, &chroma);
+    bits.flush();
+    let mut out = bits.out;
+    out.extend_from_slice(&[0xff, 0xd9]);
+    out
+}
+
+/// Writes all blocks of a picture, luma and chroma in turn.
+#[inline(always)]
+fn scan(bits: &mut Bits, bgra: &[u8], w: usize, h: usize, luma: &Tables, chroma: &Tables) {
     let (mut dy, mut dcb, mut dcr) = (0, 0, 0);
     // a row of 16x16 blocks at a time: its pixels, its luma, and its chroma at half size
     let (wide, half) = (w.next_multiple_of(16), w.next_multiple_of(16) / 2);
@@ -293,16 +309,23 @@ pub fn encode(bgra: &[u8], w: usize, h: usize, quality: u8) -> Vec<u8> {
         };
         for x in (0..wide).step_by(16) {
             for (dx, dy_) in [(0, 0), (8, 0), (0, 8), (8, 8)] {
-                dy = block(&mut bits, &luma, at(&ys, wide, x + dx, dy_), dy);
+                dy = block(bits, luma, at(&ys, wide, x + dx, dy_), dy);
             }
-            dcb = block(&mut bits, &chroma, at(&cbs, half, x / 2, 0), dcb);
-            dcr = block(&mut bits, &chroma, at(&crs, half, x / 2, 0), dcr);
+            dcb = block(bits, chroma, at(&cbs, half, x / 2, 0), dcb);
+            dcr = block(bits, chroma, at(&crs, half, x / 2, 0), dcr);
         }
     }
-    bits.flush();
-    let mut out = bits.out;
-    out.extend_from_slice(&[0xff, 0xd9]);
-    out
+}
+
+wide! {
+    fn scan_wide = scan(
+        bits: &mut Bits,
+        bgra: &[u8],
+        w: usize,
+        h: usize,
+        luma: &Tables,
+        chroma: &Tables,
+    )
 }
 
 #[cfg(test)]
@@ -358,6 +381,32 @@ mod tests {
         b.put(0x1, 1);
         b.flush();
         assert_eq!(b.out, vec![0xff, 0x00, 0xff, 0x00]);
+    }
+
+    #[test]
+    fn the_scan_is_the_same_with_wider_vectors() {
+        // every coefficient there can be, and blocks that reach past the right and bottom
+        let (w, h) = (70, 37);
+        let bgra = crate::wide::noise(w * h * 4);
+        let tables = |q, dc, ac| Tables::new(&scaled(q, 90), dc, ac);
+        let luma = tables(&Q_LUMA, &DC_LUMA_BITS, (&AC_LUMA_BITS, &AC_LUMA_VALS));
+        let chroma = tables(
+            &Q_CHROMA,
+            &DC_CHROMA_BITS,
+            (&AC_CHROMA_BITS, &AC_CHROMA_VALS),
+        );
+        let [plain, wide] = [scan, scan_wide].map(|scan| {
+            let mut bits = Bits {
+                out: Vec::new(),
+                acc: 0,
+                n: 0,
+            };
+            scan(&mut bits, &bgra, w, h, &luma, &chroma);
+            bits.flush();
+            bits.out
+        });
+        assert!(plain.len() > 1000);
+        assert_eq!(plain, wide);
     }
 
     #[test]

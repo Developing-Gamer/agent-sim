@@ -382,6 +382,20 @@ them again). For the 2x phone at full size (804×1748):
 | Quality (luma PSNR) | 43.5 dB | 54.3 dB |
 | Conversion + encode, Zen 5 VM | | 0.9 + 8.9 ms |
 
+Since December 23 the pixel loops run with AVX2 and the bit instructions that come with it where the CPU has them,
+picked at run time (`crates/agent-sim/src/wide.rs`); a 2x frame is converted on one thread instead of four and a 3x one
+on two, into planes the stream keeps. The bytes are the same. CPU time per frame or picture, old and new code in turns in
+one program, on six Boat `large` VMs (AMD Zen 4 and 5) with 4 to 15% steal; the hosts with little of it are at the low
+end:
+
+| | Before | After |
+|---|---|---|
+| Colours, 2x phone (804×1748) | 2.1 to 6.3 ms | 0.7 to 1.7 ms |
+| Colours, 3x phone (1206×2622, streamed at half size) | 4.3 to 10.9 ms | 1.5 to 3.6 ms |
+| Colours and H.264, 2x phone, a real screen scrolling | 10.3 to 17.5 ms | 7.8 to 11.6 ms (23 to 54% less) |
+| Colours and H.264, 3x phone | 10.7 to 19.6 ms | 6.6 to 11.6 ms (22 to 52% less) |
+| JPEG of a screenshot (402×874) | 1.3 to 2.3 ms | 1.1 to 1.8 ms (17 to 30% less) |
+
 ## Not measured yet
 
 - Scrolling performance per phone with several phones animating at once.

@@ -1,7 +1,7 @@
 //! `agent-sim encode-bench`: times color conversion and H.264 encoding on synthetic frames that scroll like a list,
 //! so the streaming path can be tuned without a phone.
 
-use crate::video::{VideoEncoder, bgra_to_i420};
+use crate::video::{VideoEncoder, Yuv, bgra_to_i420};
 use anyhow::Result;
 use openh264::formats::YUVSource;
 use std::time::Instant;
@@ -43,6 +43,7 @@ pub fn run(
     let base = base_frame(width, height * 2);
     let mut encoder = VideoEncoder::new(bitrate_bps)?;
     let mut decoder = openh264::decoder::Decoder::new()?;
+    let mut yuv = Yuv::default();
     let (mut convert, mut encode, mut psnr, mut bytes) =
         (Vec::new(), Vec::new(), Vec::new(), 0usize);
     for i in 0..frames {
@@ -50,7 +51,7 @@ pub fn run(
         let off = (i * 24) % height;
         let frame = &base[off * width * 4..(off + height) * width * 4];
         let t0 = Instant::now();
-        let yuv = bgra_to_i420(frame, width, height, scale);
+        bgra_to_i420(frame, width, height, scale, &mut yuv);
         let t1 = Instant::now();
         let out = encoder.encode(&yuv)?;
         let t2 = Instant::now();
