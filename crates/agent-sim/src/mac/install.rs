@@ -470,7 +470,7 @@ fn look(dir: &Path, shots: &Path, label: &str) -> Result<Vec<screen::TextLine>> 
         shots.join(format!("{n:03}-{label}.png")),
         screen::encode_png(&img)?,
     )?;
-    screen::ocr(&img, dir)
+    screen::ocr(&img)
 }
 
 fn qmp(dir: &Path) -> Result<Qmp> {
@@ -774,7 +774,7 @@ fn boot_entry(dir: &Path, shots: &Path, want: &str) -> Result<()> {
             std::thread::sleep(Duration::from_millis(500));
             continue;
         };
-        let lines = screen::ocr(&img, dir)?;
+        let lines = screen::ocr(&img)?;
         let Some(target) = screen::find(&lines, want) else {
             std::thread::sleep(Duration::from_millis(300));
             continue;

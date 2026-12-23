@@ -16,6 +16,7 @@ pub mod vm;
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use qmp::Qmp;
+use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -348,6 +349,8 @@ pub fn run(name: &str, cmd: MacCmd) -> Result<()> {
         MacCmd::Snapshot { json } => {
             let dir = running(name)?;
             let lines = read_screen(&dir)?;
+            // for `click @e3`: the references printed here, which no later look at the screen replaces
+            std::fs::write(dir.join("snapshot.json"), serde_json::to_vec(&lines)?)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&lines)?);
             } else {
@@ -485,8 +488,10 @@ fn running(name: &str) -> Result<PathBuf> {
 }
 
 /// The screen now. QEMU can answer the screendump before the file is whole (a display device that reads its picture
-/// back asynchronously), so the file is read until it holds the whole picture its header promises.
+/// back asynchronously), so the file is read until it holds the whole picture its header promises. One command at a
+/// time: another one's screendump would empty the file, or it would delete it.
 pub fn grab(dir: &Path) -> Result<screen::Image> {
+    let _alone = lock(&dir.join("screen.lock"))?;
     let ppm = dir.join("screen.ppm");
     let _ = std::fs::remove_file(&ppm);
     Qmp::connect(&dir.join("qmp.sock"))?.screendump(&ppm)?;
@@ -508,12 +513,23 @@ pub fn grab(dir: &Path) -> Result<screen::Image> {
     }
 }
 
-/// The text on screen now, remembered for @e references.
+/// Waits until no other command holds `path`, then holds it until the file returned is closed.
+fn lock(path: &Path) -> Result<File> {
+    use std::os::fd::AsRawFd;
+    let f = File::create(path)?;
+    // SAFETY: flock(2) on a descriptor that stays open through the call; no memory is shared.
+    #[allow(unsafe_code)]
+    let r = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
+    if r != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("locking {}", path.display()));
+    }
+    Ok(f)
+}
+
+/// The text on screen now.
 pub fn read_screen(dir: &Path) -> Result<Vec<screen::TextLine>> {
-    let img = grab(dir)?;
-    let lines = screen::ocr(&img, dir)?;
-    std::fs::write(dir.join("snapshot.json"), serde_json::to_vec(&lines)?)?;
-    Ok(lines)
+    screen::ocr(&grab(dir)?)
 }
 
 /// Where a click goes: `x y`, `@e3` from the last snapshot, or text found on screen now.
