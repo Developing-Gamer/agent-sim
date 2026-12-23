@@ -124,6 +124,8 @@ pub struct Idle {
     start: Instant,
     /// not idle before this, whatever is seen (since `start`)
     not_before: Duration,
+    /// when somebody was last seen to use it (since `start`)
+    last_used: Duration,
     apps: HashMap<u32, Duration>,
     cpu: Duration,
     connections: HashMap<u64, Connection>,
@@ -210,6 +212,7 @@ impl Idle {
             after,
             start: Instant::now(),
             not_before: Duration::ZERO,
+            last_used: Duration::ZERO,
             apps: HashMap::new(),
             cpu: Duration::ZERO,
             connections: HashMap::new(),
@@ -223,6 +226,11 @@ impl Idle {
         self.past.quiet = quiet.min(self.after);
     }
 
+    /// For how long nobody has used the phone, whatever its apps do.
+    pub fn unused(&self) -> Duration {
+        self.start.elapsed().saturating_sub(self.last_used)
+    }
+
     /// The phone does not count as idle for the next `time`: it has just booted.
     pub fn hold_off(&mut self, time: Duration) {
         self.not_before = self.start.elapsed() + time;
@@ -231,10 +239,11 @@ impl Idle {
     /// Looks at the running phone (every few seconds); whether nobody uses it.
     pub fn check(&mut self) -> io::Result<bool> {
         let look = self.look()?;
+        let now = self.start.elapsed();
         if look.used {
             self.past.quiet = self.after;
+            self.last_used = now;
         }
-        let now = self.start.elapsed();
         Ok(self.past.add(now, look) && now >= self.not_before)
     }
 

@@ -144,6 +144,9 @@ waits until what that changed is drawn (a second at most). To wait for something
 `agent-sim wait "text" --timeout 120` rather than `sleep`: it keeps the phone awake. `AGENT_SIM_PAUSE_AFTER=300
 agent-sim up` waits five minutes instead of one, `0` never pauses the phone.
 
+An app that never stops drawing or computing, a game for instance, keeps its phone awake. Once nobody has used such a
+phone for 15 s it gets a tenth of the CPU share of a build beside it, and the next command gives it its full share back.
+
 ## Many phones
 
 ```sh
