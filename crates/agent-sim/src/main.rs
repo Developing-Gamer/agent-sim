@@ -5,6 +5,7 @@ mod device;
 mod doctor;
 mod encode_bench;
 mod files;
+mod hook;
 mod input;
 mod ipa;
 mod job;

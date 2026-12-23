@@ -2,7 +2,7 @@
 // and the status bar) writes its visible accessibility elements as JSON to <device data>/tmp/agent-sim/ax-<pid>.json
 // (SpringBoard: ax-springboard.json).
 // SpringBoard also writes front.json: the app in front and its pid. `agent-sim snapshot` sends the signals and reads
-// the files.
+// the files; a counter in tmp/agent-sim/bell wakes it when one is there.
 //
 // Each element: label, value, hint, identifier, traits, frame (screen points), and whether it is enabled. The walk
 // follows UIKit's accessibility containers (accessibilityElements / accessibilityElementAtIndex:) and views'
@@ -27,8 +27,11 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <math.h>
+#include <stdatomic.h>
 
 typedef struct { double x, y, w, h; } Rect;
 typedef struct { double x, y; } Pt;
@@ -426,6 +429,38 @@ static void walk_above(id modal, id win, Rect wf) {
 }
 
 static char dir[1024];
+
+// A page the CLI maps too (tmp/agent-sim/bell), so that it need not look for an answer every few milliseconds. The
+// phone's kernel wakes the waiters on a shared word with a shared futex, which is what the CLI waits on. (libSystem has
+// no public name for this wake.)
+extern int __ulock_wake(uint32_t operation, void *addr, uint64_t wake_value);
+#define UL_COMPARE_AND_WAIT_SHARED 3
+#define ULF_WAKE_ALL 0x100
+#define ULF_NO_ERRNO 0x1000000
+typedef struct {
+	_Atomic uint32_t answers;  // the bell: counted up for each answer
+	uint32_t unused[1023];
+} Bell;
+_Static_assert(sizeof(Bell) == 4096, "the CLI (hook.rs) knows this layout");
+static Bell *g_bell;
+static bool open_bell(void) {
+	if (g_bell) return true;
+	char path[1200];
+	snprintf(path, sizeof path, "%s/bell", dir);
+	int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+	if (fd < 0) return false;
+	if (ftruncate(fd, sizeof(Bell)) == 0) {
+		void *m = mmap(NULL, sizeof(Bell), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+		if (m != MAP_FAILED) g_bell = m;
+	}
+	close(fd);
+	return g_bell != NULL;
+}
+static void count_up(_Atomic uint32_t *word) {
+	atomic_fetch_add(word, 1);
+	__ulock_wake(UL_COMPARE_AND_WAIT_SHARED | ULF_WAKE_ALL | ULF_NO_ERRNO, (void *)word, 0);
+}
+
 static void write_file(const char *name, const char *data, size_t n) {
 	char path[1200], tmp[1240];
 	snprintf(path, sizeof path, "%s/%s", dir, name);
@@ -435,6 +470,7 @@ static void write_file(const char *name, const char *data, size_t n) {
 	fwrite(data, 1, n, f);
 	fclose(f);
 	rename(tmp, path);
+	if (open_bell()) count_up(&g_bell->answers);
 }
 
 // SpringBoard: which app is in front (bundle id and pid), or none (the home screen). Foreground system UI services
@@ -451,27 +487,24 @@ static bool pick_front_app(id app, const char **bundle_out, long *pid_out) {
 }
 
 // Find a running-active hosted ExtensionKit modal (such as PhotosPicker.appex) whose RunningBoard
-// frontboard.visibility endowment is attached to `host_pid`'s UISceneHosting environment.
+// frontboard.visibility endowment is attached to `host_pid`'s UISceneHosting environment. RunningBoard is asked once
+// for the states of all the phone's UIKit processes: one or two requests for each took 100-300 ms with 50 of them.
 static bool find_hosted_modal(long host_pid, long *out_pid, char *out_scene, size_t scenesz) {
 	if (host_pid <= 0) return false;
-	Class idc = objc_getClass("RBSProcessIdentifier"), hc = objc_getClass("RBSProcessHandle");
-	if (!idc || !hc || !responds((id)idc, "identifierWithPid:") || !responds((id)hc, "handleForIdentifier:error:"))
+	Class idc = objc_getClass("RBSProcessIdentifier"), pc = objc_getClass("RBSProcessPredicate"), sc = objc_getClass("RBSProcessState");
+	if (!responds((id)idc, "identifierWithPid:") || !responds((id)pc, "predicateMatchingIdentifiers:")
+	    || !responds((id)sc, "statesForPredicate:withDescriptor:error:"))
 		return false;
 	DIR *d = opendir(dir);
 	if (!d) return false;
-	char pfx_paren[48], pfx_slash[48];
-	snprintf(pfx_paren, sizeof pfx_paren, "UIScene:%ld(", host_pid);
-	snprintf(pfx_slash, sizeof pfx_slash, "UIScene:%ld/", host_pid);
-	size_t lp = strlen(pfx_paren), ls = strlen(pfx_slash);
 	long self_pid = (long)getpid();
-	bool found = false;
+	id ids = SEND(id, (id)objc_getClass("NSMutableArray"), "array")((id)objc_getClass("NSMutableArray"), SEL_("array"));
 	struct dirent *ent;
-	while (!found && (ent = readdir(d)) != NULL) {
+	while ((ent = readdir(d)) != NULL) {
 		if (strncmp(ent->d_name, "hooked-", 7) != 0) continue;
 		long pid = atol(ent->d_name + 7);
 		if (pid <= 0 || pid == host_pid || pid == self_pid) continue;
-		// Prune dead processes before making synchronous RunningBoard XPC lookups so long-running simulators
-		// do not accumulate hundreds of stale hooked-<pid> files and time out write_front().
+		// Prune dead processes so long-running simulators do not accumulate hundreds of stale hooked-<pid> files.
 		if (kill((pid_t)pid, 0) != 0 && errno == ESRCH) {
 			char stale[1200];
 			snprintf(stale, sizeof stale, "%s/%s", dir, ent->d_name);
@@ -481,14 +514,22 @@ static bool find_hosted_modal(long host_pid, long *out_pid, char *out_scene, siz
 			continue;
 		}
 		id ident = SEND(id, (id)idc, "identifierWithPid:", int)((id)idc, SEL_("identifierWithPid:"), (int)pid);
-		if (!ident) continue;
-		id err = nil;
-		id h = SEND(id, (id)hc, "handleForIdentifier:error:", id, id *)((id)hc, SEL_("handleForIdentifier:error:"), ident, &err);
-		if (!h) continue;
-		const char *pname = utf8(get(h, "name"));
-		if (pname && strstr(pname, "InputUI")) continue;
-		id st = get(h, "currentState");
-		if (!st || !responds(st, "taskState")) continue;
+		if (ident) SEND(void, ids, "addObject:", id)(ids, SEL_("addObject:"), ident);
+	}
+	closedir(d);
+	if (!count(ids)) return false;
+	id pred = SEND(id, (id)pc, "predicateMatchingIdentifiers:", id)((id)pc, SEL_("predicateMatchingIdentifiers:"), ids);
+	id err = nil;
+	id states = SEND(id, (id)sc, "statesForPredicate:withDescriptor:error:", id, id, id *)(
+		(id)sc, SEL_("statesForPredicate:withDescriptor:error:"), pred, nil, &err);
+	if (states && !responds(states, "objectAtIndex:")) states = get(states, "allObjects");
+	char pfx_paren[48], pfx_slash[48];
+	snprintf(pfx_paren, sizeof pfx_paren, "UIScene:%ld(", host_pid);
+	snprintf(pfx_slash, sizeof pfx_slash, "UIScene:%ld/", host_pid);
+	size_t lp = strlen(pfx_paren), ls = strlen(pfx_slash);
+	for (unsigned long k = 0, m = count(states); k < m; k++) {
+		id st = at(states, k), h = get(st, "process");
+		if (!h || !responds(st, "taskState")) continue;
 		unsigned char task = SEND(unsigned char, st, "taskState")(st, SEL_("taskState"));
 		if (task != 4) continue;  // RBSTaskStateRunningActive
 		id infos = get(st, "endowmentInfos");
@@ -501,16 +542,16 @@ static bool find_hosted_modal(long host_pid, long *out_pid, char *out_scene, siz
 			if (!ns || !env || strcmp(ns, "com.apple.frontboard.visibility") != 0) continue;
 			if (strncmp(env, pfx_paren, lp) != 0 && strncmp(env, pfx_slash, ls) != 0) continue;
 			if (!strstr(env, "UISceneHosting") || strstr(env, "InputUI")) continue;
+			const char *pname = utf8(get(h, "name"));
+			if (pname && strstr(pname, "InputUI")) break;
 			const char *sc = strstr(env, "->/");
 			sc = sc ? sc + 3 : env;
-			*out_pid = pid;
+			*out_pid = geti(h, "pid");
 			snprintf(out_scene, scenesz, "%s", sc);
-			found = true;
-			break;
+			return *out_pid > 0;
 		}
 	}
-	closedir(d);
-	return found;
+	return false;
 }
 
 // The Lock Screen (Cover Sheet) is up: no app or hosted modal is in front, whatever the process states say.
@@ -521,6 +562,7 @@ static bool is_ui_locked(void) {
 	return mgr && getb(mgr, "isUILocked");
 }
 
+// Writes front.json, before SpringBoard reads its own windows: the CLI asks the app it names while they are read.
 static void write_front(void) {
 	bool locked = is_ui_locked();
 	id ctl = SEND(id, (id)objc_getClass("SBApplicationController"), "sharedInstanceIfExists")(
@@ -552,6 +594,7 @@ static void write_front(void) {
 	}
 	puts_("}\n");
 	write_file("front.json", buf, len);
+	len = 0;
 }
 
 // SpringBoard: requests agent-sim leaves in cmd.txt before the signal; the answer goes to answer.txt.
@@ -874,22 +917,24 @@ static const char *window_orientation(id win) {
 }
 
 static void dump(void *ctx) {
-	if (!strcmp(getprogname(), "SpringBoard")) {
-		if (request()) return;
-	} else if (!is_webcontent() && app_request()) return;
+	char rq[1200];
+	snprintf(rq, sizeof rq, "%s/req-%d", dir, getpid());
+	bool sb = !strcmp(getprogname(), "SpringBoard"), web = is_webcontent();
+	// two signals in a row arrive as one: after a request of another kind, the elements when they were asked for too
+	bool other = sb ? request() : !web && app_request();
+	if (other && access(rq, F_OK) != 0) return;
 	len = 0;
 	emitted = 0;
-	if (is_webcontent()) {
+	read_sent(rq);
+	unlink(rq);
+	if (web) {
 		dump_web();
 		return;
 	}
-	char rq[1200];
-	snprintf(rq, sizeof rq, "%s/req-%d", dir, getpid());
-	read_sent(rq);
-	unlink(rq);
 	double t0 = ms_now(), waited = g_sent > 0 ? unix_ms() - g_sent : -1;
 	g_sent = 0;
 	g_visits = 0;
+	if (sb) write_front();
 	id app = SEND(id, (id)objc_getClass("UIApplication"), "sharedApplication")((id)objc_getClass("UIApplication"), SEL_("sharedApplication"));
 	char head[256];
 	snprintf(head, sizeof head, "{\"pid\":%d,\"process\":\"%s\",\"windows\":[", getpid(), getprogname());
@@ -897,7 +942,6 @@ static void dump(void *ctx) {
 	id wins = app_windows(app);
 	int w = 0;
 	const char *orient = NULL;
-	bool sb = !strcmp(getprogname(), "SpringBoard");
 	g_is_springboard = sb;
 	g_nwebviews = 0;
 	g_nhosted = 0;
@@ -984,9 +1028,30 @@ static void dump(void *ctx) {
 	if (sb) snprintf(name, sizeof name, "ax-springboard.json");
 	else snprintf(name, sizeof name, "ax-%d.json", getpid());
 	write_file(name, buf, len);
-	if (sb) write_front();
 }
 
+// An idle WebContent process took seconds to run work queued for its main thread (its run loop did not wake for the
+// main dispatch queue): there the signal is taken on another thread, which wakes the main run loop itself.
+static void asked_web(void *ctx) {
+	void *(*get_main)(void) = dlsym(RTLD_DEFAULT, "CFRunLoopGetMain");
+	void (*perform)(void *, const void *, void (^)(void)) = dlsym(RTLD_DEFAULT, "CFRunLoopPerformBlock");
+	void (*wake)(void *) = dlsym(RTLD_DEFAULT, "CFRunLoopWakeUp");
+	const void **common = dlsym(RTLD_DEFAULT, "kCFRunLoopCommonModes");
+	if (!get_main || !perform || !wake || !common) {
+		dispatch_async_f(dispatch_get_main_queue(), NULL, dump);
+		return;
+	}
+	perform(get_main(), *common, ^{ dump(NULL); });
+	wake(get_main());
+}
+
+// SIGUSR2's default action ends the process, and until the source is registered (another thread does it) the signal is
+// ignored: the CLI signals only processes that have this file.
+static void ready(void *ctx) {
+	char name[32];
+	snprintf(name, sizeof name, "hooked-%d", getpid());
+	write_file(name, "1", 1);
+}
 static void start(void) {
 	const char *h = getenv("CFFIXED_USER_HOME");
 	if (!h || !*h) h = getenv("HOME");
@@ -997,39 +1062,12 @@ static void start(void) {
 	strncat(dir, "/tmp/agent-sim", sizeof dir - strlen(dir) - 1);
 	mkdir(dir, 0755);
 	signal(SIGUSR2, SIG_IGN);
-	dispatch_source_t s = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGUSR2, 0, dispatch_get_main_queue());
-	dispatch_source_set_event_handler_f(s, dump);
+	bool web = is_webcontent();
+	dispatch_source_t s = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGUSR2, 0,
+		web ? dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0) : dispatch_get_main_queue());
+	dispatch_source_set_event_handler_f(s, web ? asked_web : dump);
+	dispatch_source_set_registration_handler_f(s, ready);
 	dispatch_resume(s);
-	// SIGUSR2's default action ends the process: the CLI signals only processes that have this file
-	char ready[32];
-	snprintf(ready, sizeof ready, "hooked-%d", getpid());
-	write_file(ready, "1", 1);
-}
-// An idle WebContent process took seconds to run work queued for its main thread (its run loop did not wake for
-// the main dispatch queue), so there a thread looks for a request file (req-<pid>) every 150 ms, puts the work on
-// the main run loop itself and wakes it.
-#include <pthread.h>
-static void *watch_requests(void *arg) {
-	char path[1200];
-	snprintf(path, sizeof path, "%s/req-%d", dir, getpid());
-	void *(*get_main)(void) = dlsym(RTLD_DEFAULT, "CFRunLoopGetMain");
-	void (*perform)(void *, const void *, void (^)(void)) = dlsym(RTLD_DEFAULT, "CFRunLoopPerformBlock");
-	void (*wake)(void *) = dlsym(RTLD_DEFAULT, "CFRunLoopWakeUp");
-	const void **common = dlsym(RTLD_DEFAULT, "kCFRunLoopCommonModes");
-	for (;;) {
-		usleep(150000);
-		if (access(path, F_OK) != 0) continue;
-		read_sent(path);
-		unlink(path);
-		if (get_main && perform && wake && common) {
-			void *rl = get_main();
-			perform(rl, *common, ^{ dump(NULL); });
-			wake(rl);
-		} else {
-			dispatch_async_f(dispatch_get_main_queue(), NULL, dump);
-		}
-	}
-	return NULL;
 }
 
 static void added(const struct mach_header *mh, intptr_t slide) {
@@ -1045,8 +1083,6 @@ static void added(const struct mach_header *mh, intptr_t slide) {
 		g_page_dealloc = method_setImplementation(d, (IMP)page_dealloc);
 		on = true;
 		start();
-		pthread_t t;
-		if (pthread_create(&t, NULL, watch_requests, NULL) == 0) pthread_detach(t);
 	} else if (objc_getClass("UIApplication")) {
 		on = true;
 		start();

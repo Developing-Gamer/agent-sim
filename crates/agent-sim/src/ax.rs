@@ -4,10 +4,11 @@
 //! screen, system alerts, the status bar, and front.json: the app in front) and that app.
 
 use crate::device::Device;
+use crate::hook::Answers;
 use crate::phone;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 use unicode_normalization::UnicodeNormalization;
 
@@ -176,23 +177,6 @@ fn role(traits: &[String]) -> &'static str {
     }
 }
 
-fn wait_for(path: &Path, timeout: Duration) -> Result<String> {
-    let start = Instant::now();
-    loop {
-        if let Ok(s) = std::fs::read_to_string(path) {
-            return Ok(s);
-        }
-        if start.elapsed() > timeout {
-            bail!(
-                "no answer from the phone ({} did not appear); are agent-sim's hooks loaded (scripts/phone.sh)?",
-                path.display()
-            );
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-}
-
-/// Asks one process for its elements: `name` is the file it writes (ax-<pid>.json, SpringBoard ax-springboard.json).
 /// Unix time in ms, written into a request so the hook can report how long the request waited.
 fn sent_stamp() -> String {
     let t = std::time::SystemTime::now()
@@ -215,29 +199,77 @@ fn env_no_occlusion() -> bool {
         .unwrap_or(false)
 }
 
-fn dump(
-    dir: &Path,
-    (linux_pid, inner): (u32, u32),
-    name: &str,
-    timeout: Duration,
+const SPRINGBOARD: &str = "ax-springboard.json";
+const WEB_CONTENT: &str = "com.apple.WebKit.WebContent";
+
+/// The phone's processes a snapshot asks for their elements, each at most once, and their answers.
+struct Readers<'a> {
+    dev: &'a Device,
+    answers: &'a Answers,
     no_occlusion: bool,
-) -> Result<RawDump> {
-    let file = dir.join(name);
-    let _ = std::fs::remove_file(&file);
-    if let Some(p) = name
-        .strip_prefix("ax-")
-        .and_then(|n| n.strip_suffix(".json"))
-    {
-        if p.parse::<u32>().is_ok() {
-            let _ = std::fs::write(
-                dir.join(format!("req-{p}")),
-                req_payload(&sent_stamp(), no_occlusion),
-            );
+    /// (Linux pid, Darling pid) of the processes seen so far
+    known: Vec<(u32, u32)>,
+    asked: HashSet<u32>,
+}
+
+impl Readers<'_> {
+    fn linux_pid(&mut self, inner: u32) -> Result<Option<u32>> {
+        if !self.known.iter().any(|p| p.1 == inner) {
+            let found = phone::process_ids(self.dev, |i, _| i == inner)?;
+            self.known.extend(found);
         }
+        Ok(self.known.iter().find(|p| p.1 == inner).map(|p| p.0))
     }
-    phone::ask_hook(dir, linux_pid, inner)?;
-    let text = wait_for(&file, timeout)?;
-    serde_json::from_str(&text).with_context(|| format!("reading {}", file.display()))
+
+    /// Asks a process (Darling pid) for its elements and does not wait: several can answer at the same time. False
+    /// when there is no such process any more.
+    fn ask(&mut self, inner: u32) -> Result<bool> {
+        if self.asked.contains(&inner) {
+            return Ok(true);
+        }
+        let Some(linux) = self.linux_pid(inner)? else {
+            return Ok(false);
+        };
+        let dir = self.answers.dir();
+        let _ = std::fs::remove_file(dir.join(format!("ax-{inner}.json")));
+        let _ = std::fs::write(
+            dir.join(format!("req-{inner}")),
+            req_payload(&sent_stamp(), self.no_occlusion),
+        );
+        phone::ask_hook(dir, linux, inner)?;
+        self.asked.insert(inner);
+        Ok(true)
+    }
+
+    fn answer(&self, inner: u32, name: &str, timeout: Duration) -> Result<RawDump> {
+        let start = Instant::now();
+        let second = Duration::from_secs(1);
+        let text = loop {
+            let left = timeout.saturating_sub(start.elapsed());
+            match self.answers.read(name, left.min(second)) {
+                Err(_) if left > second => {
+                    // not read yet: the process is busy, or the signal did not reach it
+                    let dir = self.answers.dir();
+                    if let Some(p) = self.known.iter().find(|p| p.1 == inner)
+                        && dir.join(format!("req-{inner}")).exists()
+                    {
+                        let _ = phone::ask_hook(dir, p.0, inner);
+                    }
+                }
+                text => break text?,
+            }
+        };
+        serde_json::from_str(&text).with_context(|| format!("reading {name}"))
+    }
+
+    /// The elements of the process, asking it first unless it was asked already; None when it is gone.
+    fn read(&mut self, inner: u32, timeout: Duration) -> Result<Option<RawDump>> {
+        if !self.ask(inner)? {
+            return Ok(None);
+        }
+        self.answer(inner, &format!("ax-{inner}.json"), timeout)
+            .map(Some)
+    }
 }
 
 /// Narrows WebContent candidates to the guest PIDs backing the foreground app's visible WKWebViews.
@@ -255,25 +287,30 @@ fn filter_web_procs(procs: Vec<(u32, u32)>, webview_pids: &[u32]) -> Vec<(u32, u
 /// The elements of the web pages shown in `webviews` (x, y, w, h), in screen points (WebKit reports them so).
 fn web_windows(
     dev: &Device,
-    dir: &Path,
+    answers: &Answers,
+    known: &[(u32, u32)],
     webviews: &[[f64; 4]],
     webview_pids: &[u32],
 ) -> Vec<RawWindow> {
-    let Ok(procs) = phone::process_ids(dev, |_, exe| exe == "com.apple.WebKit.WebContent") else {
-        return Vec::new();
+    // the processes seen at the start of the snapshot, unless one of the pages' has started since
+    let seen = |pid: &u32| known.iter().any(|p| p.1 == *pid);
+    let procs = if !webview_pids.is_empty() && webview_pids.iter().all(seen) {
+        known.to_vec()
+    } else {
+        phone::process_ids(dev, |_, exe| exe == WEB_CONTENT).unwrap_or_default()
     };
     let procs = filter_web_procs(procs, webview_pids);
     if procs.is_empty() {
         return Vec::new();
     }
     // a page still loading or zooming moves under the reading: read again until two readings agree
-    let (mut last, mut live) = read_web(dir, &procs, webviews, Duration::from_secs(8));
+    let (mut last, mut live) = read_web(answers, &procs, webviews, Duration::from_secs(8));
     for _ in 0..3 {
         if live.is_empty() {
             break;
         }
         std::thread::sleep(Duration::from_millis(250));
-        let (next, still) = read_web(dir, &live, webviews, Duration::from_secs(3));
+        let (next, still) = read_web(answers, &live, webviews, Duration::from_secs(3));
         let frames = |v: &[RawWindow]| -> Vec<[i64; 4]> {
             v.iter()
                 .flat_map(|w| w.elements.iter())
@@ -295,11 +332,12 @@ fn web_windows(
 /// One reading: signals each WebContent process and takes the answers that come within `budget`. Returns the
 /// windows and the processes that have pages (worth asking again).
 fn read_web(
-    dir: &Path,
+    answers: &Answers,
     procs: &[(u32, u32)],
     webviews: &[[f64; 4]],
     budget: Duration,
 ) -> (Vec<RawWindow>, Vec<(u32, u32)>) {
+    let dir = answers.dir();
     let file = |inner: u32| dir.join(format!("ax-{inner}.json"));
     let stamp = |inner: u32| {
         std::fs::metadata(file(inner))
@@ -317,8 +355,7 @@ fn read_web(
     let mut out = Vec::new();
     let mut live = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let start = Instant::now();
-    while !pending.is_empty() && start.elapsed() < budget {
+    answers.until(budget, || {
         pending.retain(|&k| {
             let (_, inner) = procs[k];
             let now = stamp(inner);
@@ -358,9 +395,17 @@ fn read_web(
             }
             false
         });
-        std::thread::sleep(Duration::from_millis(20));
-    }
+        pending.is_empty().then_some(())
+    });
     (out, live)
+}
+
+/// Whether the Linux process `pid` runs the executable `exe`.
+fn runs(pid: u32, exe: &str) -> bool {
+    std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| {
+        let argv0 = c.split(|b| *b == 0).next().unwrap_or_default();
+        argv0.rsplit(|b| *b == b'/').next() == Some(exe.as_bytes())
+    })
 }
 
 fn on_screen(frame: [f64; 4], bounds: (f64, f64)) -> bool {
@@ -370,21 +415,11 @@ fn on_screen(frame: [f64; 4], bounds: (f64, f64)) -> bool {
 
 /// Where the app `host` shows the remote scene of process `client` (a sheet such as Save to Files sits below the
 /// top of the screen), from the app's `_UIScenePresentationView`s; None when the app does not answer or shows none.
-fn host_scene_frame(dev: &Device, dir: &Path, host: u32, client: u32) -> Option<[f64; 4]> {
+fn host_scene_frame(readers: &mut Readers, host: u32, client: u32) -> Option<[f64; 4]> {
     if host == 0 {
         return None;
     }
-    let linux = *phone::processes(dev, |inner, _| inner == host)
-        .ok()?
-        .first()?;
-    let d = dump(
-        dir,
-        (linux, host),
-        &format!("ax-{host}.json"),
-        Duration::from_secs(2),
-        true,
-    )
-    .ok()?;
+    let d = readers.read(host, Duration::from_secs(2)).ok()??;
     d.hosted_scenes
         .iter()
         .find(|s| s.pid == client)
@@ -494,10 +529,11 @@ fn is_app_switcher(springboard: &RawDump) -> bool {
 /// Effective interface orientation for bounds checks and input mapping.
 /// Prefers the foreground window scene's reported interface orientation so portrait-locked apps
 /// (and the iPhone Home Screen) keep portrait coordinates even when the physical device is turned
-/// sideways. Falls back to element-extent detection when talking to an older prebuilt hook.
+/// sideways. Falls back to element-extent detection when talking to an older prebuilt hook; only then is the
+/// phone asked how it is turned.
 fn resolve_orientation(
     reported: Option<&str>,
-    device_orient: &str,
+    device_orient: impl FnOnce() -> String,
     screen: phone::Screen,
     parts: &[(&str, &RawWindow)],
 ) -> String {
@@ -509,7 +545,8 @@ fn resolve_orientation(
     {
         return o.to_string();
     }
-    if matches!(device_orient, "landscapeLeft" | "landscapeRight") {
+    let device_orient = device_orient();
+    if matches!(device_orient.as_str(), "landscapeLeft" | "landscapeRight") {
         let mut any_past_portrait_w = false;
         let mut any_past_landscape_h = false;
         for (_, w) in parts {
@@ -533,9 +570,9 @@ fn resolve_orientation(
             return "portrait".to_string();
         }
     }
-    match device_orient {
+    match device_orient.as_str() {
         "unknown" | "" => "portrait".to_string(),
-        o => o.to_string(),
+        _ => device_orient,
     }
 }
 
@@ -545,21 +582,35 @@ pub fn snapshot(dev: &Device) -> Result<Snapshot> {
 
 pub fn snapshot_with_options(dev: &Device, no_occlusion: bool) -> Result<Snapshot> {
     let no_occlusion = no_occlusion || env_no_occlusion();
-    let dir = phone::data_dir(dev).join("tmp/agent-sim");
-    std::fs::create_dir_all(&dir)?;
-    let sb = phone::process_ids(dev, |_, exe| exe == "SpringBoard")?;
-    let Some(&sb) = sb.first() else {
+    let answers = Answers::open(dev)?;
+    let dir = answers.dir();
+    // The app that was in front at the last snapshot mostly still is: it is asked together with SpringBoard, and its
+    // answer used when SpringBoard names it again.
+    let before: Option<Front> = std::fs::read_to_string(dir.join("front.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok());
+    let guess: Vec<u32> = before
+        .iter()
+        .flat_map(|f| [f.hosted_pid, f.pid])
+        .filter(|&p| p > 0)
+        .collect();
+    let found = phone::process_ids(dev, |inner, exe| {
+        exe == "SpringBoard" || exe == WEB_CONTENT || guess.contains(&inner)
+    })?;
+    let Some(&sb) = found.iter().find(|p| runs(p.0, "SpringBoard")) else {
         return Err(phone::not_running(dev));
     };
-    let _ = std::fs::remove_file(dir.join("front.json"));
-    let springboard = dump(
-        &dir,
-        sb,
-        "ax-springboard.json",
-        Duration::from_secs(5),
+    let mut readers = Readers {
+        dev,
+        answers: &answers,
         no_occlusion,
-    )
-    .map_err(|e| {
+        known: found,
+        asked: HashSet::new(),
+    };
+    for name in ["front.json", SPRINGBOARD] {
+        let _ = std::fs::remove_file(dir.join(name));
+    }
+    let hung = |e: anyhow::Error| {
         // its hook is loaded (it answered before) but it is silent: the phone is hung, not missing a hook
         if dir.join(format!("hooked-{}", sb.1)).exists() {
             anyhow::anyhow!(
@@ -569,9 +620,26 @@ pub fn snapshot_with_options(dev: &Device, no_occlusion: bool) -> Result<Snapsho
         } else {
             e
         }
-    })?;
-    wait_for(&dir.join("front.json"), Duration::from_secs(2))?;
-    let front: Front = serde_json::from_str(&std::fs::read_to_string(dir.join("front.json"))?)?;
+    };
+    readers.ask(sb.1).map_err(hung)?;
+    for &pid in &guess {
+        let _ = readers.ask(pid);
+    }
+    // SpringBoard says first which app is in front, then reads its own windows; an older hook does it the other way
+    // round
+    let front: Front = serde_json::from_str(
+        &answers
+            .read("front.json", Duration::from_secs(5))
+            .map_err(hung)?,
+    )?;
+    for pid in [front.hosted_pid, front.pid] {
+        if pid > 0 && !front.locked {
+            let _ = readers.ask(pid);
+        }
+    }
+    let springboard = readers
+        .answer(sb.1, SPRINGBOARD, Duration::from_secs(5))
+        .map_err(hung)?;
     let mut app_not_answering = false;
     let mut modal_not_answering = false;
     // System overlay precedence (highest to lowest):
@@ -590,81 +658,47 @@ pub fn snapshot_with_options(dev: &Device, no_occlusion: bool) -> Result<Snapsho
     let cover_sheet = locked || notification_center;
     let switcher = !cover_sheet && is_app_switcher(&springboard);
     let modal = if front.hosted_pid > 0 && !cover_sheet && !switcher {
-        let p = front.hosted_pid;
-        let pids = phone::processes(dev, |inner, _| inner == p)?;
-        match pids.first() {
-            Some(&linux) => match dump(
-                &dir,
-                (linux, p),
-                &format!("ax-{p}.json"),
-                Duration::from_secs(3),
-                no_occlusion,
-            ) {
-                Ok(mut d) => {
-                    // its frames are in its own scene's points: the app's view showing that scene says where it is
-                    if let Some(f) = host_scene_frame(dev, &dir, front.pid, p) {
-                        translate_scene_windows(&mut d.windows, f);
-                    }
-                    Some(d)
+        // its frames are in its own scene's points: the app's view showing that scene says where it is
+        let _ = readers.ask(front.pid);
+        match readers.read(front.hosted_pid, Duration::from_secs(3)) {
+            Ok(Some(mut d)) => {
+                if let Some(f) = host_scene_frame(&mut readers, front.pid, front.hosted_pid) {
+                    translate_scene_windows(&mut d.windows, f);
                 }
-                Err(_) => {
-                    modal_not_answering = true;
-                    None
-                }
-            },
-            None => None,
+                Some(d)
+            }
+            Ok(None) => None,
+            Err(_) => {
+                modal_not_answering = true;
+                None
+            }
         }
     } else {
         None
     };
 
-    let app = if cover_sheet || switcher || modal.is_some() || modal_not_answering {
+    let in_front = front.pid > 0 && front.bundle.is_some();
+    let app = if cover_sheet || switcher || modal.is_some() || modal_not_answering || !in_front {
         None
     } else {
-        match (front.pid, &front.bundle) {
-            (p, Some(_)) if p > 0 => {
-                let pids = phone::processes(dev, |inner, _| inner == p)?;
-                match pids.first() {
-                    Some(&linux) => {
-                        match dump(
-                            &dir,
-                            (linux, p),
-                            &format!("ax-{p}.json"),
-                            Duration::from_secs(3),
-                            no_occlusion,
-                        ) {
-                            Ok(d) => Some(d),
-                            Err(_) => {
-                                app_not_answering = true;
-                                None
-                            }
-                        }
-                    }
-                    None => None,
-                }
-            }
-            _ => None,
-        }
+        readers
+            .read(front.pid, Duration::from_secs(3))
+            .unwrap_or_else(|_| {
+                app_not_answering = true;
+                None
+            })
     };
 
     // Remote FBScenes hosted inside the app's visible view hierarchy (for example third-party UIActivityViewController
     // popovers hosted by SharingUIService, which do not appear in RunningBoard's UISceneHosting endowments).
     let mut scene_modals: Vec<RawDump> = Vec::new();
     if let Some(a) = &app {
+        for scene in &a.hosted_scenes {
+            let _ = readers.ask(scene.pid);
+        }
         for scene in a.hosted_scenes.iter().rev() {
-            let Ok(pids) = phone::processes(dev, |inner, _| inner == scene.pid) else {
-                continue;
-            };
-            let Some(&linux) = pids.first() else {
-                continue;
-            };
-            if let Ok(mut d) = dump(
-                &dir,
-                (linux, scene.pid),
-                &format!("ax-{}.json", scene.pid),
-                Duration::from_secs(3),
-                no_occlusion,
-            ) && d.windows.iter().any(|w| !w.elements.is_empty())
+            if let Ok(Some(mut d)) = readers.read(scene.pid, Duration::from_secs(3))
+                && d.windows.iter().any(|w| !w.elements.is_empty())
             {
                 translate_scene_windows(&mut d.windows, scene.frame);
                 scene_modals.push(d);
@@ -674,7 +708,9 @@ pub fn snapshot_with_options(dev: &Device, no_occlusion: bool) -> Result<Snapsho
 
     // web views: their content is in WebKit's WebContent processes, in points from the web view's content origin
     let mut web = match &app {
-        Some(a) if !a.webviews.is_empty() => web_windows(dev, &dir, &a.webviews, &a.webview_pids),
+        Some(a) if !a.webviews.is_empty() => {
+            web_windows(dev, &answers, &readers.known, &a.webviews, &a.webview_pids)
+        }
         _ => Vec::new(),
     };
 
@@ -748,8 +784,12 @@ pub fn snapshot_with_options(dev: &Device, no_occlusion: bool) -> Result<Snapsho
             .or_else(|| app.as_ref().and_then(|a| a.orientation.as_deref()))
             .or(springboard.orientation.as_deref())
     };
-    let device_orient = crate::cmd::current_orientation(dev);
-    let orient = resolve_orientation(reported_orient, &device_orient, screen, &parts);
+    let orient = resolve_orientation(
+        reported_orient,
+        || crate::cmd::current_orientation(dev),
+        screen,
+        &parts,
+    );
     let bounds = crate::cmd::upright_bounds(screen, &orient);
     let mut elements = Vec::new();
     for (owner, w) in parts {
@@ -1238,7 +1278,7 @@ mod tests {
         assert_eq!(
             resolve_orientation(
                 Some("portrait"),
-                "landscapeLeft",
+                || panic!("not needed"),
                 scr,
                 &[("App", &portrait_win)]
             ),
@@ -1247,20 +1287,21 @@ mod tests {
         assert_eq!(
             resolve_orientation(
                 Some("landscapeLeft"),
-                "landscapeLeft",
+                || panic!("not needed"),
                 scr,
                 &[("Safari", &landscape_win)]
             ),
             "landscapeLeft"
         );
         // Legacy hook fallback (reported=None): portrait-locked app keeps portrait bounds
+        let turned = || "landscapeLeft".to_string();
         assert_eq!(
-            resolve_orientation(None, "landscapeLeft", scr, &[("App", &portrait_win)]),
+            resolve_orientation(None, turned, scr, &[("App", &portrait_win)]),
             "portrait"
         );
         // Legacy hook fallback: landscape app keeps landscapeLeft
         assert_eq!(
-            resolve_orientation(None, "landscapeLeft", scr, &[("Safari", &landscape_win)]),
+            resolve_orientation(None, turned, scr, &[("Safari", &landscape_win)]),
             "landscapeLeft"
         );
     }
