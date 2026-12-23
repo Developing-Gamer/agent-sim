@@ -1,0 +1,55 @@
+XCTest's frameworks are thinned without LLVM's lipo
+
+x86Sim's xctest.py (GPL-3.0-or-later) makes an arm64-only copy of XCTest's frameworks before a run, because Darling
+starts a universal binary as x86_64. An Xcode's are universal, and it ran `llvm-lipo` or `lipo` on each file: without
+one of them on PATH no test ran ("llvm-lipo is needed to thin ... (install llvm)"). Installing Ubuntu 24.04's llvm does
+not help, its tool is called llvm-lipo-18. The arm64 part is one range of the file, so xctest.py now copies that itself.
+
+--- a/cli/libexec/xctest.py
++++ b/cli/libexec/xctest.py
+@@ -522,6 +522,21 @@
+     return m in (b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca")   # fat (universal)
+ 
+ 
++def thin_arm64(p):
++    """Leaves only the arm64 part of a universal binary, as `lipo -thin arm64` does. False when it has none."""
++    with open(p, "rb") as f:
++        d = f.read()
++    for i in range(struct.unpack_from(">I", d, 4)[0]):
++        cpu, sub, off, size, _ = struct.unpack_from(">5I", d, 8 + 20 * i)
++        if cpu == 0x0100000C and sub & 0xFFFFFF == 0:
++            with open(p + ".thin", "wb") as f:
++                f.write(d[off:off + size])
++            shutil.copymode(p, p + ".thin")
++            os.replace(p + ".thin", p)
++            return True
++    return False
++
++
+ def thin_platform(src, name):
+     """An arm64-only copy of what a test process loads from the platform, in the scratch dir. A universal binary is
+     started as x86_64 by Darling's posix_spawn (dyld_sim then refuses it: "not compatible with the loaded process"),
+@@ -542,7 +557,6 @@
+             pass
+         tmp = "%s.tmp.%d" % (dst, os.getpid())
+         shutil.rmtree(tmp, ignore_errors=True)
+-        lipo = shutil.which("llvm-lipo") or shutil.which("lipo")
+         for part in PLATFORM_PARTS:
+             s, d = os.path.join(src, "Developer", part), os.path.join(tmp, "Developer", part)
+             if not os.path.exists(s):
+@@ -555,12 +569,9 @@
+         for dp, _, fs in os.walk(tmp):
+             for f in fs:
+                 p = os.path.join(dp, f)
+-                if not os.path.islink(p) and macho_archs(p):
+-                    if not lipo:
+-                        shutil.rmtree(tmp, ignore_errors=True)
+-                        die("llvm-lipo is needed to thin %s (install llvm)" % p)
+-                    subprocess.run([lipo, "-thin", "arm64", p, "-output", p + ".thin"], check=True)
+-                    os.replace(p + ".thin", p)
++                if not os.path.islink(p) and macho_archs(p) and not thin_arm64(p):
++                    shutil.rmtree(tmp, ignore_errors=True)
++                    die("%s has no arm64 code" % p)
+         open(os.path.join(tmp, ".x86sim-stamp"), "w").write(stamp)
+         old = "%s.old.%d" % (dst, os.getpid())
+         if os.path.lexists(dst):
