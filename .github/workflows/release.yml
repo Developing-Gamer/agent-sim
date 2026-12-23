@@ -14,8 +14,14 @@ jobs:
       - uses: actions/checkout@v4
       - name: Toolchain
         run: rustup show active-toolchain || rustup toolchain install
+      # Without nasm the build of OpenH264, the encoder of `agent-sim serve`, leaves its assembly out and says so only in
+      # its own log
       - name: Build
-        run: cargo build --release --locked
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -yqq nasm
+          cargo build --release --locked
+          if grep "not using any assembly" target/release/build/openh264-sys2-*/output; then exit 1; fi
       - name: Package
         run: |
           d=agent-sim-${GITHUB_REF_NAME}
