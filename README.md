@@ -211,7 +211,7 @@ Pick the checks you need before putting agent-sim in CI:
 | Check | agent-sim today |
 |---|---|
 | Agent-driven or scripted UI checks (launch, tap, type, read the screen, record) | yes |
-| XCTest and XCUITest suites | `agent-sim test` runs Xcode-built bundles (`--xctestrun`, `--ui-test-runner` with `--app`) through x86Sim 0.7, sharded over pooled phones with `--shards`; needs XCTest's frameworks from Xcode on the machine; hosted unit tests, logic tests and UI tests [checked against Apple's simulator](docs/CI.md#what-has-been-checked) |
+| XCTest and XCUITest suites | `agent-sim test` runs Xcode-built bundles (`--xctestrun`, `--ui-test-runner` with `--app`) through x86Sim, sharded over pooled phones with `--shards`; needs XCTest's frameworks from Xcode on the machine; hosted unit tests, logic tests and UI tests [checked against Apple's simulator](docs/CI.md#what-has-been-checked) |
 | Visual regressions | `agent-sim screenshot --compare baseline.png` (pixel diff, tolerance, masks) |
 | Real-device behavior (camera, push delivery, signing, FairPlay/DRM, device performance) | no: use a real device |
 
@@ -243,8 +243,8 @@ metal2vulkan. agent-sim builds the agent-facing product on top of it:
   drawn at 2x, and reduced transparency and motion. Scrolling runs at about 55 fps on a Zen 5 VM, and a touch
   reaches the screen in about 14 ms ([docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
 - **Fixes in x86Sim** ([patches/x86sim](patches/x86sim)): a server crash that stopped phones when many ran at
-  once, and the ARM translator of x86Sim 0.18 on the pinned 0.8.1 release: faster, and with fixes for apps that
-  inspect the dynamic linker or themselves.
+  once, and the ARM translator of x86Sim 0.18 with fixes from 0.19 on the pinned 0.8.1 release: faster, and with
+  fixes for apps that inspect the dynamic linker or themselves.
 - **Hooks in the phone** ([hooks](hooks)): an accessibility reader for `snapshot`, and stale permission prompts
   dismissed as on a device.
 - **The agent interface:** the CLI, the MCP server, `.ipa` conversion, the phone pool and the browser stream.

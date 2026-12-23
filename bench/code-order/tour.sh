@@ -50,10 +50,10 @@ run launch $settings
 scroll down down down up up up
 quiet terminate $settings
 if [ "$round" = A ]; then
-	rows=(General Accessibility "Display & Brightness" "Privacy & Security" Notifications)
+	rows=(General Accessibility Appearance "Privacy & Security" Siri)
 	pages=("$form" https://example.com https://en.wikipedia.org/wiki/IPhone https://news.ycombinator.com)
 else
-	rows=(Camera "Home Screen & App Library" Safari Apps Developer "Screen Time")
+	rows=(Camera "Home Screen & App Library" StandBy Apps Developer "Screen Time")
 	pages=("$form" https://www.apple.com https://github.com/facebook/react-native https://developer.mozilla.org/en-US/)
 fi
 for row in "${rows[@]}"; do
