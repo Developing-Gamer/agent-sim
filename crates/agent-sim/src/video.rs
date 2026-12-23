@@ -73,7 +73,14 @@ fn convert<const S: usize>(bgra: &[u8], width: usize, height: usize) -> Yuv {
             .zip(v.chunks_mut(band / 2 * (ow / 2)))
             .enumerate();
         for (i, ((yb, ub), vb)) in bands {
-            s.spawn(move || convert_band::<S>(bgra, width, ow, i * band, yb, ub, vb));
+            s.spawn(move || {
+                let convert = if S == 1 {
+                    convert_full
+                } else {
+                    convert_band::<S>
+                };
+                convert(bgra, width, ow, i * band, yb, ub, vb)
+            });
         }
     });
     Yuv {
@@ -124,6 +131,40 @@ fn convert_band<const S: usize>(
             let i = by / 2 * (ow / 2) + bx / 2;
             u[i] = cu;
             v[i] = cv;
+        }
+    }
+}
+
+/// `convert_band` for a frame at full size, which is how a 2x phone streams: the same planes, from loops the compiler
+/// can turn into vector instructions.
+fn convert_full(
+    bgra: &[u8],
+    width: usize,
+    ow: usize,
+    first: usize,
+    y: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+) {
+    let rows = bgra.chunks_exact(2 * width * 4).skip(first / 2);
+    let planes = (y.chunks_exact_mut(2 * ow))
+        .zip(u.chunks_exact_mut(ow / 2))
+        .zip(v.chunks_exact_mut(ow / 2));
+    for (rows, ((y, u), v)) in rows.zip(planes) {
+        let (top, bottom) = rows.split_at(width * 4);
+        for (y, row) in y.chunks_exact_mut(ow).zip([top, bottom]) {
+            for (y, px) in y.iter_mut().zip(row.chunks_exact(4)) {
+                // `luma` of one pixel, whose sum fits 16 bits: twice as many at a time as with 32
+                let [b, g, r] = [px[0], px[1], px[2]].map(u16::from);
+                *y = ((66 * r + 129 * g + 25 * b + 128) >> 8) as u8 + 16;
+            }
+        }
+        let fours = top.chunks_exact(8).zip(bottom.chunks_exact(8));
+        for ((u, v), (t, b)) in u.iter_mut().zip(v).zip(fours) {
+            let at = |px: &[u8]| u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+            let four = [at(t), at(&t[4..]), at(b), at(&b[4..])];
+            let sum = |shift: u32| four.iter().map(|px| px >> shift & 255).sum();
+            (*u, *v) = chroma(sum(16), sum(8), sum(0), 4);
         }
     }
 }
@@ -196,6 +237,24 @@ mod tests {
         assert_eq!((yuv.u[0], yuv.v[0]), (128, 128));
         let black = vec![0u8; 4 * 4 * 4];
         assert_eq!(bgra_to_i420(&black, 4, 4, 2).y[0], 16);
+    }
+
+    #[test]
+    fn full_size_frames_get_the_same_colours() {
+        // pixels without a pattern, an odd width, and more rows than one band has
+        let (width, height) = (37, 26);
+        let mut x = 1u32;
+        let bgra: Vec<u8> = std::iter::repeat_with(|| {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (x >> 24) as u8
+        })
+        .take(width * height * 4)
+        .collect();
+        let got = bgra_to_i420(&bgra, width, height, 1);
+        assert_eq!((got.width, got.height), (36, 26));
+        let (mut y, mut u, mut v) = (vec![0; 36 * 26], vec![0; 18 * 13], vec![0; 18 * 13]);
+        convert_band::<1>(&bgra, width, 36, 0, &mut y, &mut u, &mut v);
+        assert_eq!((got.y, got.u, got.v), (y, u, v));
     }
 
     #[test]
