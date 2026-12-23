@@ -2,7 +2,7 @@
 # Start, stop or wait for an x86Sim phone with agent-sim's settings.
 #
 #   scripts/phone.sh start [DEVICE]    boot DEVICE (default p) in the background
-#   scripts/phone.sh wait [DEVICE]     block until its home screen is up (prints the seconds it took)
+#   scripts/phone.sh wait [DEVICE]     block until its home screen is up and lists its icons (prints the seconds it took)
 #   scripts/phone.sh stop [DEVICE]
 #   scripts/phone.sh status [DEVICE]
 #
@@ -307,9 +307,10 @@ PY
 }
 
 # `agent-sim snapshot` reads what UIKit describes, and UIKit describes controls only while app accessibility is on
-# (setup turns it on, as Accessibility Inspector does in Apple's simulator). On a phone's first boot a preferences
-# migration can reset both keys to 0 after setup wrote them, and every snapshot is then empty (issue #8). Each boot
-# checks them and writes them back; a running phone takes the change at once.
+# (as Accessibility Inspector turns it on in Apple's simulator). x86Sim's boot script turns it off, except with
+# A64_APP_ACCESSIBILITY=1 (patches/x86sim/0021), which `start` sets. On a phone's first boot a preferences migration
+# can reset both keys to 0 too, and every snapshot is then empty (issue #8): this writes them back, and a running phone
+# takes the change at once.
 # A UI test leaves both at 0 too: XCTest turns them on for its session and off as that ends, which can be two seconds
 # after `x86sim test` has returned. With "session" this waits for the end of one first, 5 s at most.
 ensure_accessibility() {
@@ -334,6 +335,13 @@ ensure_accessibility() {
 		(cd "$DATA" && X86SIM_DEVICE=$DIR "$X" x86sim spawn "$rr/usr/bin/defaults" write com.apple.Accessibility "$key" -bool true >/dev/null 2>&1) || true
 	done
 	echo "phone.sh: $DEVICE: turned on app accessibility (it was off)" >&2
+}
+
+# Whether SpringBoard describes its icons, as `agent-sim snapshot` reads them: app accessibility is on, agent-sim's hook
+# is loaded, and SpringBoard has time to answer. Waits up to $1 s. Without the hooks there is nothing to ask.
+icons_up() {
+	local cg
+	[ "${AGENT_SIM_HOOKS:-1}" = 1 ] && cg=$(cgroup_dir) && "$READY" icons "$DIR" "$cg" "$1"
 }
 
 # Whether simhid (the phone's touch and key socket) accepts connections. Now and then a phone reaches the home screen
@@ -457,7 +465,8 @@ start)
 	passthrough=()
 	while IFS='=' read -r name _; do
 		case $name in
-		X86SIM_METAL | LP_NUM_THREADS | A64_JOBS | A64_BOOTWATCH | VK_ICD_FILENAMES | SIMFB_RING | X86SIM_IO_MAX) ;;
+		X86SIM_METAL | LP_NUM_THREADS | A64_JOBS | A64_BOOTWATCH | A64_APP_ACCESSIBILITY) ;;
+		VK_ICD_FILENAMES | SIMFB_RING | X86SIM_IO_MAX) ;;
 		X86SIM_* | A64_* | LP_* | VK_* | MESA_* | SIMFB_* | DSERVER_*) passthrough+=(--setenv="$name") ;;
 		esac
 	done < <(env)
@@ -504,6 +513,7 @@ start)
 		--setenv=LP_NUM_THREADS="${LP_NUM_THREADS:-$(n=$(($(nproc) - 2)); echo $((n < 2 ? 2 : n > 6 ? 6 : n)))}" \
 		--setenv=A64_JOBS="${A64_JOBS:-slim}" \
 		--setenv=A64_BOOTWATCH="${A64_BOOTWATCH:-0}" \
+		--setenv=A64_APP_ACCESSIBILITY="${A64_APP_ACCESSIBILITY:-1}" \
 		--setenv=X86SIM_IO_MAX="${X86SIM_IO_MAX:-0}" \
 		bash -c 'ulimit -Sn "$(ulimit -Hn)" 2>/dev/null; exec "$@"' phone-nofile \
 		"$X" shell -c "A64_DEVICE=$DIR A64_KEEP=1 SECS=315360000 cli/libexec/arm64/boot-a64.sh ${AGENT_SIM_EXTRA_JOBS-$DEFAULT_EXTRA_JOBS}"
@@ -570,7 +580,12 @@ wait)
 				prev=""
 				continue
 			fi
-			ensure_accessibility
+			# and a snapshot lists the icons: the first command after this one works
+			if ! icons_up 30; then
+				ensure_accessibility
+				[ "${AGENT_SIM_HOOKS:-1}" != 1 ] || icons_up 10 ||
+					echo "phone.sh: $DEVICE: SpringBoard does not list its icons yet; a snapshot may be empty" >&2
+			fi
 			exit 0
 		fi
 		systemctl --user is-active --quiet "$UNIT" || { echo "phone.sh: $DEVICE stopped while booting" >&2; exit 1; }
