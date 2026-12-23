@@ -4,7 +4,54 @@
 list in Settings (median of 3; a run counts only when Settings is in front and the list moved), touch-to-frame
 latency, CPU at rest and memory. It uses x86Sim's own `tests/perf.py` for the measurements and writes JSON.
 
-All numbers: x86Sim 0.5.2, iOS 27.2 runtime (24B8117), 8 vCPU / 16 GB cloud VMs without a GPU, Ubuntu 24.04.
+Unless a section says otherwise, the numbers are of x86Sim 0.5.2, the iOS 27.2 runtime (24B8117) and 8 vCPU / 16 GB
+cloud VMs without a GPU, Ubuntu 24.04.
+
+## 0.3.1 and now, on one machine
+
+The same commands on a Boat `large` (AMD Ryzen 9 9950X, 8 vCPU / 16 GB, Ubuntu 24.04) with agent-sim 0.3.1 and with what
+came since (the "Unreleased" part of the [changelog](../CHANGELOG.md)), both on x86Sim 0.8.1. 0.3.1 no longer sets up a
+new machine (#71), so it had that repaired. Times are medians. Boots, launches and scrolling were measured in turns, a
+few minutes apart, because other guests of the host slow a phone down by up to a half.
+
+| | 0.3.1 | Now |
+|---|---|---|
+| `scripts/setup-vm.sh` on a new machine | 762 s | 417 s |
+| First boot of a new phone, part of it | 335 s | 165 s |
+| Boot until `agent-sim up` is back (`bench/boot`) | 21 s | 14 s |
+| Safari started for the first time, until its screen can be read | 11.4 s | 4.0 s |
+| Settings started again, until its screen can be read | 7.0 s | 3.5 s |
+| Disk for one phone, and for everything | 1.2 GB, 39.5 GB | 0.7 GB, 27.7 GB |
+| Phone at rest: programs, memory (PSS) | 105, 1.8 GB | 71, 1.5 GB |
+| The same with four apps open | 161, 4.2 GB | 100, 2.4 GB |
+| Memory of the machine in use, four apps open | 5.3 GB | 3.1 GB |
+| `agent-sim record`, 8 s of a still screen: CPU time | 8.4 s | 1.5 s |
+| Settings scrolling (`bench/run`) | 44.5 fps | 44.4 fps |
+
+How long a command takes, as a process of its own and as a call to `agent-sim mcp`, whose answer to an action is the
+screen once it is still (`bench/latency`):
+
+| Command | 0.3.1 | Now | MCP tool | 0.3.1 | Now |
+|---|---|---|---|---|---|
+| `snapshot` | 287 ms | 14 ms | `snapshot` | 289 ms | 17 ms |
+| `screenshot`, JPEG | 168 ms | 10 ms | `screenshot` | 166 ms | 7 ms |
+| `tap TEXT` | 457 ms | 107 ms | `tap` a text, a page opens | 2041 ms | 1830 ms |
+| `tap X Y` | 234 ms | 87 ms | `tap` a text field | 2017 ms | 1520 ms |
+| `scroll` | 582 ms | 426 ms | `scroll` | 1159 ms | 702 ms |
+| `wait` for a text that is there | 348 ms | 20 ms | `type` into a field | 1126 ms | 432 ms |
+| `clipboard` | 124 ms | 14 ms | `key` | 1736 ms | 375 ms |
+
+A snapshot of a long web page takes 88 ms instead of 1136, and with a build beside the phone 78 instead of 2296
+(`bench/snapshot`). Scrolling is no faster: drawing on the CPU sets its pace.
+
+Whole tasks as an agent does them over MCP, nine times each, three after each of three boots (`bench/latency --flows`).
+0.3.1 did not get to the end of some, because a tap or the typed text never reached the app; its times are of the others:
+
+| Task | 0.3.1 | Now |
+|---|---|---|
+| Settings: search, open a page, change a switch, go back | 16.8 s, 3 of 9 failed | 12.2 s |
+| Safari: open a page, fill in a form, send it | 18.9 s | 6.2 s |
+| Messages: open a conversation, write a text, go back | 17.1 s, 6 of 9 failed | 9.1 s |
 
 ## Current setup, by CPU
 

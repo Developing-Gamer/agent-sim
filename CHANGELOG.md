@@ -1,5 +1,220 @@
 # Changelog
 
+## Unreleased
+
+Setup and start
+
+- Setup works again on a new machine: it no longer clones Darling with its 160 submodules, most of which are not public
+  any more, to build x86Sim's Darling server (#71, #72). Releases bring that server and x86Sim's translator with
+  agent-sim's fixes built, so setup compiles neither (two minutes on 8 cores, more on fewer).
+- Setup downloads and unpacks the iOS runtime at the same time, over eight connections and on every core: about 50 s
+  instead of 4 to 5 minutes on a fast network. It needs 40 GB of free disk instead of 60.
+- Setup builds the pre-translated image once instead of three or four times, before the phone's first boot, and all of
+  the runtime's code is in it. On some new machines most of that code was missing (1506 of 1721 chunks once), so phones
+  translated it as they ran.
+- Setup allows 8192 inotify instances per user: two or three phones used up the usual 128, and Metro, `tsc --watch` or
+  an editor beside them failed with "too many open files, watch".
+- A new phone no longer downloads 410 MB of language data for Siri, which does not open here: each phone takes 870 MB
+  less disk, and copies of it (`pool up`, saved phones) are quicker. `AGENT_SIM_SIRI_ASSETS=1` lets the data come.
+- Setup installs `patch` where it is missing (Debian, Arch, Fedora, minimal Ubuntu). Without it, every fix to x86Sim's
+  scripts was left out.
+- `X86SIM_VERSION` with an x86Sim release agent-sim cannot run (newer than 0.8.1) stops at once and says so, instead of
+  failing halfway through setup or at the phone's boot (#73).
+- A phone no longer shuts down by itself two hours (or a day) after it was started.
+- A phone starts with less work: each of the 250 programs of a boot sets its translator up in about 60 ms less and finds
+  its libraries with less work (3 s of CPU a boot), the boot script's fixed waits are gone (about 4 s), and the live
+  wallpaper service no longer starts (200 MB; the phone's `features.json` turns it on). The next `agent-sim setup`
+  rebuilds the pre-translated image for this. Without an up-to-date image, SpringBoard loads the code it translated
+  before in a tenth of the time (6.2 to 0.5 s).
+- Phones that start at the same moment no longer write into each other's cache files. That could leave a file with which
+  no phone started any more.
+- `agent-sim up` and the MCP `boot` tool return once a snapshot lists the home screen's icons; before, the first
+  snapshot could miss all of them.
+- `agent-sim status` says "starting" while a phone boots. It called the phone crashed, stopped or hung and advised
+  `agent-sim up`, which started the boot over.
+
+Apps
+
+- The translator that runs the phone's ARM code is x86Sim 0.18's with fixes from 0.19, still on x86Sim 0.8.1. An app
+  that symbolicates its own stack traces, as Kotlin/Native and some crash reporters do, no longer freezes; one that
+  leaves a signal handler with `siglongjmp` is no longer ended by the next signal; apps built with
+  `-mbranch-protection` no longer abort; an app with a library that needs the CPU's DotProd, SHA3 or SHA512 starts, as
+  it is told that they are there; SwiftUI's `ImageRenderer` no longer returns a blank image while a shader compiles.
+  The next `agent-sim setup` brings it and rebuilds the pre-translated image once.
+- Darling's server, which carries every Mach call of a phone, has x86Sim's fixes up to December 21: an app whose garbage
+  collector stops a thread at the wrong moment no longer freezes (a likely cause of a frozen Safari), an app that exits
+  no longer leaves memory behind in the server, and calls into a thread that is ending are answered. It also no longer
+  hangs for good when a process closes a kqueue channel at the wrong moment.
+- The same server does each Mach call with a third to a half fewer of its own instructions, reads a message out of its
+  sender once instead of twice, and uses about 30% less CPU for a boot. Starting apps no longer stops every other app of
+  the phone for up to 64 ms while it copies memory that was never used.
+- An app that needs more than about 110 s to show its first screen is no longer killed while it starts (#61).
+- The phone's interface no longer restarts now and then while apps are opened, which closed every open app (4 times in
+  1,077 launches of a stress run): the program that draws the screen read a message from memory that was freed already.
+- An app with more than 60 dispatch queues at work at once no longer stands still for good, nor do iOS's own programs: a
+  process may have 512 worker threads, as on iOS, instead of 64.
+- An app that starts while another phone boots or gets an app no longer comes up without agent-sim's hooks, where
+  `snapshot` could not read it.
+- A HEIC photo picked in a web page or an app arrives there (as a JPEG). iOS's services for picked videos, App Shortcuts
+  and AlarmKit alarms are on the phone now, too.
+- Installing a build of an app again replaces only the files that changed: about half a second for a 465 MB app instead
+  of 6 to 7, and a first install no longer leaves a second copy of the app in the phone.
+
+Commands and MCP tools
+
+- `agent-sim serve-rpc` answers [agent-device](https://github.com/callstack/agent-device)'s remote protocol (version 3):
+  its command line, unchanged, installs, opens, reads and drives apps on agent-sim's phones
+  ([docs/AGENT_DEVICE.md](docs/AGENT_DEVICE.md)). `replay`, `test` and recording are not served yet (#7).
+- An element keeps its reference (`@e4`) from one snapshot to the next, and `tap @e4` and `type --into @e4` go to where
+  it is now, not to where it was when the screen was read. One that is gone is an error, which over MCP comes with the
+  screen.
+- `snapshot --diff` and `agent-sim mcp --diff` answer with what changed on the screen. Without it, too, an action over
+  MCP that changed only a few elements lists those: filling in an app's form costs an agent half the tokens.
+- MCP's `wait_for` answers with the screen, so no `snapshot` is needed after it, and actions answer sooner because the
+  screen is read while it settles.
+- After an action `agent-sim` waits on while the app is still at work on it, and a snapshot of an app at work waits for
+  its answer (10 s at most): answers no longer show the screen before.
+- A tap or a text right after a page change is no longer lost. `snapshot` answers when the new page has arrived (2 s at
+  most), since iOS gives a page no touches while it slides in, and a tap on a busy app is held until the app has seen
+  it. Beside six busy loops, 8 of 26 taps on a switch did nothing and 8 of 25 texts went into the wrong field; now all
+  25 of each arrive.
+- A tap on an element goes to that element. A page goes on behind the bars that iOS 27 lays over it and behind the
+  keyboard, and a touch there was theirs: "Screen Time" at the bottom of Settings opened the search, and 5 of 9 links at
+  the bottom of a page in Safari did nothing. `tap` and `type --into` ask the app first, touch the element where it is
+  free or scroll it out, and say what lies over it when they cannot. A list that iOS shows again before it takes
+  touches (Settings, after its search) is waited for.
+- `snapshot` no longer names an app that is gone: after an app with Safari's sheet (`SFSafariViewController`) was left,
+  it read that sheet on the home screen and in Safari, and right after `press home` on a busy machine it read the app
+  that was left.
+- `launch`, `open` and `terminate` return when the phone is done: the app is in front, still and can be read, the page
+  has loaded, the app is gone. `launch` fails when the app dies while it starts.
+- `type` waits until the field that was tapped has the cursor instead of for 1.2 s, so no text ends up in the field
+  before on a busy phone, and `snapshot` marks that field as `focused`. `type --into` no longer types a text twice into
+  an app that takes more than three seconds over it, and a form in a `batch` is filled about a sixth faster.
+- Commands can be run one right after the other: one that reads or touches the screen first waits until what the last
+  one set off is over (`agent-sim tap "Sign in" && agent-sim snapshot` shows the screen the tap led to). A tap on a text
+  field returns at once instead of after 1.2 s.
+- `snapshot`, `screenshot`, `tap`, `swipe` and `scroll` no longer start x86Sim to learn how the phone is turned: about
+  140 ms less for each (a tap at a point 221 to 84 ms). `snapshot` and `tap` read the phone's process list from its
+  systemd unit instead of walking every process of the machine.
+- JPEG screenshots, as agents take them, are ready in about half of the time.
+- `snapshot` reads only what is on the screen, so long lists and pages no longer make it slow. A web page is read once
+  and in place: a long one takes about 90 ms instead of 1.1 s, one that moves is no longer misplaced, and pages in
+  `SFSafariViewController` are listed.
+- `wait` returns within about 50 ms of the change it waits for instead of about 650, and costs next to no CPU while
+  nothing happens.
+- `key` and `type --keys` no longer wait a second before the first key: a key takes 0.1 s instead of 1.1.
+- `snapshot`, `wait`, `type --into` and `clipboard` answer as soon as the phone has: they no longer look for its answer
+  every 20 ms, and ask the processes on the screen at the same time.
+- `clipboard`, `location`, `privacy`, `push`, `addmedia`, `appearance`, `apps` and `open` ask the phone directly instead
+  of starting x86Sim (setting a location 80 to 8 ms, the appearance 850 to 15 ms). `open` fails for a URL no app opens,
+  `press` for a button that does not exist.
+- The MCP server's list of tools is 28% shorter, which an agent pays for on every turn. `clipboard` without a text reads
+  the phone's clipboard.
+- `clipboard TEXT` returns once the phone's clipboard has the text: a read right after it could come back empty.
+- `type --into FIELD --replace` on a web page no longer leaves iOS's edit menu open over the button below the field, and
+  an empty text empties the field.
+- The first text field of an app takes its text half a second to a second sooner: iOS's pasteboard and keyboard daemons
+  run from the phone's start (22 MB). The app stood still until they had started, and x86Sim stopped the pasteboard's
+  again after 30 s.
+- `type --into` hands a web page its text in one go: a field is filled in about 0.7 s instead of 2.8, and `--replace`,
+  text of several lines, text after what the field holds and fields that a script watches come out right (5 of 20 kinds
+  of fields did not).
+- Text after a Return goes where the Return led: `type $'Ada\nLovelace' --into "First name"` fills two fields of a
+  contact. The text used to overtake the Return. A Return at the end sends a web page's search or form, also as the
+  first thing typed into a Safari that has just started, where it was lost now and then on a busy machine.
+- A key pressed once acts once in an app that is busy: one Return went on through three fields, because the app heard
+  late that the key was let go and repeated it.
+- A point outside the screen is refused with the screen's size (`tap 800 1700`, taken from a screenshot's pixels). It
+  touched the edge nearest to it and said "tapped".
+- `wait TEXT --gone` no longer takes the text for gone when the app does not answer.
+
+Tests
+
+- `agent-sim test` takes 31 to 74 s less a run: x86Sim no longer translates the app ahead of time at each install.
+- Hosted unit tests (`agent-sim test` with an app that carries its tests) start with x86Sim's own translator too; the
+  library that loads them was left out (#73). A test run in which no test starts ends after 5 minutes with the reason,
+  not after 30.
+- `agent-sim snapshot` works right after UI tests; it read nothing until the phone was restarted.
+- XCTest's frameworks from an Xcode are used without LLVM's `lipo`, and a scheme's launch arguments are split into words
+  as Xcode does: `-Flag YES` on one line reaches the app as a flag and its value.
+
+Memory and CPU
+
+- A phone nobody has used for a minute is paused and uses no CPU; the next command wakes it in a few milliseconds.
+  Commands, touches, viewers, test runs, test drivers, recordings, busy apps and audio keep it awake, and what arrives
+  for its apps (an edited module from Metro) wakes it. `AGENT_SIM_PAUSE_AFTER` sets the seconds, `0` turns it off.
+- A phone that has been paused for five minutes gives most of its memory back: what its programs wrote moves to
+  compressed swap in RAM, 2.5 GB become 0.9. The next command is as fast as before, the first app launch after it takes
+  up to a second longer (on Linux 6.16 or later; `AGENT_SIM_HOST_MEMORY=0` turns it off).
+- A phone no longer uses more and more CPU and memory the longer it runs: HomeKit's daemon looked for a service that was
+  missing, twice as often every two minutes, until it used more than a core and 1 GB after 40 minutes. Maps and
+  Settings' Siri page no longer keep 1.5 cores busy looking for two others, and Remote stays open.
+- A phone that an app keeps busy while nobody uses it no longer slows a build beside it down: it gets a tenth of the
+  build's CPU share, and its full share with the next command.
+- Safari with several tabs no longer uses up to 2.9 cores while nobody uses the phone: tabs nobody sees were woken and
+  drawn again about nine times a second. (`agent-sim open URL` opens a tab each time.)
+- The process that draws the phone sleeps while a frame is being drawn, where Mesa's CPU Vulkan driver used to spin:
+  about half a core less while something moves (`AGENT_SIM_VKWAIT=0` turns it off).
+- A screen that never stops moving (a spinner, a blinking cursor, an animated page) is drawn twice a second instead of
+  at full speed once nobody has looked for ten seconds, which saves half a core to more than one. The first look gets
+  the screen as it is. `AGENT_SIM_UNWATCHED_FPS` sets the rate, `0` draws everything.
+- Apps run on the shared pre-translated image of iOS's code instead of a private copy each: a phone takes about 0.5 GB
+  less memory at rest and 1.2 GB less with four apps opened, and each app about 110 MB less disk. `AGENT_SIM_JIT_LIVE=1`
+  brings the private copies back.
+- iOS's translated code lies in the order in which it runs, so that the CPU has the next piece ready: a scrolling list
+  takes 8% fewer CPU cycles and an app's start 5% fewer.
+- The watchdog beside each phone uses about 0.001 cores instead of 0.03: it no longer starts about two hundred processes
+  every five seconds. The memory watcher beside each phone looks at that phone only, with about a third of the CPU.
+- A phone stops daemons and extensions it no longer uses: 0.4 to 0.6 GB less at rest, and 1.6 to 2.4 GB instead of 2.5
+  to 4.4 GB after eight apps were used.
+- On kernels before 6.14 (Ubuntu 24.04's 6.8) a phone takes 260 to 380 MB less memory: each program kept the page
+  tables of iOS's whole shared cache after it had read every library's header at its start.
+- The browser viewer hangs up while its tab is hidden and comes back when it is shown, and a viewer whose machine sleeps
+  is let go after 10 seconds: the phone draws and encodes nothing for them.
+
+Browser stream and recordings
+
+- Typing in the browser view after a pause of half a minute no longer garbles the first keys.
+- `agent-sim record` sends only new frames to the encoder: a still screen costs about 3% of the CPU it did, a scrolling
+  one about half. Recordings have a variable frame rate.
+- Recordings and the browser viewer show the screen's colours: players took them for another colour matrix, and a green
+  came out darker.
+- The browser stream's H.264 encoder is built with its assembly, which releases up to 0.3.1 had left out: half the time
+  for each frame.
+- The browser stream and recordings turn the phone's pictures into video colours with half the CPU.
+- The browser viewer shows each picture as soon as it can arrive: a viewer 20 ms away saw half of them 15 ms later than
+  that.
+
+agent-sim mac
+
+- `agent-sim mac` moves to Reims vGPU's release of 2026-12-22 and its QEMU, and `mac build` downloads its Linux release,
+  checked against its SHA-256, instead of compiling it: 23 seconds on a clean Ubuntu 24.04 instead of 8.5 minutes, and
+  0.4 GB instead of 12.6. `mac build source` still compiles. The firmware's and OpenCore's screens show, and Recovery
+  opens on its window whatever language it would ask for.
+- `agent-sim mac build` starts again: its script was in the repository and in the releases without its executable bit.
+- An idle Mac takes about half the CPU it did in Recovery: its keyboard no longer repeats its report 41 times a second
+  (`AGENT_SIM_MAC_IDLE_REPORTS=on` brings that back).
+- A Mac's CPU has the host's SHA instructions: Node (OpenSSL) in macOS computes SHA-256 2.9 times as fast and SHA-1 1.5
+  times.
+- A Mac's memory lies on pages of 2 MiB on a host without a GPU, or from Linux 7.2 on: the first use of 4 GB costs 4.4 s
+  of CPU instead of 21.9.
+- Several commands can read one Mac's screen at once, and `mac click @e3` means the line the last `mac snapshot`
+  printed.
+- `agent-sim mac sims pool` installs a pinned agent-device (0.22.10) and the Node it needs, and the phone commands on a
+  Mac's Simulator speak that version's arguments and sessions.
+
+Benchmarks
+
+- `bench/latency` measures how long an agent waits for each command and each MCP call, and checks that the result was on
+  screen when the answer came. `bench/snapshot` measures the time, tokens and idle cost of reading the screen, and
+  `bench/screens` compares what is listed on 29 screens.
+- `bench/boot` times what an agent waits for at a boot: `up`, the first snapshot, the first tap, the first apps.
+
+Docs
+
+- The skill for agents suggests small screenshots first: a quarter of the pixels, so fewer tokens.
+
 ## 0.3.1
 
 - `snapshot` lists a share sheet (`UIActivityViewController`), which runs in another process (SharingUIService) and
