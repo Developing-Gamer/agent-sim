@@ -198,6 +198,9 @@ impl Runner for X86Runner {
                 "running tests needs x86Sim 0.7 or later (`agent-sim setup` installs a current release)"
             );
         }
+        if !died.load(Ordering::Relaxed) {
+            phone::after_tests(&dev);
+        }
         Ok(RunExit {
             code: code.code().unwrap_or(2),
             hung: hung.load(Ordering::Relaxed),
