@@ -180,10 +180,14 @@ ensure_penv() {
 	base=$(sed -n 's/^DYLD_INSERT_LIBRARIES=//p' "$DIR/sim.env")
 	h=/Volumes/SystemRoot$HOOKS
 	[ -n "${AGENT_SIM_HOOK_LOG:-}" ] && log=" AGENT_SIM_HOOK_LOG=$AGENT_SIM_HOOK_LOG"
+	# X86SIM_A64_DYLD_INSERT_LIBRARIES is the name launchd's DYLD_INSERT_LIBRARIES has in a process's environment here, so
+	# this takes the place of the phone's own list. As DYLD_INSERT_LIBRARIES it would come after the list a launch
+	# brings itself (X86SIM_A64_GENV_DYLD_INSERT_LIBRARIES), and with x86Sim 0.8.1's own translator the last one counts:
+	# the library that loads an app's unit tests into it was left out, and no test ever started (issue #73).
 	# a later line wins for a program it names: SpringBoard's comes after the one for every program
-	echo "* DYLD_INSERT_LIBRARIES=${base:+$base:}$h/libagentsim-ax.dylib" >>"$PENV"
+	echo "* X86SIM_A64_DYLD_INSERT_LIBRARIES=${base:+$base:}$h/libagentsim-ax.dylib" >>"$PENV"
 	# AGENT_SIM_SB_EXTRA: more libraries (Darling paths, ':'-separated) and settings for SpringBoard, for debugging
-	echo "SpringBoard DYLD_INSERT_LIBRARIES=${base:+$base:}$h/libagentsim-ax.dylib:$h/libagentsim-springboard.dylib${AGENT_SIM_SB_EXTRA:+:$AGENT_SIM_SB_EXTRA}$log" >>"$PENV"
+	echo "SpringBoard X86SIM_A64_DYLD_INSERT_LIBRARIES=${base:+$base:}$h/libagentsim-ax.dylib:$h/libagentsim-springboard.dylib${AGENT_SIM_SB_EXTRA:+:$AGENT_SIM_SB_EXTRA}$log" >>"$PENV"
 }
 
 # Darling's prefix (the container's root overlay, a cache) is made for one of x86Sim's two modes: one from the

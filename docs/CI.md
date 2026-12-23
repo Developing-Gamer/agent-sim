@@ -187,8 +187,15 @@ jobs:
 
 ## `agent-sim test` for CI
 
-`agent-sim test` runs XCTest and XCUITest bundles through x86Sim's `x86sim test` (docs/PARITY.md). These options make
-it a CI runner:
+`agent-sim test` runs XCTest and XCUITest bundles through x86Sim's `x86sim test` (docs/PARITY.md): unit tests inside
+their app, logic tests, UI tests, and Swift Testing's tests in any of them.
+
+The bundles come from `xcodebuild build-for-testing` on a Mac: the `.xctestrun` and the folders next to it. XCTest's own
+frameworks are a part of Xcode, not of the iOS runtime. Point `X86SIM_XCTEST_PLATFORMS` at a folder that holds
+`iPhoneSimulator.platform` from the Xcode that built the tests (`Xcode.app/Contents/Developer/Platforms`; of that
+platform its `Developer/Library/Frameworks`, `Developer/Library/PrivateFrameworks` and `Developer/usr/lib` are enough).
+
+These options make it a CI runner:
 
 | Option | |
 |---|---|
@@ -244,13 +251,17 @@ DIR/
       logs.txt                 the app's os_log and the report of its last run (a crash's cause and backtrace)
       device.txt               the phone: running or not, model, screen, orientation, running apps
     2-pool3/                   the same test failing again (a retry, or the shard re-run on another phone)
-    x86sim/                    what x86Sim attached (a failed UI test's own screen recording)
+    x86sim/                    what x86Sim attached (a failed UI test's own screen recording, on a machine with an
+                               NVIDIA card: x86Sim 0.8.1 encodes it there only)
   runs/                        each shard's x86Sim output and results.json
 ```
 
 Failure lines are XCTest's (`Test Case '-[Class test]' failed`) and Swift Testing's (`✘ Test name() failed`). The
 capture happens a moment after the failure, while the next test may already be starting; the video shows what led up
 to it.
+
+An app that hosts unit tests has no snapshot: it runs with XCTest's libraries in place of agent-sim's, which `snapshot`
+reads an app through, so `snapshot.txt` only says that the app does not answer. Screenshot and video are there.
 
 `agent-sim artifacts collect DIR [--bundle-id ID] [--video SECS]` writes the same for a phone at any time (screenshot,
 snapshot, state, an app's logs, and a recording of the next seconds) with its own index.html, for scripted UI checks
@@ -317,9 +328,17 @@ Baselines belong to one fidelity and model: a fast phone's screenshot is 804x174
 
 ## What has been checked
 
-On an 8-vCPU, 16 GB Ubuntu 24.04 VM with x86Sim 0.8.1 and three pooled phones:
+On an 8-vCPU, 16 GB Ubuntu 24.04 VM with x86Sim 0.8.1:
 
-- `--shards`, `--retry-failed` and `--artifacts` with a stand-in for `x86sim test` ([bench/fake-xctest.py](../bench/fake-xctest.py),
+- `agent-sim test --xctestrun` with bundles that Xcode 27.2 built. x86Sim's demo project (`tests/apps/XCTestDemo`) has 9
+  unit tests hosted in an app (7 XCTest, 2 Swift Testing), 4 logic tests and 3 UI tests; five fail on purpose and one
+  is skipped. Each test ended as on Apple's simulator on the Mac that built them. The 80 hosted Swift Testing tests
+  of an open-source SwiftUI app pass too, except that one of them looks at a task's result without waiting for the
+  task, and failed in some runs.
+- The demo project over two phones at once, with `--devices`, `--retry-failed 1`, `--artifacts` and `--junit`: the hosted
+  tests ran on one phone while the logic and UI tests ran on the other, the five failures ran again, and the merged
+  JUnit file and the reports had every test once, each failure with its screenshots and videos.
+- `--shards`, `--retry-failed` and `--artifacts` on three pooled phones with a stand-in for `x86sim test` ([bench/fake-xctest.py](../bench/fake-xctest.py),
   through `AGENT_SIM_TEST_RUNNER`) that drives the real phones (launches apps), prints XCTest's lines and writes
   x86Sim's results.json: shards ran at once on pool phones; a phone stopped in the middle of a shard was noticed
   within seconds, replaced from the pool (or restarted in place when none was free) and the shard re-run; a test
@@ -335,7 +354,5 @@ On an 8-vCPU, 16 GB Ubuntu 24.04 VM with x86Sim 0.8.1 and three pooled phones:
 
 Not checked yet:
 
-- A real XCTest or XCUITest bundle under `--shards`: XCTest's frameworks come from Xcode, which the test VM does not
-  have (docs/PARITY.md). The listing (`--enumerate-tests`), `--json` and `--out` are x86Sim's documented options, and
-  the failure lines are XCTest's, but no Xcode-built suite has run through it.
+- A phone that dies in the middle of a real XCTest run (only of the stand-in's).
 - The action on GitHub's hosted runners, and its cache with the runtime's real size.
