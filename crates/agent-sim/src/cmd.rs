@@ -493,22 +493,34 @@ fn point_role(
         }
         [] => bail!("tap what? an element (@e3), a point (x y) or text"),
         words => {
-            // the screen may still be changing (an app opening, a page sliding in): look again for a moment
             let text = words.join(" ");
-            let end = Instant::now() + Duration::from_secs(3);
-            let mut watch = ax::Watch::new(dev)?;
-            loop {
-                let s = watch.look()?;
-                if let Some(e) = ax::find(&s, &text) {
-                    let (x, y) = e.tap_point();
-                    return Ok((x, y, describe(e), e.role.clone(), s.orientation));
-                }
-                if Instant::now() >= end {
-                    return Err(nothing_matches(&text));
-                }
-                watch.sleep(end.saturating_duration_since(Instant::now()));
-            }
+            look_for(dev, &text, |s, _| ax::find(s, &text))
         }
+    }
+}
+
+/// Where the element is that `find` takes from the screen, as point_role answers. The screen may still be changing (an
+/// app opening, a page sliding in): it is looked at again for 3 s from the first look on, which an app that is at work
+/// on something long answers when that is done. `find` is told which look is the last.
+fn look_for(
+    dev: &Device,
+    text: &str,
+    find: impl Fn(&ax::Snapshot, bool) -> Option<&ax::Element>,
+) -> Result<(f64, f64, String, String, Option<String>)> {
+    let mut watch = ax::Watch::new(dev)?;
+    let mut s = watch.look()?;
+    let end = Instant::now() + Duration::from_secs(3);
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        if let Some(e) = find(&s, left.is_zero()) {
+            let (x, y) = e.tap_point();
+            return Ok((x, y, describe(e), e.role.clone(), s.orientation));
+        }
+        if left.is_zero() {
+            return Err(nothing_matches(text));
+        }
+        watch.sleep(left);
+        s = watch.look()?;
     }
 }
 
@@ -920,22 +932,14 @@ fn last_alone(text: &str) -> (&str, &str) {
     text.split_at(last.map_or(0, |(at, _)| at))
 }
 
-/// The text field `text` names, as point_role answers; any element it names when no field does (a container the app
-/// fills from, a web field read without its role). The screen may still be changing: look again for a moment.
+/// The text field `text` names, as point_role answers. What else it names while the screen still changes (the heading
+/// of the page before) is not what is meant. Any element it names when no field comes: a container the app fills from,
+/// a web field read without its role.
 fn field_named(dev: &Device, text: &str) -> Result<(f64, f64, String, String, Option<String>)> {
-    let end = Instant::now() + Duration::from_secs(3);
-    let mut watch = ax::Watch::new(dev)?;
-    loop {
-        let s = watch.look()?;
-        if let Some(e) = ax::find_field(&s, text).or_else(|| ax::find(&s, text)) {
-            let (x, y) = e.tap_point();
-            return Ok((x, y, describe(e), e.role.clone(), s.orientation));
-        }
-        if Instant::now() >= end {
-            return Err(nothing_matches(text));
-        }
-        watch.sleep(end.saturating_duration_since(Instant::now()));
-    }
+    look_for(dev, text, |s, last| {
+        let any = || last.then(|| ax::find(s, text)).flatten();
+        ax::find_field(s, text).or_else(any)
+    })
 }
 
 /// Sends `req` to the hook in the app in front and returns its answer; None when no app is in front (the home screen,

@@ -140,7 +140,9 @@ fn last(dev: &Device) -> Option<Last> {
 /// Waits until the phone has settled since the last action. None when there was none in the last seconds, or another
 /// command has waited for it: what it did is over then.
 pub fn settle(dev: &Device) -> Option<Settled> {
-    settle_by(dev, Ring::settle_since)
+    settle_by(dev, |ring, before, start, how, works| {
+        ring.settle_since(before, start, how, works)
+    })
 }
 
 /// The same, with the screen it led to, as `read` gives it: read in the last moments of the wait where it can be, so
@@ -152,8 +154,8 @@ pub fn settle_reading(
     let answers = Answers::open(dev).ok();
     let holds = |s: &Result<ax::Snapshot>| matches!((s, &answers), (Ok(s), Some(answers)) if s.holds(answers));
     let mut snap = None;
-    let settled = settle_by(dev, |ring, before, start, how| {
-        let (settled, s) = ring.settle_reading(before, start, how, &read, holds);
+    let settled = settle_by(dev, |ring, before, start, how, works| {
+        let (settled, s) = ring.settle_reading(before, start, how, works, &read, holds);
         snap = Some(s);
         settled
     });
@@ -162,7 +164,13 @@ pub fn settle_reading(
 
 fn settle_by(
     dev: &Device,
-    wait: impl FnOnce(&mut Ring, Option<&[u32]>, Instant, Settle) -> Settled,
+    wait: impl FnOnce(
+        &mut Ring,
+        Option<&[u32]>,
+        Instant,
+        Settle,
+        &mut dyn FnMut(Duration) -> bool,
+    ) -> Settled,
 ) -> Option<Settled> {
     let last = last(dev)?;
     let _ = std::fs::remove_file(file(dev, "last-action").ok()?);
@@ -179,11 +187,30 @@ fn settle_by(
     }
     let before = (!last.before.is_empty()).then_some(&last.before[..]);
     let mut ring = Ring::new(&dev.ring_path().ok()?);
-    let settled = wait(&mut ring, before, Instant::now().checked_sub(ago)?, how);
+    let start = Instant::now().checked_sub(ago)?;
+    let settled = wait(&mut ring, before, start, how, &mut works(dev, last.kind));
     if debug {
         eprintln!("settle: {settled:?} after {:?}", last.kind);
     }
     Some(settled)
+}
+
+/// Whether the app in front works on one thing all through a time (`Answers::works`). It is not asked after a button,
+/// which leads out of the app, and after a start: SpringBoard has not named the new one yet.
+fn works(dev: &Device, after: Kind) -> impl FnMut(Duration) -> bool {
+    let answers = (!matches!(after, Kind::Button | Kind::Load)).then(|| Answers::open(dev).ok());
+    let app = answers.flatten().and_then(|a| Some((a.front().ok()??, a)));
+    // its number in Linux, which takes a look at every process
+    let mut linux = None;
+    move |time| {
+        let Some((pid, answers)) = app.as_ref().filter(|(pid, a)| a.busy(*pid)) else {
+            return false;
+        };
+        let find = || Some(phone::process_ids(dev, |p, _| p == *pid).ok()?.first()?.0);
+        linux
+            .get_or_insert_with(find)
+            .is_some_and(|linux| answers.works(*pid, linux, time))
+    }
 }
 
 /// Waits until a text field can be looked for: until the phone has settled since the last action. Text for another field

@@ -449,7 +449,8 @@ def flow_messages(a, pages, n):
     rest()
     f = Flow(a)
     f.step("launch", in_app(MESSAGES, "Messages"), bundle_id=MESSAGES)
-    f.step("tap", in_app(MESSAGES, "Message"), target="555-1212")
+    f.step("tap", lambda s: in_app(MESSAGES)(s) and any(e[1:3] == ("textfield", "Message") for e in elements(s)),
+           target="555-1212")
     f.step("type", field(text), text=text, into="Message", replace=True)
     f.step("tap", lambda s: f"Draft: {text}" in s, target="BackButton")
     f.step("press", at_home, button="home")

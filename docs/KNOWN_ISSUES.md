@@ -109,8 +109,9 @@ Once the phone has settled, a snapshot takes 30 to 50 ms on the home screen, in 
 about 80 ms on a long web page (Zen 5). An app reads its elements on its main thread, so one that is still starting, or a
 page that loads, answers when that thread gets to it: right after a boot the phone keeps every core busy (load 10-12 on
 8 vCPUs), and that takes seconds. The first snapshot of an app also translates its accessibility code (0.2-0.4 s).
-`snapshot` waits up to 3 s for an app, 5 s for SpringBoard and 8 s for web content; the first line then says that the app
-is "not answering yet".
+`snapshot` waits up to 3 s for an app, 5 s for SpringBoard and 8 s for web content, and up to 10 s for an app or
+SpringBoard that is at work on something else (it answers when that is done); the first line then says that the app is
+"not answering yet".
 
 ### A pre-translation pass can fail
 
