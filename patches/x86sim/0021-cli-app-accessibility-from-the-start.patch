@@ -1,0 +1,47 @@
+App accessibility can be on from a phone's first program
+
+x86Sim's boot-a64.sh (GPL-3.0-or-later) turns app accessibility off at each boot, since a phone inspected once kept it
+on. agent-sim reads its phones all the time and needs it on; turning it on again after each boot took a second, and
+what had started by then took the change late. A64_APP_ACCESSIBILITY=1 has the script write both keys as on, before the
+phone's first program starts. Without it nothing changes.
+
+--- a/cli/libexec/arm64/boot-a64.sh
++++ b/cli/libexec/arm64/boot-a64.sh
+@@ -796,20 +796,27 @@ fi
+ # are the device's preferences: they stayed on across boots, so every app of a phone inspected once exposed its
+ # accessibility elements as if VoiceOver ran (sdkcov func:SwiftUI.p27-accessibility-elements: 4 elements, Apple's
+ # simulator 0). simax turns them on again when the phone is inspected.
+-python3 - "$D/data/Library/Preferences/com.apple.Accessibility.plist" <<'PY'
++# A64_APP_ACCESSIBILITY=1: app accessibility is on from the start instead, for a phone that is read all the time (its
++# apps describe what they show from their first screen, and nothing has to write the preference after the boot).
++python3 - "$D/data/Library/Preferences/com.apple.Accessibility.plist" "${A64_APP_ACCESSIBILITY:-0}" <<'PY'
+ import os, plistlib, sys
+-path = sys.argv[1]
++path, keep = sys.argv[1], sys.argv[2] == "1"
++prefs = {}
+ if os.path.exists(path):
+ 	with open(path, "rb") as f:
+ 		prefs = plistlib.load(f)
+-	on = [k for k in ("AutomationEnabled", "ApplicationAccessibilityEnabled") if prefs.get(k)]
+-	if on:
+-		for k in on:
+-			prefs[k] = 0
+-		with open(path + ".new", "wb") as f:
+-			plistlib.dump(prefs, f, fmt=plistlib.FMT_BINARY)
+-		os.replace(path + ".new", path)
+-		print("  accessibility automation off (left on by an inspection: %s)" % ", ".join(on), flush=True)
++want = {"AutomationEnabled": 0, "ApplicationAccessibilityEnabled": int(keep)}
++if keep:
++	want["AccessibilityEnabled"] = 1
++change = [k for k in want if bool(prefs.get(k)) != bool(want[k])]
++if change:
++	for k in change:
++		prefs[k] = want[k]
++	os.makedirs(os.path.dirname(path), exist_ok=True)
++	with open(path + ".new", "wb") as f:
++		plistlib.dump(prefs, f, fmt=plistlib.FMT_BINARY)
++	os.replace(path + ".new", path)
++	print("  accessibility: %s" % ", ".join("%s=%d" % (k, want[k]) for k in change), flush=True)
+ PY
+ UDID=$(sed -n 's/^SIMULATOR_UDID=//p' "$D/sim.env")
+ L=$DPREFIX/private/var/tmp/com.apple.CoreSimulator.SimDevice.$UDID/launchd.log
