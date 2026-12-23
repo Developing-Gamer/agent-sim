@@ -1,0 +1,30 @@
+A phone's programs can record that they are idle, so the memory watcher reclaims them
+
+x86Sim's jetsam.py (GPL-3.0-or-later) stops the daemons and extensions a phone started and no longer uses, as iOS does.
+It knows them by the files Darling writes in the container, /private/var/run/x86sim-jetsam and x86sim-suspended. In an
+installed x86Sim nothing could write there: the phone's programs run as the user, and the folder they see is the one of
+the Darling install (/opt/x86sim/darling), which belongs to root. (Darling gives a new prefix a /var/run of its own, but
+no /private/var/run, and there the two are different folders.) The watcher never saw an idle daemon or a suspended
+extension, and each of them stayed for as long as the phone ran. The boot now gives the prefix that folder, empty each
+time, as macOS does.
+
+Other programs of the phone keep there what lasts for one boot, and could not either: MobileAsset's notes of what it has
+done since the boot, the lock for file flags, the socket through which a file provider's files are fetched when opened.
+
+--- a/cli/libexec/arm64/boot-a64.sh
++++ b/cli/libexec/arm64/boot-a64.sh
+@@ -921,8 +921,12 @@
+ fi
+ # the marks of the last boot (Darling pids are reused)
+ # (x86sim-iopol: the dataless-materialization policy apps were spawned with, Darling's iopolicysys.c)
+-rm -rf "$DPREFIX/private/var/run/x86sim-suspended" "$DPREFIX/private/var/run/x86sim-jetsam" \
+-	"$DPREFIX/private/var/run/x86sim-iopol" "$DPREFIX/private/var/run/x86sim-unsupported.log"
++# with everything else there, as macOS empties it at a boot, and the folder made anew: the guest's programs run as the user,
++# and the one they see otherwise is the install's (/opt/x86sim/darling), root's. They could write no mark there, and
++# jetsam.py never saw an idle daemon or a suspended extension. (Only in a prefix Darling has set up: it refuses one that
++# has files in it and is not its own.)
++rm -rf "$DPREFIX/private/var/run"
++[ ! -d "$DPREFIX/private/var" ] || mkdir "$DPREFIX/private/var/run"
+ # libarm64jit's per-process logs (X86SIM_A64_LOG, <exe>.<pid>.log): the last boot's are kept as x86sim-a64.prev, older
+ # ones go. They were never removed: ~100 files a boot, 7000 files / 253 MB in a day on an sdkcov device.
+ if [ -d "$DPREFIX/private/var/tmp/x86sim-a64" ]; then
