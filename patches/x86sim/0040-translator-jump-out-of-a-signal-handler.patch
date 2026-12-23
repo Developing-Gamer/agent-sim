@@ -1,0 +1,267 @@
+A signal handler can leave with siglongjmp more than once
+
+A program that tries something and catches the signal when it fails (an instruction the CPU may not have, an address)
+leaves its handler with siglongjmp. That worked once. The next signal of that kind ended the program, for two reasons:
+
+- setjmp and sigsetjmp(buf, 1) did not save which signals are blocked, so the signal stayed blocked, as it is while its
+  handler runs. They save it now and longjmp puts it back. _setjmp and sigsetjmp(buf, 0) do not, as on Apple's systems.
+- a handler runs as a call within the translator, and a jump out of it never ended that call. It does now, also out of
+  two handlers at once, from the alternate stack and inside a callback of a library function. A jump across a library's
+  own native code is made as before.
+
+sigprocmask in a handler can also unblock the signal the handler is for.
+
+From x86Sim 120c542f (v0.19.1, GPL-3.0-or-later). agent-sim's change: the codegen version is 0x104e, x86Sim's 0x4e on
+top of 0019. The code of setjmp and longjmp is in the pre-translated image, which is therefore made anew.
+
+diff --git a/linux/arm64jit/a64.h b/linux/arm64jit/a64.h
+index 3712f4f..bcb922d 100644
+--- a/linux/arm64jit/a64.h
++++ b/linux/arm64jit/a64.h
+@@ -79,6 +79,9 @@ struct GuestThread final : Dynarmic::A64::UserCallbacks {
+     // synchronous fault of one of them is fatal, as on XNU)
+     u64 alt_sp = 0, alt_size = 0;
+     uint32_t in_handler = 0;
++    // the innermost guest handler running in deliver_one (its stack: lo..sp) and a longjmp on its way out of it (signals.cpp)
++    struct SigFrame { u64 sp, lo; int depth; SigFrame *outer; } *sig_frame = nullptr;
++    struct { u64 pc = 0, buf = 0, val = 0; bool mask = false; } jump;
+     uint32_t blocked_faults = 0;  // Darwin SIGBUS / SIGSEGV bits the guest blocked (kept out of the Linux mask: h_sigmask)
+     // Darling's thread suspension (SIGRTMIN, thread_suspend / task_suspend) deferred to a safe point (signals.cpp)
+     bool native = false;                  // inside a thunk handler (not in a nested call())
+@@ -277,6 +280,8 @@ void h_sigaction(GuestThread &t, u32 i);  // signals.cpp
+ void h_platform_sigaction(GuestThread &t, u32 i);
+ void h_sigaltstack(GuestThread &t, u32 i);
+ void h_sigmask(GuestThread &t, u32 i);
++void h_setjmp(GuestThread &t, u32 i);   // the setjmp family's svc: the signal mask, and a jump out of a handler
++void h_longjmp(GuestThread &t, u32 i);
+ void h_disable_threadsignal(GuestThread &t, u32 i);
+ void open_fault_signals();  // SIGSEGV / SIGBUS unblocked on this Linux thread (see h_sigmask)
+ void deliver_signals(GuestThread &t);
+diff --git a/linux/arm64jit/handlers.cpp b/linux/arm64jit/handlers.cpp
+index 94c288b..1dcedf1 100644
+--- a/linux/arm64jit/handlers.cpp
++++ b/linux/arm64jit/handlers.cpp
+@@ -1426,7 +1426,8 @@ Handler special_handler(const std::string &n, int *nfixed, const char **native_n
+ }
+ 
+ // ---- setjmp family as guest code -----------------------------------------------------------------------------------
+-// jmp_buf (ours, private to these functions): x19-x28, x29, x30, sp, d8-d15. The signal mask is not saved.
++// jmp_buf (ours, private to these functions): x19-x28, x29, x30, sp, d8-d15, and at 104 the signal mask with a flag
++// at 108. As on Darwin setjmp and sigsetjmp(buf, 1) save the mask, _setjmp does not (h_setjmp, h_longjmp: signals.cpp).
+ // pthread_getspecific/setspecific/_pthread_setspecific_static: guest code on the guest's TSD array (jit.cpp).
+ bool is_guest_code_export(const std::string &n) {
+     if (is_guest_libc_export(n)) return true;
+@@ -1462,16 +1463,16 @@ size_t emit_guest_code(const std::string &n, uint32_t *o, u32 slow) {
+         0xA9036819,  // stp x25, x26, [x0, #48]
+         0xA904701B,  // stp x27, x28, [x0, #64]
+         0xA905781D,  // stp x29, x30, [x0, #80]
+-        0x910003E1,  // mov x1, sp
+-        0xF9003001,  // str x1, [x0, #96]
++        0x910003E2,  // mov x2, sp
++        0xF9003002,  // str x2, [x0, #96]
+         0x6D07A408,  // stp d8, d9, [x0, #120]
+         0x6D08AC0A,  // stp d10, d11, [x0, #136]
+         0x6D09B40C,  // stp d12, d13, [x0, #152]
+         0x6D0ABC0E,  // stp d14, d15, [x0, #168]
+-        0x52800000,  // mov w0, #0
+-        0xD65F03C0,  // ret
+     };
+     static const uint32_t longjmp_code[] = {
++        0x10000002,  // adr x2, #0 (where a jump out of a handler starts again)
++        0xD4000001,  // svc #slow: h_longjmp
+         0xA9405013,  // ldp x19, x20, [x0]
+         0xA9415815,  // ldp x21, x22, [x0, #16]
+         0xA9426017,  // ldp x23, x24, [x0, #32]
+@@ -1488,11 +1489,23 @@ size_t emit_guest_code(const std::string &n, uint32_t *o, u32 slow) {
+         0x1A9F1420,  // csinc w0, w1, wzr, ne
+         0xD65F03C0,  // ret
+     };
+-    bool lj = n.find("longjmp") != std::string::npos;
+-    const uint32_t *src = lj ? longjmp_code : setjmp_code;
+-    size_t cnt = lj ? sizeof longjmp_code / 4 : sizeof setjmp_code / 4;
+-    memcpy(o, src, cnt * 4);
+-    return cnt;
++    if (n.find("longjmp") != std::string::npos) {
++        memcpy(o, longjmp_code, sizeof longjmp_code);
++        o[1] |= slow << 5;
++        return sizeof longjmp_code / 4;
++    }
++    memcpy(o, setjmp_code, sizeof setjmp_code);
++    o += sizeof setjmp_code / 4;
++    size_t cnt = sizeof setjmp_code / 4;
++    if (n == "__setjmp") {
++        o[0] = 0xB9006C1F;  // str wzr, [x0, #108]
++        o[1] = 0x52800000;  // mov w0, #0
++    } else {
++        o[0] = n == "_setjmp" ? 0x52800021 : 0xD503201F;  // mov w1, #1 (sigsetjmp: its own argument; nop)
++        o[1] = 0xD4000001 | slow << 5;                    // svc #slow: h_setjmp
++    }
++    o[2] = 0xD65F03C0;  // ret
++    return cnt + 3;
+ }
+ 
+ }  // namespace a64
+diff --git a/linux/arm64jit/jit.cpp b/linux/arm64jit/jit.cpp
+index 8d26bf6..0589148 100644
+--- a/linux/arm64jit/jit.cpp
++++ b/linux/arm64jit/jit.cpp
+@@ -1034,7 +1034,7 @@ void GuestThread::ensure_stack(u64 requested) {
+ // destroying it could assert) and the thread gets a fresh one for whatever guest code still runs on it (TSD
+ // destructors at thread exit).
+ void GuestThread::reset_after_unwind() {
+-    depth = 0; done = nullptr; in_thunk = -1; native = false;
++    depth = 0; done = nullptr; in_thunk = -1; native = false; sig_frame = nullptr;
+     (void)jit.release();
+     jit = make_jit(cfg);
+     st = jit->GetStatePointers();
+diff --git a/linux/arm64jit/jitcache.cpp b/linux/arm64jit/jitcache.cpp
+index 876cf22..e101f47 100644
+--- a/linux/arm64jit/jitcache.cpp
++++ b/linux/arm64jit/jitcache.cpp
+@@ -84,6 +84,8 @@ constexpr u64 kCacheHi = 0x300000000ull;
+ // alone keeps every image chunk (tools/launcher x86sim-aot mirrors this value: core/src/key.rs).
+ // Loading still checks what can be checked: the prelude size and handler layout, reloc kinds, the image UUID.
+ // History (newest first):
++//   0x104e #846: the stub dylibs' setjmp family saves and restores the signal mask (x86Sim's 0x4e); agent-sim: SDOT and
++//        UDOT with vector operations (dynarmic)
+ //   0x104d agent-sim: 0x4d and dyld_sim's trie and string routines of x86Sim 0.19 (dyldsim.s). x86Sim keys the image's
+ //        dyld_sim chunk by x86sim_a64_dyld_patches instead, which 0.8.1's launcher does not know. 0x1000: agent-sim's
+ //        own numbers, so that none of x86Sim's later ones can name an image of this code
+@@ -135,7 +137,7 @@ constexpr u64 kCacheHi = 0x300000000ull;
+ //   0x18 RSB on
+ //   0x17 Swift scan steps found per runtime
+ //   0x15 Speed 20: lock-free exclusive monitor
+-constexpr u64 kCodegenVersion = 0x0000104dull;
++constexpr u64 kCodegenVersion = 0x0000104eull;
+ // kCodegenVersion (bits 0-15), code-shaping env flags (16-18), placement table hash (32-63) xor the host CPU's
+ // features (below). The load base is not part of it (relocations cover every base; a mapped image is keyed by its
+ // layout instead, see LoadPersistentCache).
+diff --git a/linux/arm64jit/signals.cpp b/linux/arm64jit/signals.cpp
+index 88f50cb..8f824d3 100644
+--- a/linux/arm64jit/signals.cpp
++++ b/linux/arm64jit/signals.cpp
+@@ -149,23 +149,48 @@ void h_sigaltstack(GuestThread &t, u32) {
+ // and is what it reads back. (XNU's trap signals are not held off by the mask either: a fault still ends the process.)
+ constexpr uint32_t kFaultBits = (1u << (kDSIGBUS - 1)) | (1u << (kDSIGSEGV - 1));
+ constexpr int kSIG_UNBLOCK = 2;
+-void h_sigmask(GuestThread &t, u32 i) {
+-    const int how = (int)t.x(0);
+-    const auto *set = (const uint32_t *)t.x(1);
+-    auto *oset = (uint32_t *)t.x(2);
++// The signals whose handler runs (in_handler) are blocked too, until the guest unblocks them.
++static int guest_sigmask(GuestThread &t, int how, const uint32_t *set, uint32_t *oset, const void *native) {
+     uint32_t in = set ? *set : 0;
++    const uint32_t running = t.in_handler >> 1;
+     const uint32_t had = t.blocked_faults;
+     uint32_t now = had;
+     if (set) {
+         if (how == kSIG_BLOCK) now |= in & kFaultBits;
+         else if (how == kSIG_UNBLOCK) now &= ~in;
+         else if (how == kSIG_SETMASK) now = in & kFaultBits;
+-        in &= ~kFaultBits;
+     }
+-    const int r = ((int (*)(int, const uint32_t *, uint32_t *))g_thunks[i].native)(how, set ? &in : nullptr, oset);
+-    if (r == 0 && oset) *oset = (*oset & ~kFaultBits) | had;
+-    if (r == 0 && set) t.blocked_faults = now & kFaultBits;
+-    t.set_x(0, (u32)r);
++    const uint32_t open = !set ? 0 : how == kSIG_UNBLOCK ? in : how == kSIG_SETMASK ? ~in : 0;
++    in &= ~kFaultBits;
++    const int r = ((int (*)(int, const uint32_t *, uint32_t *))native)(how, set ? &in : nullptr, oset);
++    if (r == 0 && oset) *oset = (*oset & ~kFaultBits) | had | running;
++    if (r == 0 && set) t.blocked_faults = now & kFaultBits, t.in_handler &= ~(open << 1);
++    return r;
++}
++void h_sigmask(GuestThread &t, u32 i) {
++    t.set_x(0, (u32)guest_sigmask(t, (int)t.x(0), (const uint32_t *)t.x(1), (uint32_t *)t.x(2), g_thunks[i].native));
++}
++
++// The setjmp family's part that is not guest code (emit_guest_code: the jmp_buf's layout).
++static const void *native_sigmask() { static const void *f = dsym("pthread_sigmask"); return f; }
++void h_setjmp(GuestThread &t, u32) {
++    auto *b = (uint32_t *)(t.x(0) + 104);
++    b[1] = t.x(1) && guest_sigmask(t, kSIG_BLOCK, nullptr, b, native_sigmask()) == 0;
++    t.set_x(0, 0);
++}
++// A handler runs as a nested call() of deliver_one. A jump out of it (a target outside the handler's stack) ends that
++// call; deliver_one then starts longjmp again (x2: its address) in the interrupted context, where the next handler out,
++// if any, is looked at the same way. Not with native code in between (its frames can't be skipped): the jump is made
++// inside the nested call.
++void h_longjmp(GuestThread &t, u32) {
++    const u64 buf = t.x(0), sp = *(const u64 *)(buf + 96);
++    const auto *b = (const uint32_t *)(buf + 104);
++    if (b[1]) guest_sigmask(t, kSIG_SETMASK, b, nullptr, native_sigmask());
++    const auto *f = t.sig_frame;
++    if (!f || t.depth != f->depth || (sp >= f->lo && sp <= f->sp)) return;
++    t.jump = {t.x(2), buf, t.x(1), b[1] != 0};
++    *t.done = true;
++    t.jit->HaltExecution();
+ }
+ // Also for threads: mldr starts a Darling thread with its creator's Linux mask, and a creator with every signal blocked
+ // (Darling's helper threads, a thread inside a handler) passed SIGSEGV blocked on to GCD workers; and libpthread's thread
+@@ -229,7 +254,16 @@ static bool deliver_one(GuestThread &t, int sig) {
+     // the handler runs as a nested call below the frame
+     j.SetSP(sp);
+     u64 args[3] = {(u64)sig, (u64)si, (u64)uc};
++    GuestThread::SigFrame frame{sp, to_alt || was_on ? t.alt_sp : 0, t.depth + 1, t.sig_frame};
++    t.sig_frame = &frame;
+     t.call(h, args, (flags & kSA_SIGINFO) ? 3 : 1);
++    t.sig_frame = frame.outer;
++    if (t.jump.pc) {  // h_longjmp: the mask is what it left
++        regs[0] = t.jump.buf; regs[1] = t.jump.val;
++        j.SetRegisters(regs); j.SetSP(cur); j.SetPC(t.jump.pc);
++        t.jump.pc = 0;
++        return true;
++    }
+     t.in_handler = old_in;
+     if (dsigmask) dsigmask(kSIG_SETMASK, &uc->uc_sigmask, nullptr);
+     const bool changed = memcmp(&before, mc, offsetof(ArmMcontext, v)) != 0;
+@@ -267,7 +301,7 @@ bool guest_sync_signal(GuestThread &t, int sig, int code, u64 addr, u64 pc, u64
+ 
+ extern "C" void a64_call_on_stack(void (*fn)(void *), void *arg, void *stack_top);  // callconv.S
+ namespace {
+-struct FaultCall { GuestThread *t; int sig; bool changed, switched; unsigned long mask; };
++struct FaultCall { GuestThread *t; int sig; bool changed, switched; unsigned long mask; bool jumped; unsigned long jump_mask; };
+ // rt_sigprocmask without glibc's filtering (its sigprocmask leaves its own internal signals alone)
+ void raw_mask(int how, const unsigned long *set, unsigned long *old) { syscall(SYS_rt_sigprocmask, how, set, old, sizeof(unsigned long)); }
+ void fault_call(void *p) {
+@@ -285,7 +319,9 @@ void fault_call(void *p) {
+     off.ss_flags = SS_DISABLE;
+     const bool alt = f->switched && sigaltstack(nullptr, &old) == 0 && !(old.ss_flags & SS_DISABLE) && sigaltstack(&off, nullptr) == 0;
+     if (f->switched) raw_mask(SIG_SETMASK, &f->mask, nullptr);
++    f->t->jump.mask = false;
+     f->changed = deliver_one(*f->t, f->sig);
++    if ((f->jumped = f->t->jump.mask)) raw_mask(SIG_SETMASK, nullptr, &f->jump_mask);
+     if (f->switched) {
+         const unsigned long all = ~0ul;
+         raw_mask(SIG_SETMASK, &all, nullptr);
+@@ -349,7 +385,7 @@ int guest_fault_now(GuestThread &t, int sig, int code, u64 addr, u64 pc, uint32_
+     const int osig = t.fault_sig;
+     const u64 opc = t.fault_pc, oaddr = t.fault_addr;
+     t.fault_sig = sig, t.fault_pc = pc, t.fault_addr = addr;
+-    FaultCall f{&t, sig, false, !(here < irsp && irsp - here < (1u << 20)), 0};
++    FaultCall f{&t, sig, false, !(here < irsp && irsp - here < (1u << 20)), 0, false, 0};
+     if (f.switched) {
+         // blocked across the switches (fault_call); the guest's handler runs with this handler's mask
+         const unsigned long all = ~0ul;
+@@ -357,6 +393,7 @@ int guest_fault_now(GuestThread &t, int sig, int code, u64 addr, u64 pc, uint32_
+         a64_call_on_stack(fault_call, &f, (void *)((irsp - 256) & ~15ull));
+         raw_mask(SIG_SETMASK, &f.mask, nullptr);
+     } else fault_call(&f);
++    if (f.jumped) memcpy(&uc->uc_sigmask, &f.jump_mask, sizeof f.jump_mask);  // siglongjmp's mask, not the fault's
+     t.fault_sig = osig, t.fault_pc = opc, t.fault_addr = oaddr;
+     // rare, and what a crash or a runtime's fault handling (NullReferenceException) went through: one line each
+     logf("guest signal %d (code %d) at pc %#lx addr %#lx%s: handler %s%s", sig, code, (unsigned long)pc, (unsigned long)addr,
+diff --git a/linux/arm64jit/stubdylib.cpp b/linux/arm64jit/stubdylib.cpp
+index a1fa8dd..13d6401 100644
+--- a/linux/arm64jit/stubdylib.cpp
++++ b/linux/arm64jit/stubdylib.cpp
+@@ -336,7 +336,8 @@ StubLib build_stub_dylib(const std::string &install, const std::vector<std::stri
+         u64 at = kCodeStart + code.size() * 4;
+         if (is_guest_code_export(name)) {
+             const void *nat = dsym(name.c_str() + 1);  // slow path of guest-code fast paths
+-            uint32_t buf[64]; size_t n = emit_guest_code(name, buf, nat ? add_thunk(name, h_generic, nat) : 0);
++            const Handler slow = name.find("longjmp") != name.npos ? h_longjmp : name.find("setjmp") != name.npos ? h_setjmp : h_generic;
++            uint32_t buf[64]; size_t n = emit_guest_code(name, buf, nat ? add_thunk(name, slow, nat) : 0);
+             code.insert(code.end(), buf, buf + n);
+             entries.push_back({name, 0, at}); nfunc++; continue;
+         }

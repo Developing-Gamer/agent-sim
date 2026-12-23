@@ -1,0 +1,150 @@
+SDOT and UDOT with vector operations
+
+The instructions of DotProd add up products of bytes, 16 at a time. The translator took every byte out of its vector and
+multiplied it alone, so they took four times as long as the ordinary NEON code for the same sum. That did not matter
+while programs were told that the CPU has no DotProd. With 0041 those that have code for both take these instructions.
+Now the even and the odd bytes are multiplied as two vectors, and the sums are made with vector operations too.
+
+New here: x86Sim 0.19.1 has the same slow code. The new code comes with the codegen version of 0040.
+
+diff --git a/src/dynarmic/frontend/A64/translate/impl/impl.h b/src/dynarmic/frontend/A64/translate/impl/impl.h
+index 0feed32..ae4e7e1 100644
+--- a/src/dynarmic/frontend/A64/translate/impl/impl.h
++++ b/src/dynarmic/frontend/A64/translate/impl/impl.h
+@@ -1061,4 +1061,7 @@ inline void SingleToFP16(TranslatorVisitor& v, Vec d, const IR::U32& x) {
+     v.V_scalar(16, d, v.ir.FPSingleToHalf(x, v.ir.current_location->FPCR().RMode()));
+ }
+ 
++// SDOT and UDOT before they add to the destination: each word is the sum of the products of its four bytes.
++IR::U128 VectorDotProduct(IREmitter& ir, const IR::U128& a, const IR::U128& b, bool sign);
++
+ }  // namespace Dynarmic::A64
+diff --git a/src/dynarmic/frontend/A64/translate/impl/simd_three_same_extra.cpp b/src/dynarmic/frontend/A64/translate/impl/simd_three_same_extra.cpp
+index d18f4b1..9f4a87c 100644
+--- a/src/dynarmic/frontend/A64/translate/impl/simd_three_same_extra.cpp
++++ b/src/dynarmic/frontend/A64/translate/impl/simd_three_same_extra.cpp
+@@ -6,49 +6,37 @@
+ #include "dynarmic/frontend/A64/translate/impl/impl.h"
+ 
+ namespace Dynarmic::A64 {
+-namespace {
+ 
+-using ExtensionFunction = IR::U32 (IREmitter::*)(const IR::UAny&);
++IR::U128 VectorDotProduct(IREmitter& ir, const IR::U128& a, const IR::U128& b, bool sign) {
++    // The even and the odd bytes are multiplied apart: a product fits in 16 bits, and only the sums need 32.
++    const auto odd = [&](const IR::U128& x) { return sign ? ir.VectorArithmeticShiftRight(16, x, 8) : ir.VectorLogicalShiftRight(16, x, 8); };
++    const auto even = [&](const IR::U128& x) { return odd(ir.VectorLogicalShiftLeft(16, x, 8)); };
++    const auto pairs = [&](const IR::U128& x) { return sign ? ir.VectorPairedAddSignedWiden(16, x) : ir.VectorPairedAddUnsignedWiden(16, x); };
++    return ir.VectorAdd(32, pairs(ir.VectorMultiply(16, even(a), even(b))), pairs(ir.VectorMultiply(16, odd(a), odd(b))));
++}
++
++namespace {
+ 
+-bool DotProduct(TranslatorVisitor& v, bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd, ExtensionFunction extension) {
++bool DotProduct(TranslatorVisitor& v, bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd, bool sign) {
+     if (size != 0b10) {
+         return v.ReservedValue();
+     }
+ 
+-    const size_t esize = 8 << size.ZeroExtend();
+     const size_t datasize = Q ? 128 : 64;
+-    const size_t elements = datasize / esize;
+-
+-    const IR::U128 operand1 = v.V(datasize, Vn);
+-    const IR::U128 operand2 = v.V(datasize, Vm);
+-    IR::U128 result = v.V(datasize, Vd);
+-
+-    for (size_t i = 0; i < elements; i++) {
+-        IR::U32 res_element = v.ir.Imm32(0);
+-
+-        for (size_t j = 0; j < 4; j++) {
+-            const IR::U32 elem1 = (v.ir.*extension)(v.ir.VectorGetElement(8, operand1, 4 * i + j));
+-            const IR::U32 elem2 = (v.ir.*extension)(v.ir.VectorGetElement(8, operand2, 4 * i + j));
+-
+-            res_element = v.ir.Add(res_element, v.ir.Mul(elem1, elem2));
+-        }
+-
+-        res_element = v.ir.Add(v.ir.VectorGetElement(32, result, i), res_element);
+-        result = v.ir.VectorSetElement(32, result, i, res_element);
+-    }
++    const IR::U128 sums = VectorDotProduct(v.ir, v.V(datasize, Vn), v.V(datasize, Vm), sign);
+ 
+-    v.V(datasize, Vd, result);
++    v.V(datasize, Vd, v.ir.VectorAdd(32, v.V(datasize, Vd), sums));
+     return true;
+ }
+ 
+ }  // Anonymous namespace
+ 
+ bool TranslatorVisitor::SDOT_vec(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
+-    return DotProduct(*this, Q, size, Vm, Vn, Vd, &IREmitter::SignExtendToWord);
++    return DotProduct(*this, Q, size, Vm, Vn, Vd, true);
+ }
+ 
+ bool TranslatorVisitor::UDOT_vec(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
+-    return DotProduct(*this, Q, size, Vm, Vn, Vd, &IREmitter::ZeroExtendToWord);
++    return DotProduct(*this, Q, size, Vm, Vn, Vd, false);
+ }
+ 
+ bool TranslatorVisitor::FCMLA_vec(bool Q, Imm<2> size, Vec Vm, Imm<2> rot, Vec Vn, Vec Vd) {
+diff --git a/src/dynarmic/frontend/A64/translate/impl/simd_vector_x_indexed_element.cpp b/src/dynarmic/frontend/A64/translate/impl/simd_vector_x_indexed_element.cpp
+index bdf5ae3..323118f 100644
+--- a/src/dynarmic/frontend/A64/translate/impl/simd_vector_x_indexed_element.cpp
++++ b/src/dynarmic/frontend/A64/translate/impl/simd_vector_x_indexed_element.cpp
+@@ -116,38 +116,19 @@ bool FPMultiplyByElementHalfPrecision(TranslatorVisitor& v, bool Q, Imm<1> L, Im
+     return true;
+ }
+ 
+-using ExtensionFunction = IR::U32 (IREmitter::*)(const IR::UAny&);
+-
+-bool DotProduct(TranslatorVisitor& v, bool Q, Imm<2> size, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd, ExtensionFunction extension) {
++bool DotProduct(TranslatorVisitor& v, bool Q, Imm<2> size, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd, bool sign) {
+     if (size != 0b10) {
+         return v.ReservedValue();
+     }
+ 
+     const Vec Vm = concatenate(M, Vmlo).ZeroExtend<Vec>();
+-    const size_t esize = 8 << size.ZeroExtend();
+     const size_t datasize = Q ? 128 : 64;
+-    const size_t elements = datasize / esize;
+     const size_t index = concatenate(H, L).ZeroExtend();
+ 
+-    const IR::U128 operand1 = v.V(datasize, Vn);
+-    const IR::U128 operand2 = v.V(128, Vm);
+-    IR::U128 result = v.V(datasize, Vd);
+-
+-    for (size_t i = 0; i < elements; i++) {
+-        IR::U32 res_element = v.ir.Imm32(0);
+-
+-        for (size_t j = 0; j < 4; j++) {
+-            const IR::U32 elem1 = (v.ir.*extension)(v.ir.VectorGetElement(8, operand1, 4 * i + j));
+-            const IR::U32 elem2 = (v.ir.*extension)(v.ir.VectorGetElement(8, operand2, 4 * index + j));
++    const IR::U128 element = v.ir.VectorBroadcastElement(32, v.V(128, Vm), index);
++    const IR::U128 sums = VectorDotProduct(v.ir, v.V(datasize, Vn), element, sign);
+ 
+-            res_element = v.ir.Add(res_element, v.ir.Mul(elem1, elem2));
+-        }
+-
+-        res_element = v.ir.Add(v.ir.VectorGetElement(32, result, i), res_element);
+-        result = v.ir.VectorSetElement(32, result, i, res_element);
+-    }
+-
+-    v.V(datasize, Vd, result);
++    v.V(datasize, Vd, v.ir.VectorAdd(32, v.V(datasize, Vd), sums));
+     return true;
+ }
+ 
+@@ -390,11 +371,11 @@ bool TranslatorVisitor::SQRDMULH_elt_2(bool Q, Imm<2> size, Imm<1> L, Imm<1> M,
+ }
+ 
+ bool TranslatorVisitor::SDOT_elt(bool Q, Imm<2> size, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd) {
+-    return DotProduct(*this, Q, size, L, M, Vmlo, H, Vn, Vd, &IREmitter::SignExtendToWord);
++    return DotProduct(*this, Q, size, L, M, Vmlo, H, Vn, Vd, true);
+ }
+ 
+ bool TranslatorVisitor::UDOT_elt(bool Q, Imm<2> size, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd) {
+-    return DotProduct(*this, Q, size, L, M, Vmlo, H, Vn, Vd, &IREmitter::ZeroExtendToWord);
++    return DotProduct(*this, Q, size, L, M, Vmlo, H, Vn, Vd, false);
+ }
+ 
+ bool TranslatorVisitor::UMLAL_elt(bool Q, Imm<2> size, Imm<1> L, Imm<1> M, Imm<4> Vmlo, Imm<1> H, Vec Vn, Vec Vd) {
