@@ -13,7 +13,8 @@ matches because that code changed, is skipped with a note, and when none apply x
 never stops setup. Which releases agent-sim can run is in `scripts/x86sim-version.sh`: the default and older ones, not
 newer ones. The translator is rebuilt from x86Sim's source and dynarmic, the server
 from the parts of x86Sim's Darling it uses. Each replaced file is kept next to it as `<name>.orig`, and
-`patch-x86sim.sh restore` puts them back.
+`patch-x86sim.sh restore` puts them back. x86Sim's scripts are made from that copy at every run, each patch in the order
+of its number, so one can build on another.
 
 `darlingserver/CMakeLists.txt` builds the server without the rest of Darling. Darling's own build wants all of its about
 160 submodules (6 GB), and the pins of x86Sim 0.8.1 name copies under the x86sim organization, most of which are no

@@ -634,6 +634,71 @@ mod tests {
         std::fs::remove_dir_all(home).unwrap();
     }
 
+    /// patch-x86sim.sh makes x86Sim's scripts from x86Sim's own each time: patches can build on one another, a second
+    /// run changes nothing, a changed patch takes the place of the old one, and `restore` undoes them all.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn x86sims_scripts_are_patched_from_their_originals() {
+        let home = home_with("patches", &[X86SIM_DEFAULT]);
+        let repo = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
+        let x86sim = home.join(format!("x86sim-{X86SIM_DEFAULT}"));
+        let script = x86sim.join("usr/share/x86sim/payload/cli/a.sh");
+        let patches = home.join("src/patches/x86sim");
+        for d in [
+            script.parent().unwrap(),
+            &x86sim.join("libexec/darling"),
+            &patches,
+            &home.join("src/scripts"),
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(x86sim.join("libexec/darling/libarm64jit.so"), "").unwrap();
+        for f in ["scripts/patch-x86sim.sh", "scripts/x86sim-version.sh"] {
+            std::fs::copy(repo.join(f), home.join("src").join(f)).unwrap();
+        }
+        let patch = |n: u32, from: &str, to: &str| {
+            let p = format!(
+                "--- a/cli/a.sh\n+++ b/cli/a.sh\n@@ -1,3 +1,3 @@\n one\n-{from}\n+{to}\n three\n"
+            );
+            std::fs::write(patches.join(format!("000{n}-cli-a.patch")), p).unwrap();
+        };
+        // the script's second line and what patch-x86sim.sh said
+        let run = |arg: &str| {
+            let out = Command::new(home.join("src/scripts/patch-x86sim.sh"))
+                .args(Some(arg).filter(|a| !a.is_empty()))
+                .env("AGENT_SIM_HOME", &home)
+                .env("X86SIM_DATA", home.join("x86sim"))
+                .env("X86SIM_DARLING_MODE", "userns")
+                .env_remove("X86SIM_VERSION")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let text = std::fs::read_to_string(&script).unwrap();
+            (
+                text.lines().nth(1).unwrap().to_owned(),
+                String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned(),
+            )
+        };
+
+        std::fs::write(&script, "one\ntwo\nthree\n").unwrap();
+        patch(1, "two", "2");
+        patch(2, "2", "second");
+        assert_eq!(run("").0, "second");
+        let (line, said) = run("");
+        assert_eq!(line, "second");
+        assert!(!said.contains("a.sh"), "{said}");
+        patch(2, "2", "deux");
+        assert_eq!(run("").0, "deux");
+        assert_eq!(run("restore").0, "two");
+
+        // agent-sim 0.3.1 patched the script in place and kept no original
+        std::fs::remove_file(script.with_extension("sh.orig")).unwrap();
+        std::fs::write(&script, "one\n2\nthree\n").unwrap();
+        assert_eq!(run("").0, "deux");
+        assert_eq!(run("restore").0, "two");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
     #[test]
     fn falls_back_to_the_newest_older_x86sim() {
         let home = home_with("x86sim-older", &["0.5.3", "0.7.10", "0.7.3", "0.18.0"]);
