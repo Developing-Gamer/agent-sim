@@ -39,3 +39,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build the simulator hooks
         run: hooks/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hooks
+          path: |
+            hooks/prebuilt
+            bench/fixture/prebuilt

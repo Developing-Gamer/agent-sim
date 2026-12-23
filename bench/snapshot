@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+"""How fast and at what cost agent-sim reads the screen of a running phone: about a minute for the screens and one for
+the waits.
+
+    bench/snapshot [--device p] [--cli agent-sim] [--runs 20] [--parts screens,wait,ticks] [--out result.json]
+
+  screens   the time of `agent-sim snapshot`, start to exit, on five screens that are the same on every machine: the
+            home screen, Settings, a table of 1000 rows (bench/fixture), a web form and a long web page (both served
+            from here); first with the machine idle, then with a build beside the phone (one compiler per CPU). And
+            the size of the answer, in tokens.
+  wait      the CPU time of `agent-sim wait` and of the phone over 30 s of waiting for a text that never comes, and
+            what the same phone uses on the same screen just before and after, when nobody asks it anything
+  ticks     how long after a label changed `agent-sim wait` returned (the test app logs when it changes it)
+
+Prints a summary; --out writes every single run as JSON. Give --cli more than once to compare builds of the CLI: they
+take turns, run by run, so that both see the same machine. To compare hooks (hooks/ax.c) as well, name a phone for each
+(--cli p=OLD --cli q=NEW): a phone loads the hooks beside the scripts/phone.sh that started it. Tokens are counted with
+tiktoken (o200k_base) when it is installed, else estimated.
+"""
+import argparse
+import filecmp
+import glob
+import http.server
+import json
+import os
+import platform
+import plistlib
+import re
+import resource
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FIXTURE = os.path.join(HERE, "fixture", "prebuilt", "fixture")
+BUNDLE = "dev.agent-sim.fixture"
+SCREENS = ["home", "settings", "table", "form", "page"]
+
+
+def words(n, seed):
+    """n words that read like text and are the same on every machine"""
+    stock = ("the phone draws each frame while a reader waits for words on its screen and every line of this page has "
+             "some more of them so that a long article stays long when it is read from top to end").split()
+    return " ".join(stock[(seed * 7 + i * 5 + i * i) % len(stock)] for i in range(n)).capitalize() + "."
+
+
+def long_page():
+    out = ["<h1>A long page</h1>"]
+    for s in range(1, 41):
+        out.append(f"<h2>Section {s}</h2>")
+        for p in range(4):
+            link = f'<a href="#s{s}p{p}">link {s}.{p + 1}</a>'
+            out.append(f"<p>{words(30, s * 4 + p)} See {link} for more. {words(12, s + p)}</p>")
+        out.append("<ul>" + "".join(f"<li>{words(5, s + i)}</li>" for i in range(5)) + "</ul>")
+    out.append("<table>" + "".join(f"<tr><td>Item {r}</td><td>{r * 37 % 101}</td></tr>" for r in range(1, 101)) + "</table>")
+    return "".join(out)
+
+
+def form_page():
+    fields = "".join(f'<p><label>{n} <input name="f{i}" placeholder="{n}"></label></p>' for i, n in enumerate(
+        ["First name", "Last name", "Email", "Street", "City"]))
+    return ("<h1>Sign up</h1>" + fields + '<p><label>Country <select><option>Norway</option><option>Peru</option></select></label></p>'
+            '<p><label><input type="checkbox"> Send me news</label></p><p><label><input type="checkbox" checked> Remember me</label></p>'
+            "<p><button>Create account</button> <a href='#terms'>Terms</a></p>")
+
+
+PAGES = {"/page": long_page, "/form": form_page}
+
+
+class Pages(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = PAGES.get(self.path.split("?")[0])
+        html = ('<!doctype html><meta name="viewport" content="width=device-width"><title>Fixture</title>'
+                '<body style="font:17px -apple-system">' + body()) if body else ""
+        self.send_response(200 if body else 404)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(html.encode())
+
+    def log_message(self, *args):
+        pass
+
+
+def token_counter():
+    """(what counts, the function): tiktoken's o200k_base, or an estimate (on the 29 screens of bench/screens 4 % more in
+    all, and from 5 % less to 11 % more on each)"""
+    try:
+        import tiktoken
+        enc = tiktoken.get_encoding("o200k_base")
+        return "o200k_base", lambda text: len(enc.encode(text))
+    except Exception:  # not installed, or its vocabulary cannot be downloaded
+        return "estimate", lambda text: len(re.findall(r"[._-]?[A-Za-z]{1,12}|\d{1,3}|[^\w\s]|\n", text))
+
+
+def cpu_model():
+    try:
+        with open("/proc/cpuinfo") as f:
+            return next(line.split(":", 1)[1].strip() for line in f if line.startswith("model name"))
+    except (OSError, StopIteration):
+        return platform.processor()
+
+
+def steal_ticks():
+    with open("/proc/stat") as f:
+        return int(f.readline().split()[8])
+
+
+class Build:
+    """A build beside the phone: one compiler per CPU, each started again as it ends."""
+
+    def __enter__(self):
+        self.dir = tempfile.mkdtemp(prefix="agent-sim-bench-")
+        src = os.path.join(self.dir, "unit.c")
+        with open(src, "w") as f:
+            f.write("#include <stddef.h>\n")
+            for i in range(1500):
+                f.write(f"int f{i}(int *a, size_t n) {{ int s = {i}; for (size_t i = 0; i < n; i++) "
+                        f"s = (s ^ a[i]) * {2 * i + 3} + (a[i] > {i} ? a[i] / {i + 2} : s % {i + 5}); return s; }}\n")
+        cc = shutil.which("cc") or sys.exit("bench/snapshot: a build beside the phone needs a C compiler (cc)")
+        loop = f'while [ -e "{src}" ]; do {cc} -O2 -c "{src}" -o /dev/null; done'
+        self.jobs = [subprocess.Popen(["sh", "-c", loop], start_new_session=True, stderr=subprocess.DEVNULL)
+                     for _ in range(os.cpu_count())]
+        time.sleep(1.0)
+        return self
+
+    def __exit__(self, *exc):
+        shutil.rmtree(self.dir, ignore_errors=True)
+        for j in self.jobs:
+            try:
+                os.killpg(j.pid, 9)
+            except ProcessLookupError:
+                pass
+            j.wait()
+        time.sleep(0.5)
+
+
+class Phone:
+    """A phone, and the agent-sim that reads it"""
+
+    def __init__(self, device, cli, name=None):
+        self.device, self.cli, self.name = device, cli, name or cli
+        data = os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share"))
+        self.dir = os.path.join(data, "x86sim", "var", f"device-a64-{device}")
+
+    def run(self, *args, timeout=120):
+        r = subprocess.run([self.cli, "--device", self.device, *args], capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout, r.stderr
+
+    def ok(self, *args):
+        code, out, err = self.run(*args)
+        if code:
+            sys.exit(f"bench/snapshot: agent-sim {' '.join(args)} failed: {(err or out).strip()}")
+        return out
+
+    def install_fixture(self):
+        have = glob.glob(os.path.join(self.dir, "data/Containers/Bundle/Application/*/fixture.app/fixture"))
+        if any(filecmp.cmp(FIXTURE, h, shallow=False) for h in have):
+            return
+        with tempfile.TemporaryDirectory(prefix="agent-sim-bench-") as tmp:
+            app = os.path.join(tmp, "fixture.app")
+            os.mkdir(app)
+            shutil.copy(FIXTURE, app)
+            with open(os.path.join(app, "Info.plist"), "wb") as f:
+                plistlib.dump({"CFBundleIdentifier": BUNDLE, "CFBundleExecutable": "fixture", "CFBundleName": "Fixture",
+                               "CFBundleDisplayName": "Fixture", "CFBundlePackageType": "APPL", "CFBundleVersion": "1",
+                               "CFBundleShortVersionString": "1.0", "MinimumOSVersion": "17.0", "UILaunchScreen": {},
+                               "CFBundleSupportedPlatforms": ["iPhoneSimulator"], "UIDeviceFamily": [1]}, f)
+            self.ok("install", app)
+
+    def fixture(self, screen, **env):
+        self.run("terminate", BUNDLE)
+        args = [a for k, v in {"FIXTURE_SCREEN": screen, **env}.items() for a in ("--env", f"{k}={v}")]
+        self.ok("launch", BUNDLE, *args)
+
+    def show(self, screen, base):
+        """Puts one of the five screens up and waits until a snapshot shows it."""
+        text = {"home": "Settings", "settings": "General", "table": "Row 0005", "form": "Create account", "page": "Section 1"}[screen]
+        if screen == "home":
+            self.ok("press", "home")
+        elif screen == "settings":
+            self.run("terminate", "com.apple.Preferences")
+            self.ok("launch", "com.apple.Preferences")
+        elif screen == "table":
+            self.fixture("table")
+        else:
+            self.ok("open", f"{base}/{screen}")
+        self.ok("wait", text, "--timeout", "60")
+        time.sleep(1.0)
+
+    def cpu_seconds(self):
+        """CPU time the phone's systemd unit used so far"""
+        group = subprocess.run(["systemctl", "--user", "show", "-P", "ControlGroup", f"agent-sim-phone-{self.device}"],
+                               capture_output=True, text=True).stdout.strip()
+        with open(f"/sys/fs/cgroup{group}/cpu.stat") as f:
+            return int(f.readline().split()[1]) / 1e6
+
+
+def pct(values, q):
+    return statistics.quantiles(values, n=100, method="inclusive")[q - 1] if len(values) > 1 else values[0]
+
+
+def ms(values):
+    return f"{pct(values, 50):5.0f} / {pct(values, 95):5.0f} ms"
+
+
+def devices(phones):
+    """One of `phones` for each device among them: several builds may read the same one"""
+    return list({ph.device: ph for ph in reversed(phones)}.values())[::-1]
+
+
+def said_by(ph, phones):
+    return f"   {ph.name}" if len(phones) > 1 else ""
+
+
+def snapshots(phones, runs, secs=4.0):
+    """runs snapshots of each in turn (fewer, but five at least, when they take longer than secs seconds each):
+    {name: [ms, ...]} and {name: the last answer}"""
+    times, text = {ph.name: [] for ph in phones}, {}
+    end = time.monotonic() + secs * len(phones)
+    for i in range(runs):
+        if i >= 5 and time.monotonic() > end:
+            break
+        for ph in phones:
+            t = time.monotonic()
+            code, out, err = ph.run("snapshot")
+            times[ph.name].append((time.monotonic() - t) * 1e3)
+            if code:
+                sys.exit(f"bench/snapshot: {ph.name} snapshot failed: {(err or out).strip()}")
+            text[ph.name] = out
+    return times, text
+
+
+def screens(phones, runs, base, count):
+    out = {ph.name: {} for ph in phones}
+    for s in SCREENS:
+        for ph in devices(phones):
+            ph.show(s, base)
+        snapshots(phones, 1)  # a page's first reading makes WebKit build its accessibility tree
+        idle, text = snapshots(phones, runs)
+        with Build():
+            busy, _ = snapshots(phones, runs)
+        for ph in phones:
+            c, answer = ph.name, text[ph.name]
+            out[c][s] = {"idle_ms": idle[c], "build_ms": busy[c], "tokens": count(answer), "bytes": len(answer.encode()),
+                         "elements": answer.count("\n@"), "text": answer}
+            print(f"  {s:<9} idle {ms(idle[c])}   beside a build {ms(busy[c])}   {out[c][s]['tokens']:5} tokens, "
+                  f"{out[c][s]['elements']} elements   ({len(idle[c])} + {len(busy[c])} runs)" + said_by(ph, phones), flush=True)
+    return out
+
+
+def waiting(phones, secs=30, alone=10):
+    """cores used by the CLI and by the phone while it waits, and by the phone alone just before and just after: what a
+    phone does by itself changes from one minute to the next"""
+    for ph in devices(phones):
+        ph.fixture("still")
+        ph.ok("wait", "Tick 0000", "--timeout", "60")
+    time.sleep(3)
+
+    def cores(ph, run):
+        c0, t0 = ph.cpu_seconds(), time.monotonic()
+        own = resource.getrusage(resource.RUSAGE_CHILDREN)
+        run()
+        used = resource.getrusage(resource.RUSAGE_CHILDREN)
+        took = time.monotonic() - t0
+        return (ph.cpu_seconds() - c0) / took, (used.ru_utime + used.ru_stime - own.ru_utime - own.ru_stime) / took
+
+    out, after = {}, {}
+    for ph in phones:
+        before = after.get(ph.device) or cores(ph, lambda: time.sleep(alone))[0]
+        phone, cli = cores(ph, lambda: ph.run("wait", "a text that never comes", "--timeout", str(secs)))
+        after = {ph.device: cores(ph, lambda: time.sleep(alone))[0]}
+        out[ph.name] = {"seconds": secs, "phone_cores": phone, "phone_before_cores": before,
+                        "phone_after_cores": after[ph.device], "cli_cores": cli}
+        print(f"  wait      {secs} s for nothing: phone {phone:.3f} cores ({before:.3f} alone before, "
+              f"{after[ph.device]:.3f} after), agent-sim {cli:.4f}" + said_by(ph, phones), flush=True)
+    return out
+
+
+def ticks(phones, samples=6):
+    """ms from the label's change to the return of the `wait` for it"""
+    logs = {}
+    for ph in devices(phones):
+        logs[ph.device] = tempfile.NamedTemporaryFile(prefix="agent-sim-ticks-", mode="r")
+        os.chmod(logs[ph.device].name, 0o666)
+        ph.fixture("ticks", FIXTURE_TICK_MS=1500, FIXTURE_LOG=f"/Volumes/SystemRoot{logs[ph.device].name}")
+        ph.ok("wait", "Tick 0002", "--timeout", "60")
+
+    def changed(ph):
+        with open(logs[ph.device].name) as f:
+            return {int(n): float(at) for n, at in (line.split() for line in f if line.endswith("\n"))}
+
+    out = {ph.name: [] for ph in phones}
+    for _ in range(samples):
+        for ph in phones:
+            n = max(changed(ph)) + 1
+            code, _, err = ph.run("wait", f"Tick {n:04}", "--timeout", "10")
+            back = time.time() * 1e3
+            at = changed(ph).get(n)
+            if code or at is None:
+                print(f"  ticks     missed tick {n}: {err.strip()}")
+            else:
+                out[ph.name].append(back - at)
+    for ph in phones:
+        if out[ph.name]:
+            print(f"  ticks     wait returned {ms(out[ph.name])} after the change" + said_by(ph, phones), flush=True)
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--device", default="p")
+    ap.add_argument("--cli", action="append", metavar="[DEVICE=]PATH",
+                    help="the agent-sim to run (more than once: compare them)")
+    ap.add_argument("--runs", type=int, default=20, help="snapshots per screen, idle and beside the build")
+    ap.add_argument("--parts", default="screens,wait,ticks")
+    ap.add_argument("--out")
+    a = ap.parse_args()
+    phones = []
+    for name in a.cli or [shutil.which("agent-sim") or "agent-sim"]:
+        device, path = name.split("=", 1) if "=" in name else (a.device, name)
+        phones.append(Phone(device, path, name))
+    parts = a.parts.split(",")
+    counter, count = token_counter()
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Pages)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    began, steal = time.monotonic(), steal_ticks()
+    result = {"machine": {"cpu": cpu_model(), "cpus": os.cpu_count(), "kernel": platform.release()},
+              "device": ", ".join(ph.device for ph in devices(phones)), "runs": a.runs, "token_counter": counter,
+              "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    print(f"{result['machine']['cpu']} ({os.cpu_count()} CPUs), device {result['device']}; p50 / p95, tokens by {counter}", flush=True)
+    for ph in devices(phones):
+        ph.install_fixture()
+    if "screens" in parts:
+        result["screens"] = screens(phones, a.runs, f"http://127.0.0.1:{server.server_address[1]}", count)
+    if "wait" in parts:
+        result["wait"] = waiting(phones)
+    if "ticks" in parts:
+        result["ticks"] = ticks(phones)
+    for ph in devices(phones):
+        ph.run("terminate", BUNDLE)
+        ph.run("press", "home")
+    took = time.monotonic() - began
+    result["seconds"] = took
+    result["steal_pct"] = (steal_ticks() - steal) / os.sysconf("SC_CLK_TCK") / took / os.cpu_count() * 100
+    print(f"  took {took:.0f} s, steal {result['steal_pct']:.1f} %")
+    if a.out:
+        with open(a.out, "w") as f:
+            json.dump(result, f, indent=1)
+
+
+if __name__ == "__main__":
+    main()

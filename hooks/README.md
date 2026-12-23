@@ -4,7 +4,8 @@ Small libraries agent-sim loads into the phone's own processes to fix behavior t
 built for the iOS simulator from plain C against the Objective-C runtime, so a Mac with Xcode's command line tools
 builds them without an iOS SDK: `hooks/build.sh` compiles for arm64 macOS, marks the result as an iOS-simulator
 binary (`retag.py`) and signs it ad hoc. The built copies are checked in under `prebuilt/` so a Linux machine needs
-no Mac; CI rebuilds them on every change.
+no Mac; CI rebuilds them on every change and keeps them as the run's artifact `hooks`. The same script builds
+`bench/fixture`, the app `bench/snapshot` measures on.
 
 | Library | Loaded into | What it does |
 |---|---|---|

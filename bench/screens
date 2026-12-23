@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""What `agent-sim snapshot` lists on two dozen screens, to tell whether another build of the CLI or of the hooks still
+lists the same:
+
+    bench/screens capture before.json [--device p] [--cli agent-sim] [--only home,files]
+    bench/screens compare before.json after.json
+
+capture opens each screen (the home screen, Settings and three of its pages, Apple's apps, web pages, an alert, sheets,
+pickers, the keyboard, the app switcher, the lock screen), waits until snapshots agree for 3 s and keeps the last. A hook is
+loaded as a process starts: restart the phone before a capture with another build of it. compare matches the elements by
+what they are, and lists those only one capture has and those that moved. Exit code 1 when there are any.
+"""
+import argparse
+import collections
+import http.server
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import sys
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+_loader = importlib.machinery.SourceFileLoader("bench_snapshot", os.path.join(HERE, "snapshot"))
+bench = importlib.util.module_from_spec(importlib.util.spec_from_loader("bench_snapshot", _loader))
+_loader.exec_module(bench)
+
+
+def framed_page():
+    return "<h2>In a frame</h2><button>Framed button</button> <a href='#x'>Framed link</a>" + "".join(
+        f"<p>Framed line {i}</p>" for i in range(1, 31))
+
+
+def parts_page():
+    """What pages are made of beside text: fixed and sticky parts, boxes that scroll, frames, controls, hidden text"""
+    return ("<style>body{margin:0} .top{position:sticky;top:0;background:#fff;padding:8px} .box{height:90px;overflow:scroll}"
+            " .bar{position:fixed;bottom:0;left:0;right:0;background:#eee;padding:12px} iframe{margin:9px;width:280px;height:120px}"
+            " .far{position:absolute;left:220px;top:90px} .turned{transform:rotate(20deg) scale(1.2);display:inline-block;margin:24px}"
+            "</style><div class=top><a href='#a'>Sticky link</a></div><h1>Parts</h1>"
+            "<div style='height:0'><button class=far>Far button</button></div>"
+            "<div class=box>" + "".join(f"<p><a href='#{i}'>Boxed link {i}</a></p>" for i in range(1, 11)) + "</div>"
+            "<div class=turned><button>Turned button</button></div><iframe id=scrolled src='/framed'></iframe>"
+            "<iframe src='/framed' style='transform:scale(1.5);transform-origin:0 0;width:180px;height:60px'></iframe>"
+            "<p style='margin-top:44px'><label>Name <input placeholder='Your name'></label>"
+            "<select><option>One<option>Two</select><input type=checkbox aria-label=Agree checked>"
+            "<input type=range value=30 aria-label=Volume></p><div role=button tabindex=0 aria-label='Role button'>x</div>"
+            "<p aria-hidden=true>Hidden from accessibility</p><p style='visibility:hidden'>Invisible</p>"
+            + "".join(f"<h3>Part {i}</h3><p>Text {i} with a <a href='#p{i}'>link {i}</a> in it.</p>" for i in range(1, 41))
+            + "<div class=bar><button>Fixed button</button></div>"
+            "<script>scrolled.onload=()=>scrolled.contentWindow.scrollTo(0,100)</script>")
+
+
+bench.PAGES.update({"/parts": parts_page, "/framed": framed_page})
+
+APPS = {"messages": "com.apple.MobileSMS", "photos": "com.apple.mobileslideshow", "files": "com.apple.DocumentsApp",
+        "contacts": "com.apple.MobileAddressBook", "calendar": "com.apple.mobilecal", "reminders": "com.apple.reminders"}
+SETTINGS = {"settings-general": "General", "settings-accessibility": "Accessibility", "settings-appearance": "Appearance"}
+
+
+def open_screen(ph, name, base):
+    """Puts the screen `name` up; returns when what is waited for is there (whether it settled is seen by the caller)"""
+    def in_front(bundle):
+        for _ in range(40):
+            if json.loads(ph.ok("snapshot", "--json")).get("app") == bundle:
+                return
+            time.sleep(0.5)
+        sys.exit(f"{bundle or 'the home screen'} did not come to the front")
+
+    def fresh(bundle):
+        ph.run("terminate", bundle)
+        ph.ok("launch", bundle)
+        in_front(bundle)
+
+    def go_home():
+        ph.ok("press", "home")
+        time.sleep(1)
+        if json.loads(ph.ok("snapshot", "--json")).get("app"):  # it was open over an app: the first press closed it
+            ph.ok("press", "home")
+        in_front(None)
+
+    def fixture(screen, wait, **env):
+        ph.fixture(screen, **env)
+        ph.ok("wait", wait, "--timeout", "60")
+
+    def page(path, wait):
+        ph.ok("open", base + path)
+        ph.ok("wait", wait, "--timeout", "60")
+
+    if name in SETTINGS or name == "settings":
+        fresh("com.apple.Preferences")
+        ph.ok("wait", "General", "--timeout", "60")
+        if name in SETTINGS:
+            ph.ok("tap", SETTINGS[name])
+    elif name in APPS:
+        fresh(APPS[name])
+        time.sleep(5)
+    elif name in ("safari-form", "safari-keyboard"):
+        page("/form", "Create account")
+        if name == "safari-keyboard":
+            ph.ok("tap", "Last name")
+            time.sleep(3)  # the keyboard slides up
+    elif name == "safari-long":
+        page("/page", "Section 1")
+    elif name == "safari-parts":
+        page("/parts", "Role button")
+    elif name in ("table", "long", "form"):
+        fixture(name, {"table": "Row 0005", "long": "Line 0505", "form": "Remember me"}[name])
+    elif name == "keyboard":
+        fixture("form", "Remember me")
+        ph.ok("tap", "Street")
+        time.sleep(3)  # the keyboard slides up
+    elif name == "web-view":
+        fixture("web", "Role button", FIXTURE_URL=base + "/parts")
+    elif name == "alert":
+        fixture("alert", "cannot be undone")
+    elif name == "sheet":
+        fixture("sheet", "Remember me")
+    elif name == "safari-sheet":
+        fixture("safari", "Create account", FIXTURE_URL=base + "/form")
+    elif name == "photo-picker":
+        fixture("picker", "Photos")
+    elif name == "permission":  # asked once per installation
+        ph.run("uninstall", bench.BUNDLE)
+        ph.install_fixture()
+        fixture("permission", "Allow")
+    elif name == "home":
+        go_home()
+    elif name == "switcher":
+        go_home()
+        time.sleep(2)
+        for _ in range(2):
+            ph.ok("press", "home")
+    elif name == "notifications":
+        go_home()
+        ph.ok("swipe", "120", "2", "120", "700")
+    elif name == "controls":
+        go_home()
+        ph.ok("swipe", "380", "2", "380", "500")
+    elif name == "lock":
+        go_home()
+        ph.ok("press", "lock")
+        time.sleep(1)
+        ph.ok("press", "lock")
+
+
+def close_screen(ph, name):
+    if name == "permission":
+        ph.run("tap", "Don’t Allow")
+    if name == "lock":
+        ph.run("press", "unlock")
+    if name in ("switcher", "notifications", "controls"):
+        ph.run("press", "home")
+        time.sleep(1)
+
+
+SCREENS = ["home", "settings", *SETTINGS, *APPS, "safari-form", "safari-keyboard", "safari-long", "safari-parts", "table",
+           "long", "form", "keyboard", "web-view", "alert", "sheet", "safari-sheet", "photo-picker", "permission", "switcher",
+           "notifications", "controls", "lock"]
+
+
+def plain(text):
+    """without what changes by itself: times of day, and the identifiers of scenes"""
+    text = re.sub(r"\b\d{1,2}:\d{2}(\s?[AP]M)?\b", "<time>", text or "")
+    return re.sub(r"[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}", "<id>", text)
+
+
+def what(e):
+    return (e["owner"], e["role"], plain(e.get("label")), plain(e.get("value")), plain(e.get("id")), plain(e.get("hint")),
+            tuple(e.get("states", [])))
+
+
+def where(e):
+    return [*e["frame"], *(e.get("point") or [e["frame"][0] + e["frame"][2] / 2, e["frame"][1] + e["frame"][3] / 2])]
+
+
+def settled(ph, still=3.0):
+    """a snapshot that said the same for `still` seconds (a page that slides in can look finished for a second, with
+    parts of the page before it), or the last one after 30 s"""
+    last, since, end = None, time.monotonic(), time.monotonic() + 30
+    while True:
+        now = json.loads(ph.ok("snapshot", "--json"))
+        same = last and [(what(e), where(e)) for e in now["elements"]] == [(what(e), where(e)) for e in last["elements"]]
+        if not same or now.get("app_not_answering") or now.get("modal_not_answering"):
+            since = time.monotonic()
+        quiet = time.monotonic() - since >= still
+        if quiet or time.monotonic() > end:
+            return now, quiet
+        last = now
+        time.sleep(0.4)
+
+
+def capture(a):
+    ph = bench.Phone(a.device, a.cli)
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), bench.Pages)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    ph.install_fixture()
+    out = {}
+    for name in a.only.split(",") if a.only else SCREENS:
+        t = time.monotonic()
+        try:
+            open_screen(ph, name, f"http://127.0.0.1:{server.server_address[1]}")
+            out[name], still = settled(ph)
+            print(f"  {name:<22} {len(out[name]['elements']):3} elements{'' if still else ', still changing'}"
+                  f"   ({time.monotonic() - t:.0f} s)", flush=True)
+        except SystemExit as e:  # a screen that did not come: what is there instead is worth keeping
+            print(f"  {name:<22} {e}", flush=True)
+            out[name] = json.loads(ph.run("snapshot", "--json")[1] or '{"elements": []}')
+        close_screen(ph, name)
+        with open(a.out, "w") as f:
+            json.dump(out, f, indent=1)
+    ph.run("terminate", bench.BUNDLE)
+    ph.run("press", "home")
+
+
+def compare(a):
+    with open(a.before) as f:
+        before = json.load(f)
+    with open(a.after) as f:
+        after = json.load(f)
+    wrong = 0
+    for name in before:
+        if name not in after:
+            continue
+        old, new = collections.defaultdict(list), collections.defaultdict(list)
+        for side, into in (before, old), (after, new):
+            for e in side[name]["elements"]:
+                into[what(e)].append(where(e))
+        lines = []
+        head = lambda s: {k: s.get(k) for k in ("app", "locked", "switcher", "notification_center", "modal", "orientation")}  # noqa: E731
+        if head(before[name]) != head(after[name]):
+            lines.append(f"    says {head(before[name])}, then {head(after[name])}")
+        for k in [*old, *(k for k in new if k not in old)]:
+            x, y = old[k][:], new[k][:]
+            for p in x[:]:  # the nearest of the same kind
+                q = min(y, key=lambda q: abs(q[4] - p[4]) + abs(q[5] - p[5]), default=None)
+                if q and all(abs(i - j) <= 1.5 for i, j in zip(p, q)):
+                    x.remove(p)
+                    y.remove(q)
+            words = " ".join(repr(t) if i > 1 else t for i, t in enumerate(k) if t)
+            for p, q in zip(x, y):
+                lines.append(f"    moved   {words}: {[round(v) for v in p]} -> {[round(v) for v in q]}")
+            for p in x[len(y):]:
+                lines.append(f"    only before  {words} {[round(v) for v in p]}")
+            for q in y[len(x):]:
+                lines.append(f"    only after   {words} {[round(v) for v in q]}")
+        wrong += len(lines)
+        print(f"  {name:<22} {len(before[name]['elements']):3} -> {len(after[name]['elements']):3} elements"
+              + ("" if lines else ", the same"))
+        print("\n".join(lines) + "\n" if lines else "", end="")
+    print(f"  {wrong} differences on {len(before.keys() & after.keys())} screens")
+    sys.exit(1 if wrong else 0)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="command", required=True)
+    c = sub.add_parser("capture")
+    c.add_argument("out")
+    c.add_argument("--device", default="p")
+    c.add_argument("--cli", default="agent-sim")
+    c.add_argument("--only", help="some of: " + ",".join(SCREENS))
+    d = sub.add_parser("compare")
+    d.add_argument("before")
+    d.add_argument("after")
+    a = ap.parse_args()
+    capture(a) if a.command == "capture" else compare(a)
+
+
+if __name__ == "__main__":
+    main()
