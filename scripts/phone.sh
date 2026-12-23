@@ -178,6 +178,11 @@ LEAN_JOBS="com.apple.sleepd com.apple.assetsd com.apple.passd com.apple.financed
 # it was open (in the lean set for geod too), Settings' Siri page for generativeexperiencesd 2000 times a second, and
 # Remote for tvremoted 500 times a second until it ended itself. (x86Sim's standard list has geod and navd, and since
 # commits 7092f3f7 and 594b08aa rapportd and generativeexperiencesd, for the same reason.)
+# Four more only start when an app asks for them, and without them what it asked for never comes: ImageConversionService
+# and VideoConversionService turn a picked photo or video into the form an app wants (HEIC to JPEG, for a web page too),
+# ShortcutsUI has to be there while an App Shortcut runs, and ClockAngel shows an AlarmKit alarm. (As x86Sim's list
+# since commits a347673f, d473d85b and 86c5afa3. Its audio.systemsoundserver-simd is left out: it makes system sounds
+# audible, for 90 to 135 MB from the first one on, and locking the screen is one.)
 APPS_JOBS="
 	com.apple.assetsubscriptiond com.apple.assistant_cdmd
 	com.apple.akd com.apple.AuthenticationServicesCore.AuthenticationServicesAgent com.apple.backgroundassets.user
@@ -195,7 +200,9 @@ APPS_JOBS="
 	com.apple.searchd com.apple.sharinguiservice com.apple.shazamd com.apple.siriactionsd com.apple.siriinferenced
 	com.apple.siriknowledged com.apple.sirittsd com.apple.StatusKitAgent com.apple.storekitd
 	com.apple.syncdefaultsd com.apple.telephonyutilities.callservicesd com.apple.translationd
-	com.apple.UsageTrackingAgent com.apple.usernotificationsd com.apple.videosubscriptionsd com.apple.voiced"
+	com.apple.UsageTrackingAgent com.apple.usernotificationsd com.apple.videosubscriptionsd com.apple.voiced
+	com.apple.photos.ImageConversionService com.apple.photos.VideoConversionService com.apple.ShortcutsUI
+	com.apple.ClockAngel"
 case ${AGENT_SIM_SERVICES:-apps} in
 min) DEFAULT_EXTRA_JOBS=com.apple.sleepd ;;
 lean) DEFAULT_EXTRA_JOBS=$LEAN_JOBS ;;
