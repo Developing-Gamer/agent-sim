@@ -1112,7 +1112,7 @@ pub fn launch(
 /// SpringBoard unresponsive (issue #6).
 const RELAUNCH_SETTLE: Duration = Duration::from_millis(1500);
 
-fn safe_bundle_key(bundle: &str) -> String {
+pub fn safe_bundle_key(bundle: &str) -> String {
     bundle
         .chars()
         .map(|c| {
@@ -1274,12 +1274,18 @@ pub fn apps(dev: &Device, all: bool) -> Result<String> {
 }
 
 pub fn install(dev: &Device, path: &Path) -> Result<String> {
-    let app = crate::ipa::prepare(path)?;
-    if phone::translates_installs() {
+    let src = crate::ipa::open(path)?;
+    let translate = phone::translates_installs();
+    if !translate && let Some(done) = crate::reinstall::update(dev, &src)? {
+        return Ok(done);
+    }
+    let app = src.prepare()?;
+    if translate {
         phone::x86sim_ok(dev, &["install", &app.path.to_string_lossy()])?;
     } else {
         crate::ipa::into_phone(dev, &app)?;
     }
+    crate::reinstall::installed(dev, &app, translate);
     phone::refresh_penv(dev);
     Ok(format!("installed {}", app.bundle_id))
 }

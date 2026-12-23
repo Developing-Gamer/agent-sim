@@ -60,6 +60,9 @@ cp -R out/. ~/.local/share/agent-sim/installs/<build>/MyApp.app/
 agent-sim install ~/.local/share/agent-sim/installs/<build>/MyApp.app
 ```
 
+The second install, and every one after it, replaces only the files that differ (it says how many) and does not go
+through iOS's installer, so it takes about as long as reading the app from the disk.
+
 `--entry-file` is the app's entry (`index.js` in a bare React Native app, where `npx react-native bundle` takes the same
 options). Environment variables the bundle reads at build time (`EXPO_PUBLIC_...`) must be set for `export:embed`, as
 they were for the build. A change to native code or to a package with native code needs a new build.
