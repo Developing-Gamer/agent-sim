@@ -1,0 +1,24 @@
+The memory watcher leaves the pasteboard's daemon alone
+
+When the first text field of an app gets the cursor, UIKit asks iOS's pasteboard daemon, pasted, whether there is an
+image to paste, and the app's main thread waits for the answer. x86Sim's jetsam.py (GPL-3.0-or-later) stopped pasted
+after 30 s without a question, so that field waited 1.8 s for it to start again.
+
+It takes about 9 MB, and a phone in use asks it all the time. On an iPhone it runs always.
+
+New here. (hooks/springboard.c starts it, and the keyboard's daemon, as the phone comes up.)
+
+--- a/cli/libexec/jetsam.py
++++ b/cli/libexec/jetsam.py
+@@ -102,8 +102,10 @@
+ # corespeechd, ContextService, assetsubscriptiond, localspeechrecognition, STExtractionService, mobileassetd's asset
+ # queries): ~4 CPU s on the device during the app's launch (device CPU in the first 6 s 8.6 -> 4.8 s, medians of 6),
+ # then reclaimed again 30 s later. Resident it is ~26 MB, and the others stay reclaimed (only its start asks for them).
++# agent-sim: pasted, the pasteboard. An app's first text field asks it on the main thread whether there is an image to
++# paste, and waited 1.8 s for it to start again. ~9 MB.
+ RESIDENT = set(os.environ.get("X86SIM_JETSAM_RESIDENT", "UserFontManager,fontservicesd,nsurlsessiond,axassetsd,"
+-                              "assistantd").split(",")) - {""}
++                              "assistantd,pasted").split(",")) - {""}
+ # watchOS: chronod serves the watch face's complications, so ClockFace asks for it again at once. Reclaimed, it "came back
+ # 0 s after its kill" each time and relaunched ~13 widget extensions, which were killed again 10 s later (52 extension
+ # kills in 20 idle minutes, at 30, 60, 120, ... s). iOS reclaims it for good (no face holds it there).
