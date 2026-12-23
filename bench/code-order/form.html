@@ -1,0 +1,16 @@
+<!doctype html>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Account</title>
+<h1>Account</h1>
+<form onsubmit="event.preventDefault(); done.textContent = 'Saved ' + first.value">
+<p><input id="first" placeholder="First name" aria-label="First name">
+<p><input id="last" placeholder="Last name" aria-label="Last name">
+<p><select aria-label="Country"><option>Germany<option>India<option>Japan</select>
+<p><label><input type="checkbox"> Remember me</label>
+<p><button>Save</button>
+</form>
+<p id="done">Nothing saved yet
+<ul id="list"></ul>
+<script>
+for (let i = 1; i <= 60; i++) list.insertAdjacentHTML('beforeend', `<li><a href="#${i}">Entry ${i}</a>`)
+</script>

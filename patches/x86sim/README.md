@@ -8,7 +8,8 @@ patch relative to it); one named `NNNN-cli-*.patch` changes x86Sim's own scripts
 where x86Sim is installed; the others change x86Sim's ARM translator (`linux/arm64jit`), and `NNNN-dynarmic-*.patch` the
 code generator it is built on (`external/dynarmic`, paths relative to it). `dynarmic.commit` names the dynarmic commit
 the translator builds against when the patches need a newer one than the release's. 0036 and 0041 are scripts that edit
-a library where x86Sim is installed, because building that one takes all of Darling.
+a library where x86Sim is installed, because building that one takes all of Darling. `code-order-24B8117.gz` belongs to
+0044: a list of addresses in iOS's code, and none of the code.
 
 `patch-x86sim.sh` applies each patch on its own. A patch that the x86Sim release already contains, or that no longer
 matches because that code changed, is skipped with a note, and when none apply x86Sim's own file is used, so a patch
@@ -64,9 +65,10 @@ That is a 70 MB fetch and a build of under a minute on 8 cores (Zen 5), with the
 | `0041-libsystem-kernel-cpu-features.py` | `sysctlbyname` said that the CPU has no DotProd, SHA3 and SHA512 (`hw.optional.arm.FEAT_DotProd` and four more), though the translator runs them, so an app with a library that insists on one of them quit when it started. The script changes five pointers in the library 0036 edits, and refuses any other file. From x86Sim's darling-xnu 15bc863e. |
 | `0042-dynarmic-dot-products-with-vectors.patch` | The translator made SDOT and UDOT, the instructions of DotProd, out of sixteen single multiplications, which took four times as long as the ordinary NEON code for the same sum. Since 0041 programs that have code for both take these instructions. They are now made with vector operations. New here. |
 | `0043-cli-keep-the-pasteboards-daemon.patch` | The first text field of an app asks iOS's pasteboard daemon whether there is an image to paste, and the app stood still for 1.8 s when the memory watcher had stopped that daemon (after 30 s without a question). It is left alone now, for about 9 MB a phone. New here. |
+| `0044-translator-the-image-in-the-order-code-first-ran.patch` | Code from the pre-translated image ran a third slower than code a program had translated itself. x86Sim's tool ranks the blocks of a library by how many programs ran them, and the image had them in that order, so in three of four cases the next block to run lay on another page and in no line the CPU had fetched ahead. The image now has the blocks that a phone's programs were seen to run in the order in which they first ran them (`code-order-24B8117.gz`, made with [bench/code-order](../../bench/code-order)), and the others after them as before. Its size and content are the same. On two phones side by side (AMD Zen 5) a scrolling app runs a third more instructions per cycle, a frame of it takes 8% fewer CPU cycles and an app's start 5% fewer. |
 
-After a change to the code the translator makes (its codegen version), the pre-translated runtime image no longer matches
-it and is rebuilt (`x86sim aot update`, which `setup-vm.sh` runs after patching). 0008 has x86Sim's version, 0x4d; 0019
-makes it 0x104d, as the image holds dyld's code too, and 0040 0x104e, which covers 0042. Versions from 0x1000 on are
-agent-sim's own. 0012, 0013, 0015, 0018, 0023, 0035, 0038 and 0039 do not change that code: the image stays. A new
-darlingserver needs no rebuild; running phones keep the old one until they restart.
+After a change to the code the translator makes (its codegen version), the pre-translated runtime image no longer
+matches it and is rebuilt (`x86sim aot update`, which `setup-vm.sh` runs after patching). 0008 has x86Sim's version,
+0x4d; 0019 makes it 0x104d, as the image holds dyld's code too, 0040 0x104e, which covers 0042, and 0044 0x104f.
+Versions from 0x1000 on are agent-sim's own. 0012, 0013, 0015, 0018, 0023, 0035, 0038 and 0039 do not change that code:
+the image stays. A new darlingserver needs no rebuild; running phones keep the old one until they restart.
