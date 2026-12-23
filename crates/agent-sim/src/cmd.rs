@@ -1624,15 +1624,25 @@ pub fn effects(name: &str, mode: &str) -> Result<String> {
 /// The general pasteboard: set through SpringBoard, read through x86Sim's job in the phone (0.6 and later). Reading it
 /// from SpringBoard's main queue deadlocks iOS's paste-permission flow and hangs the phone, so that is never done.
 pub fn clipboard(dev: &Device, set: Option<&str>) -> Result<String> {
+    let get = json!({"action": "get"});
     match set {
         Some(t) => {
             let r = springboard(dev, &format!("pasteboard-set\n{t}"))?;
             if r != "ok" {
                 bail!("clipboard set failed: {r}");
             }
+            // SpringBoard answers when it has handed the text over; the pasteboard's own process takes it a moment later.
+            // Who reads it right away, an app or `clipboard`, would find it empty, so this waits until it is there.
+            let end = Instant::now() + Duration::from_secs(2);
+            while let Some(left) = end.checked_duration_since(Instant::now())
+                && job::ask_within(dev, "pasteboard", get.clone(), left)
+                    .is_ok_and(|v| v["string"] != t)
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             Ok("clipboard set".into())
         }
-        None => match job::ask(dev, "pasteboard", json!({"action": "get"})) {
+        None => match job::ask(dev, "pasteboard", get) {
             Ok(v) => Ok(v["string"].as_str().unwrap_or_default().to_string()),
             Err(e) if is_unknown_command(&format!("{e:#}")) => bail!(
                 "reading the clipboard needs x86Sim 0.6 or later (`agent-sim setup` installs a current release); \
