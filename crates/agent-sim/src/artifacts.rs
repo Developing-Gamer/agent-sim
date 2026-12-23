@@ -226,7 +226,7 @@ pub fn capture(
     }
     put(
         "snapshot.txt",
-        cmd::snapshot(dev, false, false).map(String::into_bytes),
+        cmd::snapshot(dev, false, false, false).map(String::into_bytes),
     );
     if let Some(b) = bundle {
         put(

@@ -70,7 +70,9 @@ The tools are `snapshot`, `tap`, `type`, `key`, `scroll`, `swipe`, `press`, `lau
 `uninstall`, `apps`, `open_url`, `wait`, `wait_for`, `screenshot`, `boot` and `batch`, which runs several steps in one
 call and answers with one snapshot at the end. Actions answer with the screen that follows
 once it stops moving (read from the frames, not a fixed sleep), so an agent sees the result of each step without
-asking again, and a step that changed nothing says so in one line. `screenshot` is a JPEG at one pixel per screen
+asking again. A step that changed nothing says so in one line, and one after which the same elements are there lists
+only those that changed (a field that was typed into, a switch). With `agent-sim mcp --diff` they answer with what
+changed wherever that is shorter than all of it, which takes fewer tokens. `screenshot` is a JPEG at one pixel per screen
 point, so a point in the image is a point `tap` takes. For agents that work in a shell,
 [skills/agent-sim/SKILL.md](skills/agent-sim/SKILL.md) teaches the command line.
 
@@ -84,6 +86,7 @@ agent-sim install MyApp.ipa        # a device build is converted for the simulat
 agent-sim install https://expo.dev/artifacts/eas/<id>.tar.gz   # or an archive (.tar.gz, .zip) holding an .app, by path or URL
 agent-sim launch com.example.myapp
 agent-sim snapshot                 # the screen as text, one element per line (--json for frames, ids, states)
+agent-sim snapshot --diff          # only what changed since the last one: an element keeps its @e4 from one to the next
 agent-sim tap @e4                  # an element from the last snapshot; or: tap "Sign in"; or: tap 201 320
 agent-sim type "hello@example.com"
 agent-sim type "hello@example.com" --into "Email" --replace   # straight into a field, no tap or key presses
@@ -143,6 +146,11 @@ Clocks go on meanwhile, as on a locked phone: a timer that ran out fires when th
 waits until what that changed is drawn (a second at most). To wait for something the app does by itself, use
 `agent-sim wait "text" --timeout 120` rather than `sleep`: it keeps the phone awake. `AGENT_SIM_PAUSE_AFTER=300
 agent-sim up` waits five minutes instead of one, `0` never pauses the phone.
+
+Five minutes into a pause the phone gives most of its memory back too: what its programs wrote moves to compressed swap
+in RAM (zram, which setup makes), where it takes about a fifth of the room. Then the phone wakes for a moment, so that
+what the next command needs first is back in its place; the first app opened after that takes up to a second longer.
+(On Linux 6.16 or later. `AGENT_SIM_HOST_MEMORY=0 agent-sim up` leaves the memory alone.)
 
 An app that never stops drawing or computing, a game for instance, keeps its phone awake. Once nobody has used such a
 phone for 15 s it gets a tenth of the CPU share of a build beside it, and the next command gives it its full share back.

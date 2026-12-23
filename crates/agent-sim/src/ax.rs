@@ -6,6 +6,7 @@
 use crate::device::Device;
 use crate::hook::Answers;
 use crate::phone;
+use crate::refs;
 use crate::ring::Ring;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -95,15 +96,97 @@ pub struct Snapshot {
     /// whom it was read from (None when one of them does not count, or did not answer)
     #[serde(skip)]
     pub seen: Option<Seen>,
+    /// when references began at e1 again (Unix ms): between two snapshots with the same one, each reference is the same
+    /// element's
+    #[serde(skip)]
+    pub numbering: u64,
+}
+
+/// The state of a text field that has the cursor.
+const FOCUSED: &str = "focused";
+
+impl Snapshot {
+    /// Whether the text field with this reference has the cursor, if any has. One that made way for another when it was
+    /// tapped, as the search field of a list does, has it when any field does.
+    pub fn has_focus(&self, field: &str) -> Option<bool> {
+        let focused = |e: &&Element| e.states.iter().any(|s| s == FOCUSED);
+        let with = self.elements.iter().find(focused)?;
+        let there = self.elements.iter().any(|e| e.reference == field);
+        Some(!there || with.reference == field)
+    }
+
+    /// Whether the apps it was read from have done nothing since.
+    pub fn holds(&self, answers: &Answers) -> bool {
+        self.seen.as_ref().is_some_and(|s| {
+            let same = |&(pid, n): &(u32, u32)| answers.count(pid) == Some(n);
+            s.screen().iter().all(same)
+        })
+    }
+}
+
+/// How a snapshot is taken.
+#[derive(Clone, Copy, Default)]
+pub struct Options {
+    /// Lists elements that other views cover, too.
+    pub no_occlusion: bool,
+    /// Gives references from e1 on, whatever the elements were called before. Without it, those that were listed keep
+    /// theirs (see refs.rs).
+    pub renumber: bool,
+}
+
+/// The last snapshot, as the phone's state directory keeps it for the next command: `@eN` refers to it.
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    #[serde(flatten)]
+    snapshot: Snapshot,
+    #[serde(default)]
+    numbering: u64,
+    /// the reference a new element gets
+    #[serde(default)]
+    next: u32,
+    #[serde(default)]
+    seen: Option<Seen>,
+    #[serde(default)]
+    no_occlusion: bool,
+}
+
+impl Saved {
+    fn read(dev: &Device, name: &str) -> Result<Self> {
+        let text = std::fs::read(phone::state_dir(dev)?.join(name))?;
+        let mut s: Self = serde_json::from_slice(&text)?;
+        s.snapshot.numbering = s.numbering;
+        s.snapshot.seen = s.seen.clone();
+        Ok(s)
+    }
+
+    fn write(&self, dev: &Device, name: &str) -> Result<()> {
+        // renamed into place: another command may be reading it
+        let path = phone::state_dir(dev)?.join(name);
+        let new = path.with_extension(format!("{}.tmp", std::process::id()));
+        std::fs::write(&new, serde_json::to_vec(self)?)?;
+        Ok(std::fs::rename(new, path)?)
+    }
 }
 
 /// The processes a snapshot was read from, by their Darling pids, each with the count its answer holds up to (see
 /// `Answers::count`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Seen {
     springboard: (u32, u32),
     /// the app in front, what it hosts and its web pages
     apps: Vec<(u32, u32)>,
+}
+
+impl Seen {
+    /// Those whose elements are the screen's. SpringBoard always does something (a clock of its own): that counts only
+    /// where there is nobody else.
+    fn screen(&self) -> &[(u32, u32)] {
+        if self.apps.is_empty() {
+            std::slice::from_ref(&self.springboard)
+        } else {
+            &self.apps
+        }
+    }
 }
 
 #[derive(Deserialize, Clone)]
@@ -223,7 +306,12 @@ fn env_no_occlusion() -> bool {
 }
 
 const SPRINGBOARD: &str = "ax-springboard.json";
+/// Files in the phone's state directory (`Saved`).
+const SNAPSHOT: &str = "snapshot.json";
+const SHOWN: &str = "shown.json";
 const WEB_CONTENT: &str = "com.apple.WebKit.WebContent";
+/// How long an answer is waited for at most from a process that is still at work on something else.
+const AT_WORK: Duration = Duration::from_secs(10);
 
 /// The phone's processes a snapshot asks for their elements, and their answers.
 struct Readers<'a> {
@@ -277,20 +365,28 @@ impl Readers<'_> {
         self.ask_for(inner, what)
     }
 
-    fn answer(&mut self, inner: u32, name: &str, timeout: Duration) -> Result<RawDump> {
+    fn answer(&mut self, inner: u32, name: &str, mut timeout: Duration) -> Result<RawDump> {
         let start = Instant::now();
         let second = Duration::from_secs(1);
+        let linux = self.known.iter().find(|p| p.1 == inner).map(|p| p.0);
         let text = loop {
             let left = timeout.saturating_sub(start.elapsed());
             match self.answers.read(name, left.min(second)) {
                 Err(_) if left > second => {
                     // not read yet: the process is busy, or the signal did not reach it
                     let dir = self.answers.dir();
-                    if let Some(p) = self.known.iter().find(|p| p.1 == inner)
+                    if let Some(linux) = linux
                         && dir.join(format!("req-{inner}")).exists()
                     {
-                        let _ = phone::ask_hook(dir, p.0, inner);
+                        let _ = phone::ask_hook(dir, linux, inner);
                     }
+                }
+                // it is at work on something long, and answers when that is done
+                Err(_)
+                    if start.elapsed() < AT_WORK
+                        && linux.is_some_and(|l| self.answers.works(inner, l, second / 4)) =>
+                {
+                    timeout = start.elapsed() + second;
                 }
                 text => break text?,
             }
@@ -674,11 +770,11 @@ fn resolve_orientation(
 }
 
 pub fn snapshot(dev: &Device) -> Result<Snapshot> {
-    snapshot_with_options(dev, env_no_occlusion())
+    snapshot_with_options(dev, Options::default())
 }
 
-pub fn snapshot_with_options(dev: &Device, no_occlusion: bool) -> Result<Snapshot> {
-    let no_occlusion = no_occlusion || env_no_occlusion();
+pub fn snapshot_with_options(dev: &Device, mut how: Options) -> Result<Snapshot> {
+    how.no_occlusion |= env_no_occlusion();
     // Somebody looks: the drawing does not rest (hooks/frames.c) for the ten seconds after this, so neither while an
     // agent waits for something on the screen, as `Watch` looks every five seconds at least.
     if let Ok(p) = dev.ring_path() {
@@ -686,16 +782,16 @@ pub fn snapshot_with_options(dev: &Device, no_occlusion: bool) -> Result<Snapsho
     }
     // an app that ends while it is read: SpringBoard names what is in front by then
     for _ in 0..3 {
-        if let Some(s) = take(dev, no_occlusion, false)? {
+        if let Some(s) = take(dev, how, false)? {
             return Ok(s);
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    take(dev, no_occlusion, true)?.context("the app in front has ended")
+    take(dev, how, true)?.context("the app in front has ended")
 }
 
 /// One snapshot; None when the app in front was gone before it answered, unless this is the `last` try.
-fn take(dev: &Device, no_occlusion: bool, last: bool) -> Result<Option<Snapshot>> {
+fn take(dev: &Device, how: Options, last: bool) -> Result<Option<Snapshot>> {
     let answers = Answers::open(dev)?;
     let dir = answers.dir();
     // The app that was in front at the last snapshot mostly still is: it is asked together with SpringBoard, and its
@@ -717,7 +813,7 @@ fn take(dev: &Device, no_occlusion: bool, last: bool) -> Result<Option<Snapshot>
     let mut readers = Readers {
         dev,
         answers: &answers,
-        no_occlusion,
+        no_occlusion: how.no_occlusion,
         known: found,
         asked: HashSet::new(),
         seen: Vec::new(),
@@ -908,6 +1004,9 @@ fn take(dev: &Device, no_occlusion: bool, last: bool) -> Result<Option<Snapshot>
             if e.traits.iter().any(|t| t == "not-enabled") {
                 states.push("disabled".to_string());
             }
+            if e.traits.iter().any(|t| t == "editing") {
+                states.push(FOCUSED.to_string());
+            }
             elements.push(Element {
                 reference: format!("e{}", elements.len() + 1),
                 role: match role(&e.traits) {
@@ -942,6 +1041,16 @@ fn take(dev: &Device, no_occlusion: bool, last: bool) -> Result<Option<Snapshot>
         springboard: (sb.1, springboard.count),
         apps: readers.seen.into_iter().filter(|p| p.0 != sb.1).collect(),
     });
+    let before = Saved::read(dev, SNAPSHOT)
+        .ok()
+        .filter(|b| b.numbering > 0 && !how.renumber);
+    let (numbering, next) = match before {
+        Some(b) => (
+            b.numbering,
+            refs::keep(&mut elements, &b.snapshot.elements, b.next),
+        ),
+        None => (unix_ms(), elements.len() as u32 + 1),
+    };
     let snap = Snapshot {
         app: front.bundle.filter(|_| {
             app.is_some() || app_not_answering || modal.is_some() || modal_not_answering
@@ -955,12 +1064,17 @@ fn take(dev: &Device, no_occlusion: bool, last: bool) -> Result<Option<Snapshot>
         orientation: Some(orient),
         elements,
         seen,
+        numbering,
     };
-    std::fs::write(
-        phone::state_dir(dev)?.join("snapshot.json"),
-        serde_json::to_vec(&snap)?,
-    )?;
-    Ok(Some(snap))
+    let saved = Saved {
+        numbering,
+        next,
+        seen: snap.seen.clone(),
+        no_occlusion: how.no_occlusion,
+        snapshot: snap,
+    };
+    saved.write(dev, SNAPSHOT)?;
+    Ok(Some(saved.snapshot))
 }
 
 /// Reads the screen again and again for somebody who waits for something on it, and leaves the phone alone in between
@@ -1007,6 +1121,12 @@ impl<'a> Watch<'a> {
         Ok(s)
     }
 
+    /// The processes whose elements the last look listed: the app's and, of a web page, the page's.
+    pub fn who(&self) -> Vec<u32> {
+        let seen = self.seen.iter().flat_map(Seen::screen);
+        seen.map(|(pid, _)| *pid).collect()
+    }
+
     /// Sleeps until the screen may list something else than at the last look, or until `timeout` passes.
     pub fn sleep(&mut self, timeout: Duration) {
         let end = Instant::now() + timeout;
@@ -1015,12 +1135,7 @@ impl<'a> Watch<'a> {
             std::thread::sleep(timeout.min(Duration::from_millis(400)));
             return;
         };
-        // SpringBoard always does something (a clock of its own): that counts only while it is the screen
-        let mut who = if seen.apps.is_empty() {
-            vec![seen.springboard]
-        } else {
-            seen.apps
-        };
+        let mut who = seen.screen().to_vec();
         let mut did: Option<Instant> = None;
         loop {
             let drew = self.drew();
@@ -1067,12 +1182,20 @@ fn pause(took: Duration, vain: u32, did: bool, drew: bool) -> Duration {
     }
 }
 
-/// The elements of the last snapshot (what `@eN` refers to).
-pub fn last(dev: &Device) -> Result<Snapshot> {
-    let p = phone::state_dir(dev)?.join("snapshot.json");
-    let text =
-        std::fs::read_to_string(&p).context("no snapshot yet: run `agent-sim snapshot` first")?;
-    Ok(serde_json::from_str(&text)?)
+/// The last snapshot `agent-sim snapshot` printed, which `--diff` tells the changes since.
+pub fn last_shown(dev: &Device) -> Option<Snapshot> {
+    Some(Saved::read(dev, SHOWN).ok()?.snapshot)
+}
+
+pub fn set_shown(dev: &Device, s: Snapshot) -> Result<()> {
+    Saved {
+        numbering: s.numbering,
+        next: 0,
+        seen: None,
+        no_occlusion: false,
+        snapshot: s,
+    }
+    .write(dev, SHOWN)
 }
 
 /// Text in double quotes, with only quotes, backslashes and line breaks escaped.
@@ -1092,71 +1215,106 @@ fn quote(s: &str) -> String {
 }
 
 /// One line per element: `@e3 button "General"`, with its value, states and center point.
-///
-/// Header precedence (highest overlay first):
+pub fn format(s: &Snapshot) -> String {
+    let lines: String = s.elements.iter().map(|e| line(e) + "\n").collect();
+    format!("{}\n{lines}", header(s))
+}
+
+/// What is on the screen, the highest overlay first:
 /// 1. `lock screen` (`locked`)
 /// 2. `notification center` (`notification_center`)
 /// 3. `app switcher` (`switcher`)
 /// 4. `app <bundle> (modal ...)` / `app <bundle>`
 /// 5. `home screen`
-pub fn format(s: &Snapshot) -> String {
-    let header = if s.locked {
-        "lock screen".to_string()
-    } else if s.notification_center {
-        "notification center".to_string()
-    } else if s.switcher {
-        "app switcher".to_string()
-    } else {
-        match &s.app {
-            Some(a) if s.modal_not_answering => format!(
-                "app {a} (modal {}not answering yet: starting or busy; snapshot again in a moment)",
-                s.modal
-                    .as_deref()
-                    .map(|m| format!("{m} "))
-                    .unwrap_or_default()
-            ),
-            Some(a) => match &s.modal {
-                Some(m) => format!("app {a} (modal {m})"),
-                None if s.app_not_answering => format!(
-                    "app {a} (not answering yet: starting or busy; snapshot again in a moment)"
-                ),
-                None => format!("app {a}"),
-            },
-            None => "home screen".to_string(),
-        }
-    };
-    let mut out = format!("{header}\n");
-    for e in &s.elements {
-        let (x, y) = e.tap_point();
-        out.push_str(&format!("@{} {}", e.reference, e.role));
-        if let Some(l) = &e.label {
-            out.push_str(&format!(" {}", quote(l)));
-        }
-        if let Some(v) = &e.value {
-            out.push_str(&format!(" value={}", quote(v)));
-        }
-        if let Some(i) = &e.id {
-            out.push_str(&format!(" id={}", quote(i)));
-        }
-        for st in &e.states {
-            out.push_str(&format!(" {st}"));
-        }
-        out.push_str(&format!(" ({x:.0},{y:.0})\n"));
+pub fn header(s: &Snapshot) -> String {
+    if s.locked {
+        return "lock screen".to_string();
     }
+    if s.notification_center {
+        return "notification center".to_string();
+    }
+    if s.switcher {
+        return "app switcher".to_string();
+    }
+    match &s.app {
+        Some(a) if s.modal_not_answering => format!(
+            "app {a} (modal {}not answering yet: starting or busy; snapshot again in a moment)",
+            s.modal
+                .as_deref()
+                .map(|m| format!("{m} "))
+                .unwrap_or_default()
+        ),
+        Some(a) => match &s.modal {
+            Some(m) => format!("app {a} (modal {m})"),
+            None if s.app_not_answering => {
+                format!("app {a} (not answering yet: starting or busy; snapshot again in a moment)")
+            }
+            None => format!("app {a}"),
+        },
+        None => "home screen".to_string(),
+    }
+}
+
+/// One element as `format` lists it.
+pub fn line(e: &Element) -> String {
+    let mut out = format!("@{} {}", e.reference, e.role);
+    if let Some(l) = &e.label {
+        out.push_str(&format!(" {}", quote(l)));
+    }
+    if let Some(v) = &e.value {
+        out.push_str(&format!(" value={}", quote(v)));
+    }
+    if let Some(i) = &e.id {
+        out.push_str(&format!(" id={}", quote(i)));
+    }
+    for st in &e.states {
+        out.push_str(&format!(" {st}"));
+    }
+    let (x, y) = e.tap_point();
+    out.push_str(&format!(" ({x:.0},{y:.0})"));
     out
 }
 
-/// Finds an element by reference (`@e3` / `e3`) in the last snapshot, along with that snapshot's UI orientation.
+/// What an action was for is not on the screen.
+#[derive(Debug)]
+pub struct NotThere(pub String);
+
+impl std::fmt::Display for NotThere {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotThere {}
+
+/// Finds an element by its reference (`@e3` / `e3`) in the last snapshot, where it is by now, along with the UI
+/// orientation. The screen is read again if an app on it did something since: a page that was still loading, or the
+/// keyboard, moves what is there, and where the element was there may be another.
 pub fn resolve_with_orientation(dev: &Device, r: &str) -> Result<(Element, Option<String>)> {
-    let want = r.trim_start_matches('@');
-    let snap = last(dev)?;
-    let orient = snap.orientation;
-    let el = snap
-        .elements
-        .into_iter()
-        .find(|e| e.reference == want)
-        .with_context(|| format!("no element {r} in the last snapshot"))?;
-    Ok((el, orient))
+    let last =
+        Saved::read(dev, SNAPSHOT).context("no snapshot yet: run `agent-sim snapshot` first")?;
+    let how = Options {
+        no_occlusion: last.no_occlusion,
+        renumber: false,
+    };
+    // an older hook does not tell
+    let same =
+        last.snapshot.seen.is_none() || Answers::open(dev).is_ok_and(|a| last.snapshot.holds(&a));
+    refs::follow(last.snapshot, r, || {
+        (!same)
+            .then(|| snapshot_with_options(dev, how).ok())
+            .flatten()
+    })
+}
+
+/// The reference of the text field the last snapshot has at this point.
+pub fn field_at(dev: &Device, (x, y): (f64, f64)) -> Option<String> {
+    let s = Saved::read(dev, SNAPSHOT).ok()?.snapshot;
+    let there = |e: &&Element| {
+        let [left, top, w, h] = e.frame;
+        e.role == "textfield" && (left..=left + w).contains(&x) && (top..=top + h).contains(&y)
+    };
+    s.elements.iter().find(there).map(|e| e.reference.clone())
 }
 
 /// The text field `text` names (its label, value or id equals it, else contains it), if there is one.
@@ -1297,6 +1455,7 @@ mod tests {
             app_not_answering: false,
             orientation: None,
             seen: None,
+            numbering: 0,
             elements: vec![
                 el("e1", "heading", "Sign in"),
                 el("e2", "button", "Sign in"),
@@ -1331,6 +1490,7 @@ mod tests {
             app_not_answering: false,
             orientation: None,
             seen: None,
+            numbering: 0,
             elements: vec![
                 el("e1", "button", "Search"),
                 el("e2", "textfield", "Search settings"),
@@ -1341,6 +1501,43 @@ mod tests {
         assert_eq!(find_field(&s, "search").unwrap().reference, "e2");
         assert_eq!(find_field(&s, "name").unwrap().reference, "e3");
         assert!(find_field(&s, "email").is_none());
+    }
+
+    #[test]
+    fn a_tapped_field_has_the_focus_once_it_or_its_successor_has_the_cursor() {
+        let el = |r: &str, focused: bool| Element {
+            reference: r.into(),
+            role: "textfield".into(),
+            label: None,
+            value: None,
+            hint: None,
+            id: None,
+            states: Vec::from_iter(focused.then(|| FOCUSED.to_string())),
+            frame: [0.0; 4],
+            point: None,
+            owner: "x".into(),
+        };
+        let screen = |elements: Vec<Element>| Snapshot {
+            app: None,
+            locked: false,
+            notification_center: false,
+            switcher: false,
+            modal: None,
+            modal_not_answering: false,
+            app_not_answering: false,
+            orientation: None,
+            seen: None,
+            numbering: 0,
+            elements,
+        };
+        let has = |elements| screen(elements).has_focus("e2");
+        // the field before still has the cursor
+        assert_eq!(has(vec![el("e1", true), el("e2", false)]), Some(false));
+        assert_eq!(has(vec![el("e1", false), el("e2", true)]), Some(true));
+        assert_eq!(has(vec![el("e1", false), el("e2", false)]), None);
+        // the one that was tapped is gone, and another came up in its place
+        assert_eq!(has(vec![el("e3", false)]), None);
+        assert_eq!(has(vec![el("e3", true)]), Some(true));
     }
 
     #[test]
@@ -1356,6 +1553,7 @@ mod tests {
             app_not_answering: false,
             orientation: None,
             seen: None,
+            numbering: 0,
             elements: vec![Element {
                 reference: "e1".into(),
                 role: "element".into(),
@@ -1387,6 +1585,7 @@ mod tests {
             app_not_answering: false,
             orientation: None,
             seen: None,
+            numbering: 0,
             elements: vec![],
         };
         assert_eq!(
@@ -1403,6 +1602,7 @@ mod tests {
             app_not_answering: false,
             orientation: None,
             seen: None,
+            numbering: 0,
             elements: vec![],
         };
         assert!(format(&busy).contains("modal PhotosPicker not answering yet"));
@@ -1421,6 +1621,7 @@ mod tests {
             app_not_answering: false,
             orientation: None,
             seen: None,
+            numbering: 0,
             elements: vec![],
         };
         assert_eq!(format(&s), "lock screen\n");

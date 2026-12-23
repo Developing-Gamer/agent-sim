@@ -1,0 +1,568 @@
+darlingserver: fewer allocations, copies and lookups for each call
+
+agent-sim's own change, under Darling's license (GPL-3.0-or-later).
+
+- the buffers a call is received into are used again for the next one, where each message took new ones; calls go from
+  there to their threads without a queue in between
+- a reply is sent straight away when nothing waits to be sent before it, where it went through a queue first
+- replies carry no credentials: the kernel attaches those of the sender itself when a socket asks for them
+- the process and thread of a call are found without allocating a callback, a call's kind is known from its number instead
+  of two dynamic casts, and the clock is read once for each batch of calls
+
+diff --git a/internal-include/darlingserver/call.hpp b/internal-include/darlingserver/call.hpp
+index e108c2b..d0faa1e 100644
+--- a/internal-include/darlingserver/call.hpp
++++ b/internal-include/darlingserver/call.hpp
+@@ -72,4 +72,7 @@ namespace DarlingServer {
+ 
+ 		static std::shared_ptr<Call> callFromMessage(Message&& requestMessage);
++		// once a second, looks whether the counts of calls are wanted, and writes them down; `nowNs` is the monotonic time if
++		// the caller has it, or 0
++		static void statsTick(uint64_t nowNs);
+ 
+ 		virtual Number number() const = 0;
+diff --git a/internal-include/darlingserver/message.hpp b/internal-include/darlingserver/message.hpp
+index 877a886..5422413 100644
+--- a/internal-include/darlingserver/message.hpp
++++ b/internal-include/darlingserver/message.hpp
+@@ -59,6 +59,9 @@ namespace DarlingServer {
+ 		Address _socketAddress;
+ 		std::function<void()> _sendNotificationCallback = nullptr;
++		// the buffers are the ones forReceiving() made, so _prepareToReceive() can use them for another message
++		bool _hasReceiveBuffers = false;
+ 
+ 		void _initWithOther(Message&&);
++		void _closeDescriptors();
+ 		void _cleanupSelf();
+ 
+@@ -72,4 +75,13 @@ namespace DarlingServer {
+ 		void _ensureDescriptorHeader(size_t descriptorSpace);
+ 
++		friend class MessageQueue;
++		// whether the received message fit the buffers
++		bool _fits() const {
++			return (_header.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) == 0;
++		};
++		// makes a message that was received, and that its receiver may have moved from, ready for the next one. descriptors
++		// nobody took out of it are closed
++		void _prepareToReceive();
++
+ 	public:
+ 		/**
+@@ -78,13 +90,15 @@ namespace DarlingServer {
+ 		 * By default, the data buffer holds 256 bytes and the control data buffer has space for 4 descriptors.
+ 		 *
+-		 * If this Message is being used to receive a message from a socket, you must preallocate
+-		 * the buffers for the recvmsg/recvmmsg call. The buffers are already preallocated to the
+-		 * sizes specified by in this constructor, however, if you wish to grow the data buffer,
+-		 * you can call pushData() with a null buffer pointer and a non-zero size. If you wish to
+-		 * grow the control data buffer, you can call pushDescriptor() with a descriptor value of `-1`.
++		 * This makes a Message to send: it carries no credentials, because the kernel attaches those of the sending process
++		 * itself when one of the sockets asks for them (SO_PASSCRED). To receive one, use forReceiving().
+ 		 */
+ 		Message(size_t bufferSpace = 256, size_t descriptorSpace = 4, std::function<void()> sendNotificationCallback = nullptr);
+ 		~Message();
+ 
++		/**
++		 * A Message for a recvmsg/recvmmsg call: a data buffer of 256 bytes, and room for credentials and 4 descriptors.
++		 */
++		static Message forReceiving();
++
+ 		/**
+ 		 * Caches this process's PID, UID and GID for the credentials attached to every Message,
+@@ -180,8 +194,10 @@ namespace DarlingServer {
+ 
+ 		bool _sendManyLocked(int socket);
+-		// x86Sim (willi/darlingserver#15): receiveMany()'s buffers, made on its first call; a slot is replaced only once
+-		// its message is taken
++		// x86Sim (willi/darlingserver#15): the buffers messages are received into, made on the first call
+ 		std::vector<Message> _receiveSlots;
++		// how many of them the last batch filled and nobody has made ready again
++		size_t _usedSlots = 0;
+ 		size_t _receiveWidth;
++		size_t _receiveBatch(int socket, bool& canReadMore);
+ 		void _notifyIfNotEmpty();
+ 
+@@ -233,4 +249,25 @@ namespace DarlingServer {
+ 		bool receiveMany(int socket);
+ 
++		/**
++		 * Takes one batch of messages off the socket and hands them to `handle` in order, without queueing them. The buffers
++		 * `handle` leaves in a message take the next one, so that receiving allocates nothing; descriptors it leaves there are
++		 * closed when it returns. Only one thread at a time may receive on a queue.
++		 *
++		 * @returns Whether the socket may hold more messages. If not, its next message raises a new edge.
++		 */
++		template<class Handler>
++		bool receiveBatch(int socket, Handler&& handle) {
++			bool canReadMore = true;
++			const size_t count = _receiveBatch(socket, canReadMore);
++			for (size_t i = 0; i < count; ++i) {
++				if (_receiveSlots[i]._fits()) {
++					handle(_receiveSlots[i]);
++				}
++				_receiveSlots[i]._prepareToReceive();
++			}
++			_usedSlots = 0;
++			return canReadMore;
++		};
++
+ 		bool empty() const;
+ 	};
+diff --git a/internal-include/darlingserver/registry.hpp b/internal-include/darlingserver/registry.hpp
+index 986c463..9abd3fd 100644
+--- a/internal-include/darlingserver/registry.hpp
++++ b/internal-include/darlingserver/registry.hpp
+@@ -108,5 +108,7 @@ namespace DarlingServer {
+ 		using NSID = typename Entry::NSID;
+ 
+-		std::shared_ptr<Entry> registerIfAbsent(NSID nsid, std::function<std::shared_ptr<Entry>()> entryFactory) {
++		// (every call comes through here twice, so the factory isn't wrapped in a std::function, which would be allocated)
++		template<class Factory>
++		std::shared_ptr<Entry> registerIfAbsent(NSID nsid, Factory&& entryFactory) {
+ 			std::shared_ptr<Entry> entry;
+ 			RetiredEntries retired;
+diff --git a/src/call.cpp b/src/call.cpp
+index 4da88f8..6c835b5 100644
+--- a/src/call.cpp
++++ b/src/call.cpp
+@@ -74,8 +74,11 @@ extern "C" void x86sim_rpcstat_add(unsigned slot, unsigned long n) {
+ 	if (x86sim_rpcstats_on && slot < 512) x86sim_calls[slot] += n;
+ }
+-static void x86sim_rpcstats_tick(unsigned number) {
++void DarlingServer::Call::statsTick(uint64_t nowNs) {
+ 	static std::atomic<int64_t> last{0};
+-	timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+-	int64_t sec = ts.tv_sec, l = last.load();
++	if (nowNs == 0) {
++		timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
++		nowNs = ts.tv_sec * 1000000000ull;
++	}
++	int64_t sec = nowNs / 1000000000ull, l = last.load();
+ 	if (sec != l && last.compare_exchange_strong(l, sec)) {
+ 		bool was = x86sim_rpcstats_on;
+@@ -101,5 +104,4 @@ static void x86sim_rpcstats_tick(unsigned number) {
+ 		}
+ 	}
+-	if (x86sim_rpcstats_on && number < 512) x86sim_calls[number]++;
+ }
+ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Message&& requestMessage) {
+@@ -109,6 +111,7 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
+ 
+ 	dserver_rpc_callhdr_t* header = reinterpret_cast<dserver_rpc_callhdr_t*>(requestMessage.data().data());
++	const auto number = header->number;
+ 	std::shared_ptr<Call> result = nullptr;
+-	x86sim_rpcstats_tick(header->number);
++	if (x86sim_rpcstats_on && number < 512) x86sim_calls[number]++;
+ 	std::shared_ptr<Process> process = nullptr;
+ 	std::shared_ptr<Thread> thread = nullptr;
+@@ -354,8 +357,8 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
+ 	// x86Sim (willi/darlingserver#14): Thread::_s2cPerform() gives mldr's checkin and thread-exit checkout the S2C
+ 	// signal (mldr's RPC hooks abort on an S2C call); libsystem's (fork child's checkin, exec's checkout) serve it inline.
+-	if (auto checkin = std::dynamic_pointer_cast<Checkin>(result)) {
+-		result->_madeByMldr = !checkin->_body.is_fork;
+-	} else if (auto checkout = std::dynamic_pointer_cast<Checkout>(result)) {
+-		result->_madeByMldr = checkout->_body.exec_listener_pipe < 0;
++	if (number == dserver_callnum_checkin) {
++		result->_madeByMldr = !static_cast<Checkin&>(*result)._body.is_fork;
++	} else if (number == dserver_callnum_checkout) {
++		result->_madeByMldr = static_cast<Checkout&>(*result)._body.exec_listener_pipe < 0;
+ 	}
+ 
+diff --git a/src/message.cpp b/src/message.cpp
+index 4fbdea8..8987d39 100644
+--- a/src/message.cpp
++++ b/src/message.cpp
+@@ -32,4 +32,5 @@
+ #include <pthread.h>
+ #include <algorithm> // x86Sim: std::clamp
++#include <utility>
+ 
+ static DarlingServer::Log messageLog("message");
+@@ -99,26 +100,20 @@ DarlingServer::Message::Message(size_t bufferSpace, size_t descriptorSpace, std:
+ 	_buffer.resize(bufferSpace);
+ 
+-	size_t controlLen = CMSG_SPACE(sizeof(struct ucred)) + (descriptorSpace > 0 ? CMSG_SPACE(sizeof(int) * descriptorSpace) : 0);
+-	_controlHeader = static_cast<decltype(_controlHeader)>(malloc(controlLen));
++	size_t controlLen = descriptorSpace > 0 ? CMSG_SPACE(sizeof(int) * descriptorSpace) : 0;
+ 
+-	if (!_controlHeader) {
+-		throw std::bad_alloc();
+-	}
++	if (controlLen > 0) {
++		_controlHeader = static_cast<decltype(_controlHeader)>(malloc(controlLen));
+ 
+-	_controlHeader->cmsg_len = CMSG_LEN(sizeof(struct ucred));
+-	_controlHeader->cmsg_level = SOL_SOCKET;
+-	_controlHeader->cmsg_type = SCM_CREDENTIALS;
+-	struct ucred ourCreds = outgoingCredentials();
+-	// the cmsg man page says memcpy should be used with CMSG_DATA instead of direct pointer access
+-	memcpy(CMSG_DATA(_controlHeader), &ourCreds, sizeof(struct ucred));
++		if (!_controlHeader) {
++			throw std::bad_alloc();
++		}
+ 
+-	if (descriptorSpace > 0) {
+-		auto fdHeader = reinterpret_cast<decltype(_controlHeader)>(reinterpret_cast<char*>(_controlHeader) + CMSG_SPACE(sizeof(struct ucred)));
+-		fdHeader->cmsg_len = CMSG_LEN(sizeof(int) * descriptorSpace);
+-		fdHeader->cmsg_level = SOL_SOCKET;
+-		fdHeader->cmsg_type = SCM_RIGHTS;
++		_controlHeader->cmsg_len = CMSG_LEN(sizeof(int) * descriptorSpace);
++		_controlHeader->cmsg_level = SOL_SOCKET;
++		_controlHeader->cmsg_type = SCM_RIGHTS;
+ 		for (size_t i = 0; i < descriptorSpace; ++i) {
+ 			const int fd = -1;
+-			memcpy(CMSG_DATA(fdHeader) + (sizeof(int) * i), &fd, sizeof(int));
++			// the cmsg man page says memcpy should be used with CMSG_DATA instead of direct pointer access
++			memcpy(CMSG_DATA(_controlHeader) + (sizeof(int) * i), &fd, sizeof(int));
+ 		}
+ 	}
+@@ -136,4 +131,43 @@ DarlingServer::Message::Message(size_t bufferSpace, size_t descriptorSpace, std:
+ };
+ 
++static constexpr size_t receiveBufferSpace = 256;
++static constexpr size_t receiveControlSpace = CMSG_SPACE(sizeof(struct ucred)) + CMSG_SPACE(sizeof(int) * 4);
++
++DarlingServer::Message DarlingServer::Message::forReceiving() {
++	Message message(receiveBufferSpace, 0);
++	message._controlHeader = static_cast<decltype(_controlHeader)>(malloc(receiveControlSpace));
++	if (!message._controlHeader) {
++		throw std::bad_alloc();
++	}
++	message._hasReceiveBuffers = true;
++	message._header.msg_control = nullptr;
++	message._prepareToReceive();
++	return message;
++};
++
++void DarlingServer::Message::_prepareToReceive() {
++	if (!_hasReceiveBuffers || _buffer.capacity() < receiveBufferSpace) {
++		*this = forReceiving();
++		return;
++	}
++
++	_closeDescriptors();
++
++	_buffer.resize(receiveBufferSpace);
++	_dataDescriptor.iov_base = _buffer.data();
++	_dataDescriptor.iov_len = _buffer.size();
++
++	// a shorter address must not be followed by the rest of an older one
++	_socketAddress = Address();
++	_header.msg_name = &_socketAddress.raw();
++	_header.msg_namelen = _socketAddress.rawSize();
++
++	// nothing in it yet: a header of length 0 ends the walk of whoever looks for descriptors
++	memset(_controlHeader, 0, sizeof(struct cmsghdr));
++	_header.msg_control = _controlHeader;
++	_header.msg_controllen = receiveControlSpace;
++	_header.msg_flags = 0;
++};
++
+ void DarlingServer::Message::_initWithOther(Message&& other) {
+ 	_sendNotificationCallback = std::move(other._sendNotificationCallback);
+@@ -145,4 +179,5 @@ void DarlingServer::Message::_initWithOther(Message&& other) {
+ 
+ 	other._controlHeader = nullptr;
++	_hasReceiveBuffers = std::exchange(other._hasReceiveBuffers, false);
+ 
+ 	_header = std::move(other._header);
+@@ -154,18 +189,23 @@ void DarlingServer::Message::_initWithOther(Message&& other) {
+ };
+ 
+-void DarlingServer::Message::_cleanupSelf() {
+-	if (_controlHeader) {
+-		auto fdHeader = _descriptorHeader();
+-		if (fdHeader) {
+-			for (size_t i = 0; i < _descriptorSpace(); ++i) {
+-				int fd = -1;
+-				memcpy(&fd, CMSG_DATA(fdHeader) + (sizeof(int) * i), sizeof(int));
+-				if (fd != -1) {
+-					close(fd);
+-				}
++void DarlingServer::Message::_closeDescriptors() {
++	auto fdHeader = _header.msg_control ? _descriptorHeader() : nullptr;
++	if (fdHeader) {
++		for (size_t i = 0; i < _descriptorSpace(); ++i) {
++			int fd = -1;
++			memcpy(&fd, CMSG_DATA(fdHeader) + (sizeof(int) * i), sizeof(int));
++			if (fd != -1) {
++				close(fd);
+ 			}
+ 		}
++	}
++};
++
++void DarlingServer::Message::_cleanupSelf() {
++	if (_controlHeader) {
++		_closeDescriptors();
+ 		free(_controlHeader);
+ 		_controlHeader = nullptr;
++		_hasReceiveBuffers = false;
+ 	}
+ };
+@@ -380,4 +420,5 @@ void DarlingServer::Message::_ensureCredentialsHeader() {
+ 
+ 	free(old);
++	_hasReceiveBuffers = false;
+ 
+ 	_header.msg_controllen = controlLen;
+@@ -403,4 +444,5 @@ void DarlingServer::Message::_ensureDescriptorHeader(size_t newSpace) {
+ 		free(_controlHeader);
+ 		_controlHeader = nullptr;
++		_hasReceiveBuffers = false;
+ 		_header.msg_control = nullptr;
+ 		_header.msg_controllen = 0;
+@@ -433,4 +475,5 @@ void DarlingServer::Message::_ensureDescriptorHeader(size_t newSpace) {
+ 
+ 	free(old);
++	_hasReceiveBuffers = false;
+ 
+ 	_header.msg_controllen = controlLen;
+@@ -579,4 +622,15 @@ bool DarlingServer::MessageQueue::sendMany(int socket) {
+ };
+ 
++// some systems report EINVAL when sending to an address filled with null bytes.
++static bool isAddressEmpty(const struct msghdr& header) {
++	auto address = static_cast<const struct sockaddr_un*>(header.msg_name);
++	for (size_t i = 0; i < sizeof(address->sun_path); ++i) {
++		if (address->sun_path[i] != '\0') {
++			return false;
++		}
++	}
++	return true;
++};
++
+ // the lock is held from the emptiness check through the send, so messages leave in the order they were pushed,
+ // whichever thread sends them
+@@ -584,4 +638,22 @@ void DarlingServer::MessageQueue::pushOrSend(Message&& message, int socket) {
+ 	std::unique_lock lock(_lock);
+ 	bool wasEmpty = _messages.empty();
++
++	// the usual case doesn't need the queue. if the send fails, the message goes there after all, and _sendManyLocked()
++	// sends it again and knows what to do about the error
++	if (wasEmpty) {
++		struct msghdr header = message.rawHeader();
++		if (isAddressEmpty(header)) {
++			header.msg_name = nullptr;
++			header.msg_namelen = 0;
++		}
++		if (sendmsg(socket, &header, MSG_DONTWAIT | MSG_NOSIGNAL) >= 0) {
++			_outOfMemory = false;
++			if (message._sendNotificationCallback) {
++				message._sendNotificationCallback();
++			}
++			return;
++		}
++	}
++
+ 	_messages.push_back(std::move(message));
+ 
+@@ -614,14 +686,5 @@ bool DarlingServer::MessageQueue::_sendManyLocked(int socket) {
+ 			mmsgs[i].msg_len = 0;
+ 
+-			// some systems report EINVAL when sending to an address filled with null bytes.
+-			auto address = reinterpret_cast<sockaddr_un*>(mmsgs[i].msg_hdr.msg_name);
+-			bool isAddressEmpty = true;
+-			for (size_t j = 0; j < sizeof(address->sun_path); ++j) {
+-				if (address->sun_path[j] != '\0') {
+-					isAddressEmpty = false;
+-					break;
+-				}
+-			}
+-			if (isAddressEmpty) {
++			if (isAddressEmpty(mmsgs[i].msg_hdr)) {
+ 				mmsgs[i].msg_hdr.msg_name = nullptr;
+ 				mmsgs[i].msg_hdr.msg_namelen = 0;
+@@ -688,77 +751,87 @@ int DarlingServer::MessageQueue::retryTimeoutMs() const {
+ };
+ 
+-bool DarlingServer::MessageQueue::receiveMany(int socket) {
+-	bool canReadMore = true;
+-	std::unique_lock lock(_lock);
++// one recvmmsg() into the slots. returns how many of them it filled
++size_t DarlingServer::MessageQueue::_receiveBatch(int socket, bool& canReadMore) {
+ 	struct mmsghdr mmsgs[16];
+ 	int ret = 0;
+ 
+-	// the slots outlive the call, so a pass (a call makes one per batch it takes, and a last one that ends in EAGAIN) costs
+-	// a new Message only for each message it takes, not for every slot it offers. recvmmsg() fills copies of their
+-	// headers, so a slot it didn't fill is as it was made.
++	// the slots outlive the call: a message costs no allocation if its receiver leaves the buffers in it, and a pass that
++	// finds nothing costs none either
+ 	auto& messages = _receiveSlots;
+ 	if (messages.empty()) {
+-		messages.resize(std::clamp<size_t>(_receiveWidth, 1, sizeof(mmsgs) / sizeof(*mmsgs)));
++		const size_t width = std::clamp<size_t>(_receiveWidth, 1, sizeof(mmsgs) / sizeof(*mmsgs));
++		messages.reserve(width);
++		while (messages.size() < width) {
++			messages.push_back(Message::forReceiving());
++		}
++	}
++	for (; _usedSlots > 0; --_usedSlots) {
++		messages[_usedSlots - 1]._prepareToReceive();
+ 	}
+ 
+-	while (ret >= 0) {
+-		for (size_t i = 0; i < messages.size(); ++i) {
+-			mmsgs[i].msg_hdr = messages[i].rawHeader();
+-			mmsgs[i].msg_len = 0;
+-		}
++	// recvmmsg() fills copies of their headers, so a slot it didn't fill is as it was made
++	for (size_t i = 0; i < messages.size(); ++i) {
++		mmsgs[i].msg_hdr = messages[i].rawHeader();
++		mmsgs[i].msg_len = 0;
++	}
+ 
++	do {
+ 		ret = recvmmsg(socket, mmsgs, messages.size(), MSG_CMSG_CLOEXEC | MSG_DONTWAIT, nullptr);
++	} while (ret < 0 && errno == EINTR);
+ 
+-		if (ret < 0) {
+-			if (errno == EAGAIN) {
+-				canReadMore = false;
+-				break;
+-			} else if (errno == EINTR) {
+-				ret = 0;
+-			} else {
+-				throw std::system_error(errno, std::generic_category(), "Failed to receive messages through socket");
+-			}
+-		}
+-
+-		// a peer that has closed a connected socket (a kqchan's) leaves it readable for ever: every look then takes empty
+-		// messages, and this loop would never end. that is the end of what there is to read; the hang-up is an event of its
+-		// own. (no peer sends an empty message, and one that comes to the listener among others is dropped by its reader.)
+-		if (ret > 0 && std::all_of(mmsgs, mmsgs + ret, [](const struct mmsghdr& m) { return m.msg_len == 0 && m.msg_hdr.msg_controllen == 0; })) {
++	if (ret < 0) {
++		if (errno == EAGAIN) {
+ 			canReadMore = false;
+-			break;
++			return 0;
+ 		}
++		throw std::system_error(errno, std::generic_category(), "Failed to receive messages through socket");
++	}
+ 
+-		// every slot that received gets its header first, so that each one owns the descriptors it carries; if anything
+-		// below throws (an allocation), the slots are dropped, which closes them (and the next round makes new ones)
+-		for (size_t i = 0; i < ret; ++i) {
+-			messages[i].rawHeader() = mmsgs[i].msg_hdr;
+-		}
++	// a peer that has closed a connected socket (a kqchan's) leaves it readable for ever: every look then takes empty
++	// messages, and whoever reads until nothing is left would never end. that is the end of what there is to read; the
++	// hang-up is an event of its own. (no peer sends an empty message, and one that comes to the listener among others is
++	// dropped by its reader.)
++	if (std::all_of(mmsgs, mmsgs + ret, [](const struct mmsghdr& m) { return m.msg_len == 0 && m.msg_hdr.msg_controllen == 0; })) {
++		canReadMore = false;
++		return 0;
++	}
+ 
+-		try {
+-		for (size_t i = 0; i < ret; ++i) {
+-			if (mmsgs[i].msg_hdr.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) {
+-				// body or descriptor set did not fit; dropping it here lets its destructor close the received descriptors
+-				// (the slot is kept between rounds: replace it, or its descriptors would stay open)
+-				static std::atomic<uint64_t> dropped{0};
+-				messageLog.error() << "Dropping incoming message that did not fit the receive buffer (flags " << mmsgs[i].msg_hdr.msg_flags << "; its client gets no reply; " << ++dropped << " so far)" << messageLog.endLog;
+-				messages[i] = Message();
+-				continue;
+-			}
+-			messages[i].data().resize(mmsgs[i].msg_len);
+-			messages[i].setAddress(Address(*(const struct sockaddr_un*)mmsgs[i].msg_hdr.msg_name, mmsgs[i].msg_hdr.msg_namelen));
+-			_messages.push_back(std::move(messages[i]));
+-			messages[i] = Message();
+-		}
+-		} catch (...) {
+-			messages.clear();
+-			throw;
++	// every slot that received gets its header first, so that each one owns the descriptors it carries
++	_usedSlots = ret;
++	for (int i = 0; i < ret; ++i) {
++		messages[i].rawHeader() = mmsgs[i].msg_hdr;
++		messages[i]._socketAddress.setRawSize(mmsgs[i].msg_hdr.msg_namelen);
++	}
++
++	for (int i = 0; i < ret; ++i) {
++		messages[i].data().resize(mmsgs[i].msg_len);
++		if (!messages[i]._fits()) {
++			// body or descriptor set did not fit; the descriptors that did are closed now, and there is nothing left to close
++			static std::atomic<uint64_t> dropped{0};
++			messageLog.error() << "Dropping incoming message that did not fit the receive buffer (flags " << mmsgs[i].msg_hdr.msg_flags << "; its client gets no reply; " << ++dropped << " so far)" << messageLog.endLog;
++			messages[i]._closeDescriptors();
++			messages[i]._header.msg_controllen = 0;
+ 		}
++	}
+ 
+-		// x86Sim (Speed 32): a short batch means the queue was empty when recvmmsg() looked. The listener is
+-		// edge-triggered and a datagram queued after that look raises a new edge, so the extra pass that only ended in
+-		// EAGAIN (one syscall per RPC at low load) is not needed.
+-		if (ret > 0 && (size_t)ret < messages.size()) {
+-			canReadMore = false;
+-			break;
++	// x86Sim (Speed 32): a short batch means the queue was empty when recvmmsg() looked. The listener is
++	// edge-triggered and a datagram queued after that look raises a new edge, so the extra pass that only ended in
++	// EAGAIN (one syscall per RPC at low load) is not needed.
++	if ((size_t)ret < messages.size()) {
++		canReadMore = false;
++	}
++	return ret;
++};
++
++bool DarlingServer::MessageQueue::receiveMany(int socket) {
++	bool canReadMore = true;
++	std::unique_lock lock(_lock);
++
++	while (canReadMore) {
++		const size_t count = _receiveBatch(socket, canReadMore);
++		for (size_t i = 0; i < count; ++i) {
++			if (_receiveSlots[i]._fits()) {
++				_messages.push_back(std::move(_receiveSlots[i]));
++			}
+ 		}
+ 	}
+diff --git a/src/server.cpp b/src/server.cpp
+index 5fe06e0..49410dc 100644
+--- a/src/server.cpp
++++ b/src/server.cpp
+@@ -837,23 +837,25 @@ void DarlingServer::Server::start() {
+ 		if (_canRead) {
+ 			const uint64_t arrivalNs = _spinNs ? monotonicNs() : 0;
+-			_canRead = _inbox.receiveMany(_listenerSocket);
++			Call::statsTick(arrivalNs);
+ 
+ 			bool gotCall = false;
+-			while (auto msg = _inbox.pop()) {
+-				gotCall = true;
+-				// TODO: this could be done concurrently
+-				auto senderPid = msg->pid();
+-				std::shared_ptr<DarlingServer::Call> call;
+-				try {
+-					call = DarlingServer::Call::callFromMessage(std::move(*msg));
+-				} catch (const std::exception& e) {
+-					static uint64_t dropped = 0;
+-					serverLog.error() << "Dropping message from PID " << senderPid << " (its client gets no reply): " << e.what() << " (" << ++dropped << " so far)" << serverLog.endLog;
+-					continue;
+-				}
+-				if (call) {
+-					scheduleThread(call->thread()); // x86Sim: once at most (willi/darlingserver#13)
+-				}
+-			}
++			do {
++				_canRead = _inbox.receiveBatch(_listenerSocket, [&](Message& msg) {
++					gotCall = true;
++					// TODO: this could be done concurrently
++					auto senderPid = msg.pid();
++					std::shared_ptr<DarlingServer::Call> call;
++					try {
++						call = DarlingServer::Call::callFromMessage(std::move(msg));
++					} catch (const std::exception& e) {
++						static uint64_t dropped = 0;
++						serverLog.error() << "Dropping message from PID " << senderPid << " (its client gets no reply): " << e.what() << " (" << ++dropped << " so far)" << serverLog.endLog;
++						return;
++					}
++					if (call) {
++						scheduleThread(call->thread()); // x86Sim: once at most (willi/darlingserver#13)
++					}
++				});
++			} while (_canRead);
+ 			if (gotCall && _spinNs) {
+ 				_noteCallForSpin(arrivalNs);

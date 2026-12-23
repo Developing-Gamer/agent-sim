@@ -1,8 +1,7 @@
 // SpringBoard: cancel a user-notification alert (permission prompts and other CFUserNotifications) once the process
-// that posted it is gone, as SpringBoard does on a device when the alert's reply port dies. Under x86Sim the
-// dead-name notification behind -[SBUserNotificationAlert _portWatcher] never arrives, so such alerts stayed up.
-// A permission prompt (posted by tccd) also goes away when the app it asks for quits, as tccd cancels it on a device
-// when its client's connection dies (the same lost notification). The app is the one the prompt names.
+// that posted it is gone, and a permission prompt (posted by tccd) once the app it asks for has quit; the app is the
+// one the prompt names. iOS keeps such a prompt and asks again when the app starts next (docs/KNOWN_ISSUES.md); here
+// it would lie over every app opened after it.
 //
 // Loaded into SpringBoard by scripts/phone.sh (x86Sim's per-program environment file). AGENT_SIM_HOOK_LOG=1 logs to
 // /tmp/agent-sim-springboard.log on the host (=2 also logs every check).
