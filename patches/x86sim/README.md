@@ -7,7 +7,8 @@ that carries every Mach call of a phone (`external/darling/src/external/darlings
 patch relative to it); one named `NNNN-cli-*.patch` changes x86Sim's own scripts (`cli/` in its tree), patched in place
 where x86Sim is installed; the others change x86Sim's ARM translator (`linux/arm64jit`), and `NNNN-dynarmic-*.patch` the
 code generator it is built on (`external/dynarmic`, paths relative to it). `dynarmic.commit` names the dynarmic commit
-the translator builds against when the patches need a newer one than the release's.
+the translator builds against when the patches need a newer one than the release's. 0036 is a script that edits a
+library where x86Sim is installed, because building that one takes all of Darling.
 
 `patch-x86sim.sh` applies each patch on its own. A patch that the x86Sim release already contains, or that no longer
 matches because that code changed, is skipped with a note, and when none apply x86Sim's own file is used, so a patch
@@ -52,6 +53,7 @@ That is a 70 MB fetch and a build of under a minute on 8 cores (Zen 5), with the
 | `0032-cli-end-a-test-run-that-never-starts.patch` | When a test process was up but no test ever started (as in agent-sim issue #73), `x86sim test` printed nothing and waited for a target's limit of 30 minutes. A test process in which no test has started 300 s after its launch is now ended, and the run says so; `X86SIM_TEST_START_SILENCE` sets other seconds, `X86SIM_TEST_TIMEOUT` a target's limit. From x86Sim 2e0fc4aa, which looks for a process that has printed nothing at all: an app prints lines about its launch. |
 | `0033-cli-split-launch-arguments-as-xcode-does.patch` | A launch argument that a scheme or a test plan holds as one line, `-ProbeFrench YES`, reached the app that hosts the tests as one argument with a space in it and had no effect. Xcode splits each entry of an `.xctestrun`'s `CommandLineArguments` into words when it launches; x86Sim's test runner now does too. From x86Sim 1aedebe0. |
 | `0034-cli-a-paused-phone-is-not-an-idle-one.patch` | The memory watcher stopped most of a phone's daemons and the app in the background at once when a pause of more than ten minutes ended (45 of 114 processes), and in one phone no app came up after that: it goes by the clock, and agent-sim freezes a phone nobody uses, the watcher with it. The time it did not run no longer counts. New here: x86Sim does not pause its phones. |
+| `0036-libsystem-kernel-512-worker-threads.py` | A phone stood still for good (seen once): each of PosterBoard's 64 worker threads waited for one more to start, and SpringBoard waited for PosterBoard. 64 was the most a process could have, and a worker that asked for another waited until one ended. It is 512 now, as on iOS, and the table of the events they work on has room for all of them. The script changes 13 bytes of x86Sim 0.8.1's `libsystem_kernel.dylib` and refuses any other file. x86Sim's darling-xnu 4ee8403c has the same limit for Intel programs only. |
 
 After a change to the code the translator makes (its codegen version), the pre-translated runtime image no longer matches
 it and is rebuilt (`x86sim aot update`, which `setup-vm.sh` runs after patching). 0012, 0013, 0015 and 0018 do not change

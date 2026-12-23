@@ -2,7 +2,7 @@
 // Built and run by bench/mach-ping/run, which describes the tests. It is compiled on Linux without Apple's SDK, so the
 // few declarations it needs of libSystem are written out here and libSystem.tbd names its symbols.
 //
-//   mach-ping TEST SECONDS [PROCESSES [MAPPINGS]]
+//   mach-ping TEST SECONDS [PROCESSES [MAPPINGS or BLOCKS]]
 //       each process prints "TEST start 0" when it is warm, then "TEST calls seconds" once a second
 typedef unsigned int port_t;
 typedef int kr_t;
@@ -28,6 +28,9 @@ extern int fork(void), waitpid(int, int *, int), kill(int, int), usleep(unsigned
 extern int strcmp(const char *, const char *), atoi(const char *), fflush(void *), mprotect(void *, unsigned long, int);
 extern void *mmap(void *, unsigned long, int, int, int, long long);
 extern void _exit(int);
+typedef void *queue_t;
+extern queue_t dispatch_queue_create(const char *, void *);
+extern void dispatch_async_f(queue_t, void *, void (*)(void *));
 
 enum { RECEIVE = 1, MOVE_SEND_ONCE = 18, COPY_SEND = 19, MAKE_SEND = 20, MAKE_SEND_ONCE = 21 };
 enum { SEND_MSG = 1, RCV_MSG = 2, ANYWHERE = 1, READ = 1, WRITE = 2, PAGE = 16384 };
@@ -100,6 +103,34 @@ static void share_call(void *arg) { map_entry(*(u64 *)arg, VM_SHARE, 0); }
 
 static void copy_call(void *arg) { map_entry(*(u64 *)arg, VM_COPY, 1); }
 
+// Blocks on queues of their own that all run at once. Each then hands a block to another queue and is done: every
+// worker asks for one more while it is one itself.
+enum { BLOCKS = 128 };
+static queue_t first[BLOCKS], second[BLOCKS];
+static _Atomic int running, go, handed;
+
+static void second_block(void *arg) { handed++; }
+
+static void first_block(void *arg) {
+	running++;
+	while (!go) usleep(100);
+	dispatch_async_f(arg, 0, second_block);
+}
+
+static void pool_call(void *arg) {
+	int n = *(int *)arg;
+	double end = now() + 20;
+	running = go = handed = 0;
+	for (int i = 0; i < n; i++) dispatch_async_f(first[i], second[i], first_block);
+	while (running < n && now() < end) usleep(100);
+	go = 1;
+	while (handed < n && now() < end) usleep(100);
+	if (handed == n) return;
+	printf("mach-ping: %d of %d blocks ran at once, and %d of the ones they handed on\n", running, n, handed);
+	fflush(0);
+	_exit(1);
+}
+
 static void run(const char *name, void (*call)(void *), void *arg, int seconds) {
 	double end = now() + 0.3;
 	while (now() < end) call(arg);
@@ -152,6 +183,16 @@ int main(int argc, char **argv) {
 	// Darling's fork hands no ports to the child, so a server's port gets to its caller as a name in shared memory
 	volatile port_t *names = mmap(0, PAGE, READ | WRITE, SHARED_ANON, -1, 0);
 	if (n < 1 || n > 64) return 2;
+	if (!strcmp(test, "pool")) {
+		int blocks = mappings ? mappings : 100;
+		if (blocks < 1 || blocks > BLOCKS) return 2;
+		for (int i = 0; i < blocks; i++) {
+			first[i] = dispatch_queue_create("first", 0);
+			second[i] = dispatch_queue_create("second", 0);
+		}
+		run(test, pool_call, &blocks, seconds);
+		return 0;
+	}
 	for (int i = 0; i < n; i++) {
 		if (!strcmp(test, "rpc") && !(servers[i] = fork())) { me = mach_task_self_; rpc_server(names + i); }
 		if (!(callers[i] = fork())) { caller(test, seconds, mappings / 2, servers[i], names + i); _exit(0); }

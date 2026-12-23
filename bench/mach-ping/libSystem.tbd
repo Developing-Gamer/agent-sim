@@ -4,7 +4,8 @@ targets:         [ arm64-ios-simulator ]
 install-name:    '/usr/lib/libSystem.B.dylib'
 exports:
   - targets:         [ arm64-ios-simulator ]
-    symbols:         [ __exit, _atoi, _clock_gettime_nsec_np, _fflush, _fork, _kill, _mach_host_self,
+    symbols:         [ __exit, _atoi, _clock_gettime_nsec_np, _dispatch_async_f, _dispatch_queue_create, _fflush, _fork,
+                       _kill, _mach_host_self,
                        _mach_make_memory_entry_64, _mach_msg, _mach_port_allocate, _mach_port_deallocate,
                        _mach_port_extract_right, _mach_port_mod_refs, _mach_reply_port, _mach_task_self_,
                        _mach_vm_allocate, _mach_vm_deallocate, _mach_vm_map, _memset, _mmap, _mprotect, _printf,
