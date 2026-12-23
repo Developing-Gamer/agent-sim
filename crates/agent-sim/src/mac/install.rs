@@ -276,6 +276,9 @@ fn make(o: &Options, dir: &Path) -> Result<()> {
             &format!("{}M", o.memory_mib),
             "--audio",
             "false",
+            // Recovery opens on its window, not on its language list
+            "--prev-lang",
+            "en-US:0",
         ])
         .status()
         .context("running reims-ctl create")?;
@@ -342,7 +345,7 @@ fn make(o: &Options, dir: &Path) -> Result<()> {
         installer: Some(rel(&installer)),
         disk_bus: "sata".into(),
         user: o.user.clone(),
-        graphics_rom: graphics_rom().map(|p| p.to_string_lossy().into_owned()),
+        graphics_rom: vm::graphics_rom().map(|p| p.to_string_lossy().into_owned()),
         seed: Some("seed.img".into()),
         checkpoints: false,
         golden: None,
@@ -374,22 +377,6 @@ fn write_private(p: &Path, s: &str) -> Result<()> {
     use std::io::Write;
     f.write_all(s.as_bytes())?;
     Ok(())
-}
-
-/// Reims vGPU's option ROM, which reims-ctl keeps with its prebuilt firmware.
-pub fn graphics_rom() -> Option<PathBuf> {
-    let d = PathBuf::from(std::env::var_os("HOME")?).join(".local/share/reims-ctl/prebuilt");
-    let mut roms: Vec<PathBuf> = std::fs::read_dir(d)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            let n = p.file_name().unwrap_or_default().to_string_lossy();
-            n.starts_with("ReimsGraphics") && n.ends_with(".rom")
-        })
-        .collect();
-    roms.sort_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
-    roms.pop()
 }
 
 const RECOVERY: &str = include_str!("recovery.sh");

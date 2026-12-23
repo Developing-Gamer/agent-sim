@@ -21,7 +21,7 @@ On Ubuntu 24.04 with KVM (nested KVM on a cloud VM), 8 CPUs, 16 GB of memory and
 
 ```sh
 agent-sim mac doctor        # what the host has and lacks
-agent-sim mac build         # QEMU with Reims vGPU, reims-ctl, reims-util, tesseract (7.5 minutes here)
+agent-sim mac build         # QEMU with Reims vGPU, reims-ctl, reims-util, tesseract (8.5 minutes here)
 agent-sim mac install       # macOS 26 from Apple's recovery image to a golden disk, no clicks (asks you once to
                             # confirm Apple's licenses; --accept-apple-licenses where nobody can type)
 agent-sim mac create m1     # a Mac: a copy-on-write overlay of the golden disk
@@ -133,7 +133,8 @@ command line uses a GPU where there is one.
   ([patches/reims-qemu](../patches/reims-qemu/0001-kernel-floor-off-for-cpu-vulkan.patch), GPL-2.0-or-later like
   QEMU) so the floor is skipped when `AGENT_SIM_MAC_KERNEL_FLOOR=off`, and sets that only when the host's Vulkan
   device is a CPU one and the kernel is older than 7.2. Measured: Recovery, and macOS 26.7.3's desktop with Metal 3,
-  run on Ubuntu 24.04's 6.8 kernel with lavapipe. With a GPU on an older kernel, `doctor` warns and the floor stays.
+  run on Ubuntu 24.04's 6.8 kernel with lavapipe, and Recovery on its 7.0 kernel with the Reims of 2026-12-22. With a
+  GPU on an older kernel, `doctor` warns and the floor stays.
 - **`/dev/udmabuf`.** Reims maps the guest's IOSurfaces in place through udmabuf; without it, it takes a mapping per
   4 KiB page (or copies). The Boat VM has it (`root:kvm`); `mac-host.sh` adds the user to its group, and an ACL
   for the running session.
@@ -158,11 +159,16 @@ their base by its path, so a generation is never moved or rewritten: a newer ins
 the Macs standing on them, as they are. `agent-sim mac golden list` shows the generations and the Macs on each;
 `golden delete NAME` refuses the current one and any a Mac still stands on.
 
-**Checkpoints (savevm/loadvm), measured.** Reims's device registers a migration blocker, so QEMU refuses `savevm` on
-a Mac with Metal ("Migration state blocked by reims-graphics-pci"). On VMware SVGA it refuses too, because of the
-CPU's invariant-TSC flag ("State blocked by non-migratable CPU device (invtsc flag)"). `agent-sim mac create NAME
---checkpoints` makes a Mac without both (SVGA, no `invtsc`): macOS boots and runs there, and checkpoints work. Such a
-Mac has no Metal, so it is for build and test work over SSH, not for the Simulator.
+An agent-sim that names a newer Reims vGPU needs `agent-sim mac build` once more. The golden image and its Macs stay as
+they are, with the guest kexts of the Reims they were made with in their OpenCore image: Recovery boots with those on
+the QEMU of 2026-12-22 as it does with its own (below). A new `agent-sim mac install` takes the new ones.
+
+**Checkpoints (savevm/loadvm), measured.** QEMU refuses `savevm` on every Mac made the usual way because of the CPU's
+invariant-TSC flag ("State blocked by non-migratable CPU device (invtsc flag)"). A Mac with Metal has none without that
+flag either: the Reims of 2026-12-02 blocked them outright, and that of 2026-12-22 fails the save once macOS draws with
+it ("rvg_graphics_device_snapshot_save failed", at Recovery's window), after which the Mac runs on. `agent-sim mac
+create NAME --checkpoints` makes a Mac without both (SVGA, no `invtsc`): macOS boots and runs there, and checkpoints
+work. Such a Mac has no Metal, so it is for build and test work over SSH, not for the Simulator.
 
 ## What was measured
 
@@ -186,6 +192,23 @@ kernel 6.8, no `/dev/dri`, Mesa 25.2.8's lavapipe (LLVM 20), on 2026-12-02.
 | Memory | QEMU 9.9 GB resident for an 8 GB Mac on Reims |
 | `savevm` / `loadvm` on a `--checkpoints` Mac (6 GB) | 12.7 s / 13.9 s, 5.5 GiB of state; a file written after the save was gone after the load |
 | `savevm` on Reims, or with `invtsc` | refused by QEMU (above) |
+
+**The Reims of 2026-12-22 against that of 2026-12-02**, both on one VM of that type on 2026-12-22 (Ubuntu 24.04's 7.0
+kernel; Recovery on Reims with 4 CPUs and 8 GB, no macOS installed). Each row's runs are in the order they were made,
+the columns taking turns. The host the VM shares was busy during the first two (steal time up to 0.24 cores) and quiet
+from the third on.
+
+| | 2026-12-02 | 2026-12-22 |
+|---|---|---|
+| `mac build`, its packages installed | 9 min 5 s, 11.9 GB | 7 min 44 s, 12.6 GB |
+| QEMU's start to Recovery's window, s | 40.0, 34.7, 23.1, 28.6, 22.6, 24.1 | 40.2, 51.2, 24.6, 24.6, 22.1, 23.6 |
+| QEMU's CPU time until then, s | 92, 83, 46, 59, 47, 50 | 95, 129, 51, 52, 46, 47 |
+| QEMU's CPU with the window at rest, cores | 0.36, 0.40, 0.18, 0.16, 0.16, 0.18 | 0.39, 0.20, 0.20, 0.17, 0.18, 0.18 |
+| QEMU's resident memory there | 2.9 GB | 3.2 GB |
+
+A Mac made with the Reims of 2026-12-02, whose OpenCore image has that one's guest kexts, on the QEMU of 2026-12-22:
+38.8, 48.4 and 24.1 s to the window, in turn with the first three runs above, and 2.9 GB. The installer, the desktop and
+the Simulator have not run on the Reims of 2026-12-22 yet.
 
 **The unattended install, step by step** (`install.json`'s times). The first install was the development run, with
 the install's code changed and resumed many times; the second, from nothing, found three more bugs (below) and was

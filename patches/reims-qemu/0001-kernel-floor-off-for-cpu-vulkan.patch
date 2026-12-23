@@ -3,10 +3,10 @@ is a CPU implementation (lavapipe). Applied by scripts/mac-host.sh to steelbrain
 SPDX-License-Identifier: GPL-2.0-or-later (this patch changes QEMU and is under QEMU's license)
 
 diff --git a/hw/display/reims-graphics-pci.c b/hw/display/reims-graphics-pci.c
-index 1e38e13..898fb15 100644
+index 5fefe2f..95eb3fe 100644
 --- a/hw/display/reims-graphics-pci.c
 +++ b/hw/display/reims-graphics-pci.c
-@@ -2534,7 +2534,14 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
+@@ -3321,7 +3321,14 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
      uint64_t pool_room = 0;
      uint32_t i;
  

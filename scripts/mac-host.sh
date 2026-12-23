@@ -20,7 +20,7 @@
 set -Eeuo pipefail
 
 REIMS_REPO=https://github.com/steelbrain/reims-vgpu
-REIMS_REF=${REIMS_REF:-d6511054f51ba84011a4823b515c257aa9a0694b}
+REIMS_REF=${REIMS_REF:-6f5b0c81a8ef8debab47c51e31020919720f5bc6} # its release 2026-12-22.6f5b0c8
 MAC_HOME=${AGENT_SIM_MAC_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/agent-sim/mac}
 SRC=$MAC_HOME/src/reims-vgpu
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -37,11 +37,11 @@ deps() {
 	# Reims's build (QEMU, SDL3, the library), the screen's OCR (tesseract), and lavapipe for hosts without a GPU.
 	local pkgs=(build-essential git curl ca-certificates pkg-config python3 python3-venv ninja-build flex bison bzip2
 		cmake binutils clang lld libglib2.0-dev libpixman-1-dev libslirp-dev zlib1g-dev libfdt-dev libpipewire-0.3-dev
-		libpulse-dev libasound2-dev libusb-1.0-0-dev libspice-server-dev libgnutls28-dev libvulkan1 vulkan-tools
-		mesa-vulkan-drivers libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev
-		libxtst-dev libxkbcommon-dev libwayland-dev libwayland-bin libdecor-0-dev libegl-dev libgl-dev libdrm-dev
-		libgbm-dev libdbus-1-dev libudev-dev libgtk-3-dev tesseract-ocr openssh-client dosfstools mtools p7zip-full
-		xorriso)
+		libpulse-dev libasound2-dev libusb-1.0-0-dev libspice-server-dev libgnutls28-dev libzstd-dev libvulkan1
+		vulkan-tools mesa-vulkan-drivers libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev
+		libxss-dev libxtst-dev libxkbcommon-dev libwayland-dev libwayland-bin libdecor-0-dev libegl-dev libgl-dev
+		libdrm-dev libgbm-dev libdbus-1-dev libudev-dev libgtk-3-dev tesseract-ocr openssh-client dosfstools mtools
+		p7zip-full xorriso)
 	local missing=()
 	for p in "${pkgs[@]}"; do dpkg -s "$p" >/dev/null 2>&1 || missing+=("$p"); done
 	if [ ${#missing[@]} -gt 0 ]; then
@@ -70,9 +70,11 @@ reims() {
 		git -C "$SRC" fetch -q --depth 1 origin "$REIMS_REF"
 		git -C "$SRC" checkout -q --force FETCH_HEAD
 	fi
-	if [ ! -f "$SRC/vendor/qemu/configure" ]; then
+	# the QEMU this Reims names; --force: an earlier pin's checkout holds agent-sim's patches
+	if [ "$(git -C "$SRC/vendor/qemu" rev-parse HEAD 2>/dev/null)" != "$(git -C "$SRC" rev-parse HEAD:vendor/qemu)" ]; then
 		log "Fetching Reims's QEMU"
-		git -C "$SRC" submodule update --init --depth 1 vendor/qemu || git -C "$SRC" submodule update --init vendor/qemu
+		git -C "$SRC" submodule update --init --force --depth 1 vendor/qemu ||
+			git -C "$SRC" submodule update --init --force vendor/qemu
 	fi
 	# agent-sim's QEMU patches: idempotent (a patch already in is skipped)
 	local p
@@ -90,6 +92,8 @@ reims() {
 	[ -x "$q" ] || die "the build left no qemu-system-x86_64"
 	"$q" -device help 2>/dev/null | grep -q '"reims-graphics-pci"' || die "$q has no reims-graphics-pci"
 	ln -sfn "$(dirname "$(dirname "$q")")" "$MAC_HOME/qemu"
+	# the device's option ROM: without it the firmware's and OpenCore's screens stay black
+	cp "$SRC/firmware/prebuilt/ReimsGraphics.rom" "$MAC_HOME/ReimsGraphics.rom"
 	echo "QEMU: $q"
 }
 
