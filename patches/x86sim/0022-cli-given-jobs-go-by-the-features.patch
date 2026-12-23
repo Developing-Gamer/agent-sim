@@ -1,0 +1,18 @@
+Jobs given to the boot script go by the phone's feature switches
+
+x86Sim's boot-a64.sh (GPL-3.0-or-later) leaves the jobs of a feature out that is off in the phone's features.json, but
+only those of its own lists: a job named on its command line ran all the same. agent-sim names its services there,
+PosterBoard among them, whose feature (`wallpaper`, the live wallpaper; off by default) says what it costs: about
+200 MB, and a dozen wallpaper extensions that it starts at every boot.
+
+--- a/cli/libexec/arm64/boot-a64.sh
++++ b/cli/libexec/arm64/boot-a64.sh
+@@ -632,6 +632,8 @@ drop_job() {
+ 	done
+ 	JOBS=$out
+ }
++# the jobs given as arguments go by the features too (one of a feature that is off ran all the same)
++JOBS="$JOBS $*"; set --
+ # A64_DROP="label ...": leave these jobs out (experiments)
+ for j in ${A64_DROP:-} $FEAT_DROP; do drop_job "$j"; done
+ # Platforms 1: the shared lists name iOS jobs a tvOS / watchOS runtime doesn't ship (cfprefsd's system daemon,

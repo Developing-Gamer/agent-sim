@@ -147,6 +147,9 @@ LEAN_JOBS="com.apple.sleepd com.apple.assetsd com.apple.passd com.apple.financed
 # (Apple Account: Sign in with Apple and Settings' account sign-in fail without it, not in x86Sim's lists), so
 # apps under test find what they find on a device (docs/BENCHMARKS.md has the cost: a few seconds of boot, about
 # 300 MB and 0.2 cores at rest). =lean: only the services the built-in apps need to open.
+# PosterBoard is x86Sim's `wallpaper` feature, off by default: the phone shows a still picture of its wallpaper, and the
+# live one, the wallpaper gallery and StandBy's backdrop need {"features": {"wallpaper": true}} in the phone's
+# features.json. With it off PosterBoard runs only at a boot that finds no such picture yet (patches/x86sim/0022).
 APPS_JOBS="
 	com.apple.assetsubscriptiond com.apple.assistant_cdmd
 	com.apple.akd com.apple.AuthenticationServicesCore.AuthenticationServicesAgent com.apple.backgroundassets.user
