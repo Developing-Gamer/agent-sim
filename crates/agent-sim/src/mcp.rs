@@ -19,67 +19,75 @@ use std::time::Duration;
 
 const PROTOCOL: &str = "2025-06-18";
 
+/// The tools, as `tools/list` answers. A client puts all of this in front of the model on every turn, so each word is
+/// paid for again and again: say what the names do not, and say it once (`device`, the same everywhere, in the first).
 fn tools() -> Value {
-    let device = json!({"type": "string", "description": "Phone name (default: the CLI's --device, AGENT_SIM_DEVICE or p)"});
     let tool = |name: &str, description: &str, props: Value, required: &[&str]| {
         let mut p = props.as_object().cloned().unwrap_or_default();
-        p.insert("device".into(), device.clone());
-        json!({
-            "name": name,
-            "description": description,
-            "inputSchema": {"type": "object", "properties": p, "required": required},
-        })
+        p.insert(
+            "device".into(),
+            if name == "snapshot" {
+                json!({"type": "string", "description": "The phone's name, when there are several (in every tool)"})
+            } else {
+                json!({"type": "string"})
+            },
+        );
+        let mut schema = json!({"type": "object", "properties": p});
+        if !required.is_empty() {
+            schema["required"] = json!(required);
+        }
+        json!({"name": name, "description": description, "inputSchema": schema})
     };
     json!([
         tool(
             "snapshot",
-            "Read the phone's screen: one line per accessibility element (role, label, value, id, center point) with a reference like @e3 that tap accepts. Covers the app in front, system alerts, the home screen and the status bar.",
+            "Read the screen as text: one line per element (role, label, value, id, center) with a reference like @e3 for tap. Covers the app in front, system alerts, the home screen and the status bar.",
             json!({
-                "no_occlusion": {"type": "boolean", "description": "Include elements occluded by opaque sibling views"}
+                "no_occlusion": {"type": "boolean", "description": "Also list elements hidden behind opaque views"}
             }),
             &[]
         ),
         tool(
             "screenshot",
-            "The phone's screen as an image. Prefer snapshot; use this to check visual details. By default a JPEG at one pixel per screen point, so a point in the image is the point tap takes (offset by the region's x and y when a region is given).",
+            "The screen as an image, to check visual details; prefer snapshot. At the default scale a point in the image is the point tap takes (add the region's x and y).",
             json!({
                 "format": {"type": "string", "enum": ["jpeg", "png"], "description": "Default jpeg"},
-                "scale": {"type": "number", "description": "Image pixels per screen point (default 1; 2 is full size on these phones)"},
-                "region": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4, "description": "Only this rectangle: [x, y, width, height] in screen points"},
-                "quality": {"type": "integer", "minimum": 1, "maximum": 100, "description": "JPEG quality, default 75"}
+                "scale": {"type": "number", "description": "Pixels per screen point, default 1 (2 is full size)"},
+                "region": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4, "description": "[x, y, width, height] in screen points"},
+                "quality": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Of the JPEG, default 75"}
             }),
             &[]
         ),
         tool(
             "tap",
-            "Tap an element: a reference from the last snapshot (@e3), text an element's label/value/id contains, or a point as \"x y\" in screen points.",
-            json!({"target": {"type": "string"}, "hold_ms": {"type": "integer", "description": "Hold time; 600+ is a long press"}}),
+            "Tap an element: its reference from the last snapshot (@e3), text its label, value or id contains, or a point \"x y\" in screen points.",
+            json!({"target": {"type": "string"}, "hold_ms": {"type": "integer", "description": "600+ is a long press"}}),
             &["target"]
         ),
         tool(
             "type",
-            "Type text. With into (a field: @e3, its text, or \"x y\"), the app focuses that field itself and takes the text, no tap needed; without it, the text goes to the field that has focus. \\n presses Return.",
+            "Type text into the field that has focus, or into the field that into names (@e3, its text, or \"x y\"; no tap needed). \\n presses Return.",
             json!({
                 "text": {"type": "string"},
-                "into": {"type": "string", "description": "The field to type into"},
+                "into": {"type": "string"},
                 "replace": {"type": "boolean", "description": "With into: replace what the field holds"},
-                "keys": {"type": "boolean", "description": "Send hardware key events instead of inserting directly via UIKeyInput (ASCII only)"}
+                "keys": {"type": "boolean", "description": "Send hardware key presses instead (ASCII only)"}
             }),
             &["text"]
         ),
         tool(
             "key",
-            "Press a hardware keyboard key (a character, or return, escape, backspace, tab, space, up, down, left, right, shift, control, option, command), or only push it down or let it up (action down/up) to hold keys across calls, as games need.",
+            "Press a hardware keyboard key: a character, or return, escape, backspace, tab, space, up, down, left, right, shift, control, option, command. With action down and up it is held across calls, as games need.",
             json!({
                 "name": {"type": "string"},
                 "action": {"type": "string", "enum": ["press", "down", "up"], "description": "Default press"},
-                "ms": {"type": "integer", "description": "How long a press holds the key, default 60"}
+                "ms": {"type": "integer", "description": "How long a press holds it, default 60"}
             }),
             &["name"]
         ),
         tool(
             "wait",
-            "Wait, then read the screen: until it stops moving (an animation, a page loading), at most seconds (default 5); with still=false, exactly seconds.",
+            "Wait until the screen stops moving, at most seconds (default 5), then read it; with still=false, wait exactly seconds.",
             json!({
                 "seconds": {"type": "number"},
                 "still": {"type": "boolean", "description": "Default true"}
@@ -88,7 +96,7 @@ fn tools() -> Value {
         ),
         tool(
             "batch",
-            "Run several tools in one call, in order, and read the screen once at the end. Each step waits for the screen to settle before the next. Every step is checked before any runs; the batch stops at the first step that fails, and says which. Use it for steps whose outcome you are sure of (fill a form, then submit).",
+            "Run several tools in one call, in order, each once the screen has settled after the one before, and read the screen at the end. All steps are checked before any runs; it stops at the first that fails and says which. For steps whose outcome you are sure of (fill in a form, then submit).",
             json!({
                 "steps": {"type": "array", "items": {"type": "object", "properties": {"tool": {"type": "string"}, "args": {"type": "object"}}, "required": ["tool"]}, "description": "[{\"tool\": \"type\", \"args\": {\"into\": \"Email\", \"text\": \"me@example.com\"}}, {\"tool\": \"tap\", \"args\": {\"target\": \"Sign in\"}}]"}
             }),
@@ -96,99 +104,99 @@ fn tools() -> Value {
         ),
         tool(
             "scroll",
-            "Scroll the content. down shows what is below.",
-            json!({"direction": {"type": "string", "enum": ["up", "down", "left", "right"]}, "amount": {"type": "number", "description": "1 = about a third of the screen"}}),
+            "Scroll the content; down shows what is below.",
+            json!({"direction": {"type": "string", "enum": ["up", "down", "left", "right"]}, "amount": {"type": "number", "description": "Default 1, about a third of the screen"}}),
             &["direction"]
         ),
         tool(
             "swipe",
-            "Drag from one point to another, in screen points. Start at a screen edge for system gestures (from the bottom edge goes home).",
+            "Drag from (x1, y1) to (x2, y2) in screen points. From a screen edge it is a system gesture (up from the bottom edge goes home).",
             json!({"x1": {"type": "number"}, "y1": {"type": "number"}, "x2": {"type": "number"}, "y2": {"type": "number"}, "ms": {"type": "integer"}}),
             &["x1", "y1", "x2", "y2"]
         ),
         tool(
             "pinch",
-            "Two-finger pinch centered at (cx, cy) in screen points: finger half-spacing goes from r1 to r2 (r2 > r1 zooms in, r2 < r1 zooms out).",
+            "Pinch with two fingers around (cx, cy): each goes from r1 to r2 screen points from there (r2 > r1 zooms in).",
             json!({
                 "cx": {"type": "number"},
                 "cy": {"type": "number"},
-                "r1": {"type": "number", "description": "Starting half-distance between fingers in screen points"},
-                "r2": {"type": "number", "description": "Ending half-distance between fingers in screen points"},
-                "ms": {"type": "integer", "description": "Duration in ms, default 500"}
+                "r1": {"type": "number"},
+                "r2": {"type": "number"},
+                "ms": {"type": "integer", "description": "Default 500"}
             }),
             &["cx", "cy", "r1", "r2"]
         ),
         tool(
             "orientation",
-            "Get or set the phone's orientation.",
-            json!({"name": {"type": "string", "enum": cmd::ORIENTATIONS, "description": "Omit to read current orientation"}}),
+            "Turn the phone to an orientation, or say which it has (no name).",
+            json!({"name": {"type": "string", "enum": cmd::ORIENTATIONS}}),
             &[]
         ),
         tool(
             "rotate",
-            "Rotate the phone 90 degrees left (counterclockwise) or right (clockwise).",
+            "Turn the phone 90 degrees left (counterclockwise) or right.",
             json!({"direction": {"type": "string", "enum": ["left", "right"]}}),
             &["direction"]
         ),
         tool(
             "press",
-            "Press a hardware button: home, lock, volup, voldown, siri, action; or unlock, which wakes and opens a locked phone (Home, then a swipe up).",
-            json!({"button": {"type": "string"}, "ms": {"type": "integer", "description": "How long to hold home, lock or a volume button (default 100)"}}),
+            "Press a hardware button: home, lock, volup, voldown, siri, action; or unlock, which wakes and opens a locked phone.",
+            json!({"button": {"type": "string"}, "ms": {"type": "integer", "description": "How long to hold it, default 100"}}),
             &["button"]
         ),
         tool(
             "launch",
-            "Start an app by bundle id (see apps), with optional os_log capture, environment variables and launch arguments.",
+            "Start an app, or bring it to the front.",
             json!({
                 "bundle_id": {"type": "string"},
-                "logs": {"type": "boolean", "description": "Capture os_log messages (restarts the app if running)"},
-                "env": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Environment variables for the app"},
-                "args": {"type": "array", "items": {"type": "string"}, "description": "Launch arguments passed to the app"}
+                "logs": {"type": "boolean", "description": "Capture its os_log (restarts it when it runs)"},
+                "env": {"type": "object", "additionalProperties": {"type": "string"}},
+                "args": {"type": "array", "items": {"type": "string"}}
             }),
             &["bundle_id"]
         ),
         tool(
             "terminate",
-            "Stop an app by bundle id.",
+            "Stop an app.",
             json!({"bundle_id": {"type": "string"}}),
             &["bundle_id"]
         ),
         tool(
             "appearance",
-            "Set the phone's light or dark appearance (as simctl ui appearance).",
+            "Switch the phone to light or dark mode.",
             json!({"mode": {"type": "string", "enum": ["light", "dark"]}}),
             &["mode"]
         ),
         tool(
             "status_bar",
-            "Override status bar items for clean screenshots, or restore defaults with clear=true.",
+            "Set what the status bar shows, for clean screenshots; clear puts it back.",
             json!({
-                "time": {"type": "string", "description": "Status bar clock text, e.g. \"9:41\""},
-                "battery": {"type": "integer", "minimum": 0, "maximum": 100, "description": "Battery percentage (0..100)"},
-                "charging": {"type": "boolean", "description": "Show the battery as charging"},
-                "clear": {"type": "boolean", "description": "Remove status bar overrides and restore defaults"}
+                "time": {"type": "string", "description": "The clock's text, e.g. 9:41"},
+                "battery": {"type": "integer", "minimum": 0, "maximum": 100},
+                "charging": {"type": "boolean"},
+                "clear": {"type": "boolean"}
             }),
             &[]
         ),
         tool(
             "clipboard",
-            "Set the phone's general pasteboard text (reading the clipboard is not supported).",
-            json!({"text": {"type": "string", "description": "Text to copy into the phone's clipboard"}}),
-            &["text"]
+            "Put text on the phone's clipboard, or read the text on it (no text given).",
+            json!({"text": {"type": "string"}}),
+            &[]
         ),
         tool(
             "logs",
-            "Read recent os_log messages captured for an app (start it with launch logs=true first).",
+            "An app's os_log messages (launch it with logs=true first) and the report of its last run, with a crash's cause.",
             json!({
                 "bundle_id": {"type": "string"},
-                "lines": {"type": "integer", "description": "Maximum number of trailing lines to return (default 100)"},
-                "grep": {"type": "string", "description": "Optional substring filter"}
+                "lines": {"type": "integer", "description": "The last so many, default 100"},
+                "grep": {"type": "string", "description": "Only lines that contain this"}
             }),
             &["bundle_id"]
         ),
         tool(
             "test",
-            "Run XCTest and XCUITest bundles on the phone, as xcodebuild test-without-building does (x86Sim 0.7 or later; XCTest's frameworks come from Xcode). Give an xctestrun, an app (its unit tests), a test_bundle (logic tests), a ui_test_runner with its app, or an spm package directory. Returns the exit status (0 all passed, 1 a test failed, 2 nothing ran) and XCTest's output, with the path of results.json and junit.xml.",
+            "Run XCTest and XCUITest bundles, as xcodebuild test-without-building does (XCTest's frameworks come from Xcode): an xctestrun, an app (its unit tests), a test_bundle (logic tests), a ui_test_runner with its app, or an spm package directory. Returns the exit status (0 all passed, 1 a test failed, 2 nothing ran), XCTest's output, and the paths of results.json and junit.xml.",
             json!({
                 "xctestrun": {"type": "string"},
                 "app": {"type": "string"},
@@ -203,84 +211,84 @@ fn tools() -> Value {
         ),
         tool(
             "install",
-            "Install an app from a path on this machine or an http(s) URL: an .ipa (device builds are converted for the simulator; App Store downloads are encrypted and refused), a simulator .app, or an archive holding one (.tar.gz, .zip, as EAS Build and CI artifacts come).",
+            "Install an app from a path on this machine or an http(s) URL: a simulator .app, an .ipa (device builds are converted; App Store downloads are encrypted and refused), or an archive holding one (.tar.gz, .zip).",
             json!({"path": {"type": "string"}}),
             &["path"]
         ),
         tool(
             "uninstall",
-            "Remove an installed app.",
+            "Remove an app.",
             json!({"bundle_id": {"type": "string"}}),
             &["bundle_id"]
         ),
         tool(
             "apps",
-            "List installed apps (user apps; all=true for system apps too).",
+            "List the installed apps and their bundle ids; all=true adds the system's.",
             json!({"all": {"type": "boolean"}}),
             &[]
         ),
         tool(
             "open_url",
-            "Open a URL: web pages open in Safari, other schemes in the app that handles them (deep links).",
+            "Open a URL: a web page in Safari, another scheme in the app that handles it (deep links).",
             json!({"url": {"type": "string"}}),
             &["url"]
         ),
         tool(
             "wait_for",
-            "Wait until text appears on screen (or disappears, with gone=true). Returns the matching element.",
+            "Wait until text is on screen (gone=true: until it is not). Returns its element.",
             json!({"text": {"type": "string"}, "timeout": {"type": "number", "description": "Seconds, default 20"}, "gone": {"type": "boolean"}}),
             &["text"]
         ),
         tool(
             "location",
-            "Simulate the phone's GPS location (action=\"set\" with latitude and longitude) or stop simulating (action=\"clear\").",
+            "Set the phone's GPS position (latitude and longitude, in degrees), or clear it.",
             json!({
                 "action": {"type": "string", "enum": ["set", "clear"]},
-                "latitude": {"type": "number", "description": "Latitude in degrees (-90..90), required for action=set"},
-                "longitude": {"type": "number", "description": "Longitude in degrees (-180..180), required for action=set"}
+                "latitude": {"type": "number"},
+                "longitude": {"type": "number"}
             }),
             &["action"]
         ),
         tool(
             "addmedia",
-            "Add photos or videos from host file paths to the phone's Photos library.",
-            json!({"paths": {"type": "array", "items": {"type": "string"}, "description": "Image or video file paths on this machine"}}),
+            "Add photos or videos to the photo library, from paths on this machine.",
+            json!({"paths": {"type": "array", "items": {"type": "string"}}}),
             &["paths"]
         ),
         tool(
             "files",
-            "The Files app's On My iPhone: copy files or folders from this machine into it (action=\"push\" with paths, optionally into the folder to), list a folder (action=\"ls\", optionally dir) or remove one (action=\"rm\" with path). Use it to give apps documents to open.",
+            "The Files app's On My iPhone, for documents that apps open: push copies paths from this machine into it (or into its folder to), ls lists it (or its folder dir), rm removes path.",
             json!({
                 "action": {"type": "string", "enum": ["push", "ls", "rm"]},
-                "paths": {"type": "array", "items": {"type": "string"}, "description": "push: file or folder paths on this machine"},
-                "to": {"type": "string", "description": "push: folder inside On My iPhone, created if missing"},
-                "dir": {"type": "string", "description": "ls: folder inside On My iPhone (default its top)"},
-                "path": {"type": "string", "description": "rm: file or folder inside On My iPhone"}
+                "paths": {"type": "array", "items": {"type": "string"}},
+                "to": {"type": "string"},
+                "dir": {"type": "string"},
+                "path": {"type": "string"}
             }),
             &["action"]
         ),
         tool(
             "privacy",
-            "Grant, revoke or reset an app's privacy permission without a prompt (as simctl privacy).",
+            "Grant, revoke or reset an app's permission without its prompt, as simctl privacy.",
             json!({
                 "action": {"type": "string", "enum": ["grant", "revoke", "reset"]},
                 "service": {"type": "string", "enum": cmd::PRIVACY_SERVICES},
-                "bundle_id": {"type": "string", "description": "Target app bundle id (required for grant, revoke, and reset of location/location-always)"}
+                "bundle_id": {"type": "string", "description": "Not needed to reset a service for every app"}
             }),
             &["action", "service"]
         ),
         tool(
             "push",
-            "Send a simulated remote push notification to an app.",
+            "Send an app a push notification.",
             json!({
-                "bundle_id": {"type": "string", "description": "Target app bundle id (optional if \"Simulator Target Bundle\" is set in payload)"},
-                "payload": {"type": "object", "description": "APNs JSON payload containing an \"aps\" object"}
+                "bundle_id": {"type": "string", "description": "Or \"Simulator Target Bundle\" in the payload"},
+                "payload": {"type": "object", "description": "APNs JSON with an aps object"}
             }),
             &["payload"]
         ),
         tool(
             "boot",
-            "Boot the phone and wait for its home screen (about 15-40 s). Phones usually run already.",
+            "Boot the phone and wait for its home screen (15-40 s). It usually runs already.",
             json!({}),
             &[]
         ),
@@ -1073,5 +1081,8 @@ mod tests {
             type_tool["inputSchema"]["properties"]["keys"].is_object(),
             "type tool missing keys option in schema"
         );
+        // every agent pays for this on every turn
+        let size = list.to_string().len();
+        assert!(size < 12_000, "the list of tools has grown to {size} bytes");
     }
 }
