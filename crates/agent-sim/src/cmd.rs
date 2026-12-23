@@ -789,9 +789,33 @@ pub fn fill(dev: &Device, target: &[String], text: &str, replace: bool) -> Resul
         h.key(crate::input::KEY_COMMAND, false)?;
         std::thread::sleep(Duration::from_millis(150));
     }
-    let typed = type_into_focus(dev, text, false)?;
+    let typed = match last_alone(text) {
+        // nothing in place of what is selected
+        (_, "") if replace => {
+            if !insert_text(dev, "")? {
+                type_keys(dev, "\u{8}")?;
+            }
+            "emptied it".into()
+        }
+        // An empty field of a web page (one that shows a placeholder is empty, too) has nothing for ⌘A to select. The
+        // text that comes next then opens the edit menu, over what is next to the field, and more text closes it
+        // again: the last character goes in by itself.
+        (start, last) if replace && !start.is_empty() => {
+            let said = type_into_focus(dev, start, false)?;
+            type_into_focus(dev, last, false)?;
+            said.replace(&characters(start), &characters(text))
+        }
+        _ => type_into_focus(dev, text, false)?,
+    };
     action.done(Kind::Typing);
     Ok(format!("tapped {what}, {typed}"))
+}
+
+/// `text` in two: what is in front of its last character, and that one, with the Returns after it (they are key
+/// presses, not text).
+fn last_alone(text: &str) -> (&str, &str) {
+    let last = text.trim_end_matches('\n').char_indices().last();
+    text.split_at(last.map_or(0, |(at, _)| at))
 }
 
 /// The text field `text` names, as point_role answers; any element it names when no field does (a container the app
@@ -2093,10 +2117,10 @@ pub fn encode_mp4(
 #[cfg(test)]
 mod tests {
     use super::{
-        RELAUNCH_SETTLE, TestRun, TypeStep, drag_progress, is_unknown_command, launch_args,
-        parse_lat_lon, record_vf, rotate, scroll_segment, settle_left, test_args, type_steps,
-        upright_bounds, upright_to_panel, validate_key_text, validate_pinch, validate_privacy,
-        validate_push_payload,
+        RELAUNCH_SETTLE, TestRun, TypeStep, drag_progress, is_unknown_command, last_alone,
+        launch_args, parse_lat_lon, record_vf, rotate, scroll_segment, settle_left, test_args,
+        type_steps, upright_bounds, upright_to_panel, validate_key_text, validate_pinch,
+        validate_privacy, validate_push_payload,
     };
     use super::{key_usage_named, parse_region, target_words};
     use std::time::Duration;
@@ -2173,6 +2197,16 @@ mod tests {
     fn launch_args_rejects_malformed_env() {
         assert!(launch_args("com.example.app", false, &["NOEQUALS".into()], &[]).is_err());
         assert!(launch_args("com.example.app", false, &["=val".into()], &[]).is_err());
+    }
+
+    #[test]
+    fn the_last_character_is_split_off() {
+        assert_eq!(last_alone("hunter2"), ("hunter", "2"));
+        assert_eq!(last_alone("one\ntwo\n\n"), ("one\ntw", "o\n\n"));
+        assert_eq!(last_alone("né"), ("n", "é"));
+        assert_eq!(last_alone("x"), ("", "x"));
+        assert_eq!(last_alone("\n"), ("", "\n"));
+        assert_eq!(last_alone(""), ("", ""));
     }
 
     #[test]
