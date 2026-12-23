@@ -12,8 +12,9 @@
 #
 # The patches change x86Sim source and are under x86Sim's license (GPL-3.0-or-later). A patch named
 # NNNN-darlingserver-*.patch applies to Darling's server (external/darling/src/external/darlingserver in x86Sim's
-# tree), one named NNNN-dynarmic-*.patch to the translator's code generator (external/dynarmic, at dynarmic.commit); the
-# others to x86Sim itself. The translator build fetches x86Sim's tagged source and dynarmic from GitHub and needs about
+# tree), one named NNNN-dynarmic-*.patch to the translator's code generator (external/dynarmic, at dynarmic.commit);
+# the others to x86Sim itself. 0036 is a script that edits the installed copies of a library, because building that one
+# takes all of Darling. The translator build fetches x86Sim's tagged source and dynarmic from GitHub and needs about
 # 2 GB; the server build fetches the few parts of x86Sim's Darling it uses (about 70 MB) and builds them with
 # patches/x86sim/darlingserver. On 8 cores of a Zen 5 server the two take about two minutes.
 #
@@ -38,6 +39,7 @@ mapfile -t DYN_PATCHES < <(find "$PATCHES" -maxdepth 1 -name '[0-9][0-9][0-9][0-
 mapfile -t DS_PATCHES < <(find "$PATCHES" -maxdepth 1 -name '[0-9][0-9][0-9][0-9]-darlingserver-*.patch' | sort)
 # x86Sim's own scripts (cli/ in its tree), patched where they are installed
 mapfile -t CLI_PATCHES < <(find "$PATCHES" -maxdepth 1 -name '[0-9][0-9][0-9][0-9]-cli-*.patch' | sort)
+KERNEL_EDIT=$PATCHES/0036-libsystem-kernel-512-worker-threads.py
 # the dynarmic commit the translator builds against, when the patches need a newer one than the release's
 DYNARMIC=$(cat "$PATCHES/dynarmic.commit" 2>/dev/null || true)
 # the unpacked AppImage, the copy x86Sim installs under its data directory on first run (userns mode), and the
@@ -47,10 +49,13 @@ mapfile -t LIBS < <(find "$ROOT/x86sim-$X86SIM_VERSION" "$DATA"/app/"$X86SIM_VER
 	-path '*libexec/darling*' 2>/dev/null)
 mapfile -t SERVERS < <(find "$ROOT/x86sim-$X86SIM_VERSION" "$DATA"/app/"$X86SIM_VERSION"* -name darlingserver -type f \
 	-path '*darling/bin/*' 2>/dev/null)
+KERNEL=libexec/darling/usr/lib/system/libsystem_kernel.dylib
+mapfile -t KERNELS < <(find "$ROOT/x86sim-$X86SIM_VERSION" "$DATA"/app/"$X86SIM_VERSION"* -path "*/$KERNEL" 2>/dev/null)
 OPT=$(readlink -f /opt/x86sim/darling 2>/dev/null || true)
 if [ "${X86SIM_DARLING_MODE:-auto}" != userns ] && [ -n "$OPT" ]; then
 	[ -f "$OPT/libexec/darling/usr/libexec/darling/libarm64jit.so" ] && LIBS+=("$OPT/libexec/darling/usr/libexec/darling/libarm64jit.so")
 	[ -f "$OPT/bin/darlingserver" ] && SERVERS+=("$OPT/bin/darlingserver")
+	[ -f "$OPT/$KERNEL" ] && KERNELS+=("$OPT/$KERNEL")
 fi
 PREBUILT=${AGENT_SIM_PREBUILT:-$HERE/../prebuilt}/x86sim-$X86SIM_VERSION
 DIST=
@@ -58,7 +63,7 @@ if [ "${1:-}" = dist ]; then
 	DIST=${2:?usage: patch-x86sim.sh dist DIR}/x86sim-$X86SIM_VERSION
 	mkdir -p "$DIST"
 	# an x86Sim installed here stays as it is
-	LIBS=() SERVERS=() CLI_PATCHES=()
+	LIBS=() SERVERS=() KERNELS=() CLI_PATCHES=()
 elif [ ${#LIBS[@]} -eq 0 ]; then
 	echo "patch-x86sim.sh: x86Sim $X86SIM_VERSION is not installed; run scripts/setup-vm.sh" >&2
 	exit 1
@@ -148,9 +153,26 @@ patch_scripts() {
 	done
 }
 
+# Makes each copy of libsystem_kernel.dylib from x86Sim's own, as the scripts
+edit_kernels() {
+	local work f from
+	work=$(mktemp -d)
+	for f in "${KERNELS[@]}"; do
+		from=$f
+		[ ! -e "$f.orig" ] || from=$f.orig
+		if ! python3 -I "$KERNEL_EDIT" "$from" "$work/new"; then
+			echo "patch-x86sim.sh: skipping $(basename "$KERNEL_EDIT")" >&2
+		elif ! cmp -s "$work/new" "$f"; then
+			install_over "$work/new" "$f"
+		fi
+	done
+	rm -rf "$work"
+}
+
 if [ "${1:-}" = restore ]; then
 	restore "${LIBS[@]}"
 	restore "${SERVERS[@]}"
+	restore "${KERNELS[@]}"
 	patch_scripts
 	exit 0
 fi
@@ -178,8 +200,9 @@ prebuilt() {
 	libs=$(ldd "$PREBUILT/$1" 2>&1) && ! grep -q 'not found' <<<"$libs"
 }
 
-# --- x86Sim's scripts. Cheap, so done on every run, before the builds' early exit.
+# --- x86Sim's scripts and libsystem_kernel. Cheap, so done on every run, before the builds' early exit.
 patch_scripts "${CLI_PATCHES[@]}"
+edit_kernels
 
 JIT_SHA=$(sha_of "${JIT_PATCHES[@]}" "${DYN_PATCHES[@]}" ${DYNARMIC:+"$PATCHES/dynarmic.commit"})
 DS_SHA=$(sha_of "${DS_PATCHES[@]}" ${DS_PATCHES[0]:+"$PATCHES/darlingserver/CMakeLists.txt"})

@@ -13,9 +13,12 @@ Tests, all by default:
   rpc        a request to another process and its reply (a call of each process, and each waits for the other)
   copy       a memory entry of 64 KB, mapped as a copy and released, as the phone's Metal does for each command buffer
   share      the same, but the mapping shares the pages
+  pool       100 blocks on as many queues that run at once and then each hand a block to another queue (one call is all
+             of them): how a process does with that many worker threads. It ends with an error when some never ran
 
 TEST:N runs N processes (rpc: N pairs) side by side, which shows how many calls the server can carry; share:1:M gives
-the process M more mappings. The phone should be at rest: the server's CPU counts whatever else it does.
+the process M more mappings, and pool:1:M takes M blocks, up to 128. The phone should be at rest: the server's CPU
+counts whatever else it does.
 The program is built on first use (clang and ld64.lld; no Apple SDK: libSystem.tbd names the functions it calls).
 """
 import argparse
@@ -27,7 +30,7 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TESTS = ["null", "null:4", "ports", "self", "self:4", "rpc", "rpc:4", "copy", "share", "share:1:3000"]
+TESTS = ["null", "null:4", "ports", "self", "self:4", "rpc", "rpc:4", "copy", "share", "share:1:3000", "pool"]
 
 
 def build():
