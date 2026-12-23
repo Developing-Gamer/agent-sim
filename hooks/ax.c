@@ -1098,16 +1098,22 @@ static void fill(char *req, const char *answer) {
 // hands the page what it is given in this order, so the text can follow at once, and needs no keyboard on the screen yet.
 // "ok" is answered once the page is done with it (it is when it is done with one more command, which means nothing to
 // WebKit), or after WEB_TEXT ms: an app that brings up its first keyboard does nothing else for seconds. Before a key,
-// which comes after the text in any case, it is answered once that view would get it. "no-field": the page is gone.
+// which comes after the text in any case, it is answered once the page would get one. "no-field": the page is gone.
 #define WEB_TEXT 500
 struct Reply { _Atomic int users; _Atomic bool said; char to[64]; };
 static void reply(struct Reply *r, const char *what) {
 	if (!atomic_exchange(&r->said, true)) write_file(r->to, what, strlen(what));
 	if (atomic_fetch_sub(&r->users, 1) == 1) free(r);
 }
+// Whether a key would come to `field` now. It comes through iOS's keyboard, which a busy app connects to the field some
+// time after the field has the cursor: a key in between is lost.
+static bool hears_keys(id field) {
+	id keyboard = get((id)CLS_("UIKeyboardImpl"), "activeInstance");
+	return getb(field, "isFirstResponder") && (!keyboard || get(keyboard, "delegate") == field);
+}
 static void reply_when_first(struct Reply *r, int looks) {
 	id field = objc_loadWeakRetained(&g_web);
-	bool waits = looks && field && !getb(field, "isFirstResponder");
+	bool waits = looks && field && !hears_keys(field);
 	objc_release(field);
 	if (!waits) return reply(r, "ok");
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
