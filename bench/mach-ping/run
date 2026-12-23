@@ -11,14 +11,18 @@ Tests, all by default:
   ports      make a port and destroy it (two calls)
   self       a message to an own port, sent and received in one call that never waits
   rpc        a request to another process and its reply (a call of each process, and each waits for the other)
+  events     two messages at once to a port that two threads wait for through kevent. It ends with an error when one is
+             lost or comes twice
+  cancel     a message to each of two ports: the thread that waits takes one and cancels the other's event source. It
+             ends with an error when the other message is neither on its port nor readable
   copy       a memory entry of 64 KB, mapped as a copy and released, as the phone's Metal does for each command buffer
   share      the same, but the mapping shares the pages
   pool       100 blocks on as many queues that run at once and then each hand a block to another queue (one call is all
              of them): how a process does with that many worker threads. It ends with an error when some never ran
 
 TEST:N runs N processes (rpc: N pairs) side by side, which shows how many calls the server can carry; share:1:M gives
-the process M more mappings, and pool:1:M takes M blocks, up to 128. The phone should be at rest: the server's CPU
-counts whatever else it does.
+the process M more mappings, events:1:M has M threads wait, and pool:1:M takes M blocks, up to 128. The phone should be
+at rest: the server's CPU counts whatever else it does.
 The program is built on first use (clang and ld64.lld; no Apple SDK: libSystem.tbd names the functions it calls).
 """
 import argparse
@@ -30,7 +34,8 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TESTS = ["null", "null:4", "ports", "self", "self:4", "rpc", "rpc:4", "copy", "share", "share:1:3000", "pool"]
+TESTS = ["null", "null:4", "ports", "self", "self:4", "rpc", "rpc:4", "events", "cancel", "copy", "share",
+         "share:1:3000", "pool"]
 
 
 def build():
