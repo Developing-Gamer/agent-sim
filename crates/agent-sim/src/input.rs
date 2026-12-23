@@ -1,5 +1,6 @@
 //! Touches, buttons and keys to x86Sim's simhid socket (one text command per line).
 
+use crate::phone::poll_pause;
 use anyhow::{Context, Result};
 use std::io::Write;
 use std::os::unix::net::UnixStream;
@@ -107,6 +108,22 @@ fn edge(x: f64, y: f64) -> &'static str {
     } else {
         "none"
     }
+}
+
+/// How much of what was sent on a Unix socket the other end has not read yet.
+#[cfg(target_os = "linux")]
+fn unread(sock: &UnixStream) -> Option<usize> {
+    use std::os::fd::AsRawFd;
+    let mut n: libc::c_int = 0;
+    // SAFETY: TIOCOUTQ writes one int through the pointer, to `n`, which outlives the call; the descriptor is open.
+    #[allow(unsafe_code)]
+    let r = unsafe { libc::ioctl(sock.as_raw_fd(), libc::TIOCOUTQ, &mut n) };
+    (r == 0).then_some(n as usize)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn unread(_: &UnixStream) -> Option<usize> {
+    None
 }
 
 impl Hid {
@@ -285,15 +302,32 @@ impl Hid {
     /// lift or SIMHID_KB_FIRST_SETTLE_MS (800 ms) on first attach. Lines sent while it sleeps queue in the socket and
     /// then drain back-to-back in <1 ms, scrambling Shift, dropping trailing keys and making a held key a zero-length
     /// press. A harmless release of F24, a key nothing holds, goes first (not of a modifier, which an earlier
-    /// `key shift --down` may be holding), and its settle is waited out.
+    /// `key shift --down` may be holding), and once simhid has taken it, another: simhid takes a connection's lines one
+    /// after the other, so it reads the second when it is done with the first, which is mostly at once.
     fn warm_keys(&mut self) -> Result<()> {
-        const WARMUP_SETTLE: Duration = Duration::from_millis(1050);
         if !self.kb_warmed {
-            self.send("key up 115")?;
-            std::thread::sleep(WARMUP_SETTLE);
+            for _ in 0..2 {
+                self.send("key up 115")?;
+                self.wait_until_read();
+            }
             self.kb_warmed = true;
         }
         Ok(())
+    }
+
+    /// Waits until simhid has read what was sent to it (for as long as it can take before it reads a first key: a phone
+    /// that is too busy for that gets its keys then, as they are).
+    fn wait_until_read(&self) {
+        const LONGEST: Duration = Duration::from_millis(1850);
+        let start = Instant::now();
+        while start.elapsed() < LONGEST {
+            match self.sock.as_ref().and_then(unread) {
+                Some(0) => return,
+                // what is left is not known: wait it out
+                None => std::thread::sleep(LONGEST),
+                Some(_) => std::thread::sleep(poll_pause(start.elapsed())),
+            }
+        }
     }
 
     /// Types `s` key by key. Keys pressed back to back were dropped (a web field kept one character of
@@ -371,6 +405,54 @@ mod tests {
             .unwrap_err();
         assert!(t.elapsed() < Duration::from_secs(3));
         assert!(format!("{e:#}").contains("agent-sim up"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_first_key_goes_out_once_simhid_is_done_with_the_release_before_it() {
+        use std::io::Read;
+        use std::os::unix::net::UnixListener;
+        let d = scratch("keys");
+        let simhid = UnixListener::bind(d.join("simhid.sock")).unwrap();
+        let took = std::thread::scope(|s| {
+            let served = s.spawn(move || {
+                let mut sock = simhid.accept().unwrap().0;
+                let mut buf = [0u8; 256];
+                let mut said = Vec::new();
+                loop {
+                    let n = sock.read(&mut buf).unwrap();
+                    if n == 0 {
+                        return said;
+                    }
+                    said.push((
+                        Instant::now(),
+                        String::from_utf8_lossy(&buf[..n]).into_owned(),
+                    ));
+                    if said.len() == 1 {
+                        // the wait after a touch
+                        std::thread::sleep(Duration::from_millis(300));
+                    }
+                }
+            });
+            let mut h = Hid::new(d.join("simhid.sock"));
+            let start = Instant::now();
+            h.key(40, true).unwrap();
+            let took = start.elapsed();
+            // warmed: the next one goes at once
+            let start = Instant::now();
+            h.key(40, false).unwrap();
+            assert!(start.elapsed() < Duration::from_millis(50));
+            drop(h);
+            let said = served.join().unwrap();
+            assert_eq!(said[0].1, "key up 115\n");
+            // the key itself was not sent while simhid slept: it did not come along with the second release
+            assert_eq!(said[1].1, "key up 115\n");
+            assert!(said[2].1.starts_with("key down 40\n"));
+            took
+        });
+        assert!(took >= Duration::from_millis(295), "{took:?}");
+        assert!(took < Duration::from_millis(800), "{took:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
 
