@@ -243,7 +243,9 @@ impl Config {
         if ctx.avx512_xstate {
             cpu.push_str(",x-avx512-xstate=on");
         }
-        cpu.push_str(",+ssse3,+sse4.2,+popcnt,+avx,+aes,+xsave,+xsaveopt,check");
+        // SHA-NI is newer than a Skylake: with it OpenSSL, and so Node, computes SHA-256 almost three times as fast.
+        // `check` leaves out what the host's CPU lacks.
+        cpu.push_str(",+ssse3,+sse4.2,+popcnt,+avx,+aes,+xsave,+xsaveopt,+sha-ni,check");
         push(&["-cpu", &cpu]);
         push(&[
             "-smp",
@@ -629,6 +631,7 @@ mod tests {
         ));
         assert!(s.contains("vendor=GenuineIntel"));
         assert!(s.contains("x-avx512-xstate=on"));
+        assert!(s.contains(",+sha-ni,check"));
         assert!(s.contains("hostfwd=tcp:127.0.0.1:2230-:22"));
         assert!(s.contains("if=pflash,format=qcow2,file=/m/vars.qcow2"));
         assert!(s.contains("file=/g/OVMF_CODE.fd"));
