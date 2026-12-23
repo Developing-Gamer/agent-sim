@@ -164,6 +164,9 @@ Memory and CPU
   brings the private copies back.
 - iOS's translated code lies in the order in which it runs, so that the CPU has the next piece ready: a scrolling list
   takes 8% fewer CPU cycles and an app's start 5% fewer.
+- That code is shorter, too: it no longer saves condition flags that nobody reads, and goes on to the next piece without
+  a jump where that lies right behind. An app's start takes another 3 to 7% fewer CPU cycles and a scrolling list 4 to
+  9%, and the image takes 0.3 GB less disk.
 - The watchdog beside each phone uses about 0.001 cores instead of 0.03: it no longer starts about two hundred processes
   every five seconds. The memory watcher beside each phone looks at that phone only, with about a third of the CPU.
 - That watcher forgets the processes that have ended. It read a file for each of them every two seconds: 3% of a core
