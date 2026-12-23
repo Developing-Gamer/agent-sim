@@ -1,0 +1,18 @@
+A phone no longer ends a day after its start
+
+x86Sim's boot-a64.sh (GPL-3.0-or-later) runs a phone's container under `timeout 86400`, also when the phone is to be
+kept (A64_KEEP=1, as agent-sim starts all of its phones). After a day launchd_sim ended and every process it had started
+with it, while Darling's server went on, so the phone's unit still looked as if it ran. A kept phone now has no limit
+(`timeout 0`). x86Sim made the same change after v0.8.1 (x86sim/x86sim 5c2034b1, issue #763).
+
+--- a/cli/libexec/arm64/boot-a64.sh
++++ b/cli/libexec/arm64/boot-a64.sh
+@@ -1104,7 +1104,7 @@
+ H="/Volumes/SystemRoot$X/host/simhost/simhost"
+ 
+ # Payload for `darling shell sh -c` — raw text so $ENVS quote tokens are only parsed by that inner sh.
+-A64_TIMEOUT=$([ "${A64_KEEP:-0}" = 1 ] && echo 86400 || echo $((SECS + 5)))
++A64_TIMEOUT=$([ "${A64_KEEP:-0}" = 1 ] && echo 0 || echo $((SECS + 5)))
+ CMDFILE=$ST/simhost.cmd
+ # Speed 26: DNS. On a Mac the simulator's libsystem_dnssd talks to the host's mDNSResponder at /var/run/mDNSResponder;
+ # linux/mdnsd/mdnsresponder.py plays it. Without one every lookup failed with -1003
