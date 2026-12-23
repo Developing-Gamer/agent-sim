@@ -1,0 +1,113 @@
+The pre-translated image holds iOS's code in the order in which it runs
+
+iOS's code is translated ahead once, into an image of 1.65 GB that all programs of a phone map. x86Sim's tool ranks the
+blocks of each library by how many programs ran them, and the translator laid them down in that order. Blocks that run
+one after the other hardly ever have the same number, so in three of four cases the next one lay somewhere else in the
+library's part of the image, on another page and in no line the CPU had fetched ahead. An app that scrolls did 0.25 to
+0.5 instructions per cycle that way, and 0.4 to 0.7 with code it had translated for itself, which lies in the order in
+which it first ran.
+
+The builder now reads a list of the blocks that a phone's programs ran, in that order, from libarm64jit.so.order beside
+the library (patches/x86sim/code-order-24B8117.gz, made with bench/code-order), and lays those down first. The blocks
+are the same, and so is their number. Without the list, or with one of another runtime, the order is x86Sim's.
+
+agent-sim's change: the codegen version is 0x104f, so an image in the old order is made anew.
+
+diff --git a/linux/arm64jit/jitcache.cpp b/linux/arm64jit/jitcache.cpp
+--- a/linux/arm64jit/jitcache.cpp
++++ b/linux/arm64jit/jitcache.cpp
+@@ -84,6 +84,7 @@
+ // alone keeps every image chunk (tools/launcher x86sim-aot mirrors this value: core/src/key.rs).
+ // Loading still checks what can be checked: the prelude size and handler layout, reloc kinds, the image UUID.
+ // History (newest first):
++//   0x104f agent-sim: a chunk's trained blocks in the order they first ran (order_trained)
+ //   0x104e #846: the stub dylibs' setjmp family saves and restores the signal mask (x86Sim's 0x4e); agent-sim: SDOT and
+ //        UDOT with vector operations (dynarmic)
+ //   0x104d agent-sim: 0x4d and dyld_sim's trie and string routines of x86Sim 0.19 (dyldsim.s). x86Sim keys the image's
+@@ -137,7 +138,7 @@
+ //   0x18 RSB on
+ //   0x17 Swift scan steps found per runtime
+ //   0x15 Speed 20: lock-free exclusive monitor
+-constexpr u64 kCodegenVersion = 0x0000104eull;
++constexpr u64 kCodegenVersion = 0x0000104full;
+ // kCodegenVersion (bits 0-15), code-shaping env flags (16-18), placement table hash (32-63) xor the host CPU's
+ // features (below). The load base is not part of it (relocations cover every base; a mapped image is keyed by its
+ // layout instead, see LoadPersistentCache).
+@@ -628,8 +629,61 @@
+         n++;
+     }
+     return n;
++}
++
++// agent-sim: libarm64jit.so.order, beside this library, names the blocks that a phone's programs were seen to run, in
++// the order in which they first ran them: "A64ORD01", the UUID of the shared cache they are of, then for each block the
++// distance of its address from the one before, in instructions (zigzag, 7 bits to a byte). Returns the address, in
++// instructions, and the place of each, sorted.
++static std::vector<std::pair<u32, u32>> known_order() {
++    std::vector<std::pair<u32, u32>> v;
++    Dl_info me;
++    if (!dladdr((void *)&known_order, &me) || !me.dli_fname) return v;
++    const std::string path = std::string(me.dli_fname) + ".order";
++    std::vector<uint8_t> b;
++    if (FILE *f = fopen(path.c_str(), "rb")) {
++        struct stat st;
++        if (fstat(fileno(f), &st) == 0) b.resize((size_t)st.st_size);
++        if (fread(b.data(), 1, b.size(), f) != b.size()) b.clear();
++        fclose(f);
++    }
++    if (b.size() < 24 || memcmp(b.data(), "A64ORD01", 8) || memcmp(b.data() + 8, g_uuid, 16)) {
++        logf("aot job: no order for this runtime in %s", path.c_str());
++        return v;
++    }
++    u32 at = 0;
++    u64 d = 0;
++    int shift = 0;
++    for (size_t i = 24; i < b.size(); i++) {
++        d |= (u64)(b[i] & 0x7f) << shift;
++        shift += 7;
++        if (b[i] & 0x80 && shift < 63) continue;
++        at += (u32)(d >> 1 ^ -(d & 1));
++        v.push_back({at, (u32)v.size()});
++        d = 0;
++        shift = 0;
++    }
++    std::sort(v.begin(), v.end());
++    return v;
+ }
+ 
++// agent-sim: x86sim-aot ranks a chunk's trained blocks by how many programs ran each. In that order, what runs one after
++// the other lay all over the chunk, and the CPU waited for the next piece most of the time. A program that translates for
++// itself has its code in the order in which it first ran. So here, too: the blocks with a known place come first, in that
++// order, and then the others as they were.
++static void order_trained(std::vector<u64> &hot, const std::vector<std::pair<u32, u32>> &order) {
++    std::vector<std::pair<u32, u64>> known;  // the place, the block
++    size_t rest = hot.size();
++    for (size_t i = hot.size(); i-- > 0;) {
++        const u64 pc = (hot[i] & ((1ull << 56) - 1)) >> 2;
++        const auto it = std::lower_bound(order.begin(), order.end(), std::pair<u32, u32>{(u32)pc, 0});
++        if (it != order.end() && it->first == pc) known.push_back({it->second, hot[i]});
++        else hot[--rest] = hot[i];
++    }
++    std::sort(known.begin(), known.end());
++    for (size_t i = 0; i < known.size(); i++) hot[i] = known[i].second;
++}
++
+ // Speed 18: the chunked AOT image (tools/launcher, x86sim-aot). X86SIM_A64_AOT_JOB=<job file>: this builder translates
+ // the listed chunks, one library / executable each, every one into its own slot of the slab, and saves each as a chunk
+ // file (A64CK01). x86sim-aot assembles the chunks into the <key>.aot image (its own assembler).
+@@ -673,6 +727,7 @@
+     if (!pool.empty() || region) Dynarmic::A64::Jit::SetConstantPoolRegion(sc, pool, std::max(region, pool.size()));
+     if (!g_place.empty()) logf("aot job: mapped %d of %zu placed files", placement_map_all(), g_place.size());
+     const u64 cap = Dynarmic::A64::Jit::CodeCapacity(sc);
++    const auto order = known_order();
+     timespec t0, t1;
+     clock_gettime(CLOCK_MONOTONIC, &t0);
+     emit("{\"event\":\"start\",\"chunks\":%zu,\"pid\":%d,\"codegen\":%llu}", chunks.size(), getpid(), (unsigned long long)kCodegenVersion);
+@@ -698,6 +753,7 @@
+             for (size_t i = 0; i < ranges.size(); i += 2) if (pc >= ranges[i] && pc + 4 <= ranges[i + 1]) return true;
+             return false;
+         };
++        order_trained(hot, order);
+         Dynarmic::A64::Jit::BeginChunk(sc, ch.off);
+         std::set<u64> seen;
+         std::vector<u64> work, succ;

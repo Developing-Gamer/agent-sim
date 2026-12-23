@@ -18,6 +18,9 @@
 # GitHub and needs about 2 GB; the server build fetches the few parts of x86Sim's Darling it uses (about 70 MB) and
 # builds them with patches/x86sim/darlingserver. On 8 cores of a Zen 5 server the two take about two minutes.
 #
+# code-order-*.gz is the order in which the pre-translated image holds iOS's code. It goes beside the translator, which
+# makes the image.
+#
 # Everything comes from public repositories: no GitHub account or key is used, and git never asks for one.
 set -Eeuo pipefail
 # a repository that is gone answers like a private one, and git would stop setup to ask for a username
@@ -40,6 +43,7 @@ mapfile -t DS_PATCHES < <(find "$PATCHES" -maxdepth 1 -name '[0-9][0-9][0-9][0-9
 # x86Sim's own scripts (cli/ in its tree), patched where they are installed
 mapfile -t CLI_PATCHES < <(find "$PATCHES" -maxdepth 1 -name '[0-9][0-9][0-9][0-9]-cli-*.patch' | sort)
 mapfile -t KERNEL_EDITS < <(find "$PATCHES" -maxdepth 1 -name '[0-9][0-9][0-9][0-9]-libsystem-kernel-*.py' | sort)
+CODE_ORDER=$PATCHES/code-order-24B8117.gz
 # the dynarmic commit the translator builds against, when the patches need a newer one than the release's
 DYNARMIC=$(cat "$PATCHES/dynarmic.commit" 2>/dev/null || true)
 # the unpacked AppImage, the copy x86Sim installs under its data directory on first run (userns mode), and the
@@ -88,7 +92,7 @@ restore() {
 		sudo_=""
 		[ -w "$(dirname "$f")" ] || sudo_="sudo"
 		if [ -e "$f.orig" ]; then $sudo_ cp -p "$f.orig" "$f.new" && $sudo_ mv -f "$f.new" "$f"; fi
-		$sudo_ rm -f "$f.patches"
+		$sudo_ rm -f "$f.patches" "$f.order"
 	done
 	return 0
 }
@@ -172,6 +176,26 @@ edit_kernels() {
 	rm -rf "$work"
 }
 
+# Puts the order of the image's code beside each translator. Without it the image has x86Sim's order, which only runs
+# slower, so nothing here stops setup.
+install_order() {
+	local work f sudo_
+	work=$(mktemp)
+	if ! gzip -dc "$CODE_ORDER" >"$work"; then
+		echo "patch-x86sim.sh: the pre-translated image keeps x86Sim's order of the code"
+		rm -f "$work"
+		return 0
+	fi
+	chmod 644 "$work"
+	for f in "${LIBS[@]}"; do
+		cmp -s "$work" "$f.order" && continue
+		sudo_=""
+		[ -w "$(dirname "$f")" ] || sudo_="sudo"
+		$sudo_ cp "$work" "$f.order.new" && $sudo_ mv -f "$f.order.new" "$f.order"
+	done
+	rm -f "$work"
+}
+
 if [ "${1:-}" = restore ]; then
 	restore "${LIBS[@]}"
 	restore "${SERVERS[@]}"
@@ -203,9 +227,10 @@ prebuilt() {
 	libs=$(ldd "$PREBUILT/$1" 2>&1) && ! grep -q 'not found' <<<"$libs"
 }
 
-# --- x86Sim's scripts and libsystem_kernel. Cheap, so done on every run, before the builds' early exit.
+# --- x86Sim's scripts, libsystem_kernel, the image's order. Cheap, so done on every run, before the builds' early exit.
 patch_scripts "${CLI_PATCHES[@]}"
 edit_kernels
+install_order
 
 JIT_SHA=$(sha_of "${JIT_PATCHES[@]}" "${DYN_PATCHES[@]}" ${DYNARMIC:+"$PATCHES/dynarmic.commit"})
 DS_SHA=$(sha_of "${DS_PATCHES[@]}" ${DS_PATCHES[0]:+"$PATCHES/darlingserver/CMakeLists.txt"})

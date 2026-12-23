@@ -1,0 +1,75 @@
+Count the blocks that each program of a phone runs (for bench/code-order/record.sh only)
+
+With X86SIM_A64_BLOCKCOUNT=1 the translator already counts how often each block runs. Here the counts, with the blocks
+they are of, go to a file per process in /tmp/block-counts.
+
+diff --git a/src/dynarmic/backend/x64/a64_emit_x64.cpp b/src/dynarmic/backend/x64/a64_emit_x64.cpp
+--- a/src/dynarmic/backend/x64/a64_emit_x64.cpp
++++ b/src/dynarmic/backend/x64/a64_emit_x64.cpp
+@@ -240,22 +240,40 @@
+ namespace {
+ constexpr u32 kBcMax = 1u << 23;
+ const bool g_bc_on = std::getenv("X86SIM_A64_BLOCKCOUNT") != nullptr;
+-u32* g_bc_counts = nullptr;
+-u16* g_bc_insns = nullptr;
++struct BlockCount {
++    u64 block;
++    u32 count, instructions;
++};
++BlockCount* g_bc = nullptr;
++// agent-sim: in a file that outlives the program, in the order in which the blocks were translated (bench/code-order)
++BlockCount* OpenBlockCounts() {
++    const char* exe = std::getenv("X86SIM_A64_EXE");
++    const char* name = exe ? std::strrchr(exe, '/') : nullptr;
++    char path[300];
++    std::snprintf(path, sizeof path, "/tmp/block-counts/%.200s.%d.%llx", name ? name + 1 : "unknown", getpid(),
++                  static_cast<unsigned long long>(__rdtsc()));
++    const size_t size = size_t(kBcMax) * sizeof(BlockCount);
++    void* m = MAP_FAILED;
++    const int fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
++    if (fd >= 0 && ftruncate(fd, off_t(size)) == 0)
++        m = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, fd, 0);
++    if (fd >= 0) close(fd);
++    return static_cast<BlockCount*>(m != MAP_FAILED ? m : std::calloc(kBcMax, sizeof(BlockCount)));
++}
+ std::atomic<u32> g_bc_n{0};
+ }  // namespace
+ 
+ std::string A64EmitX64::BlockCountHistogram() {
+-    if (!g_bc_on || !g_bc_counts) return {};
++    if (!g_bc_on || !g_bc) return {};
+     const u32 n = std::min(g_bc_n.load(), kBcMax);
+     static const u64 edges[] = {1, 2, 4, 8, 16, 64, 1024, ~0ull};
+     u64 blocks[8] = {}, insns[8] = {};
+     for (u32 i = 0; i < n; i++) {
+-        const u64 c = __atomic_load_n(&g_bc_counts[i], __ATOMIC_RELAXED);
++        const u64 c = __atomic_load_n(&g_bc[i].count, __ATOMIC_RELAXED);
+         size_t b = 0;
+         while (c > edges[b]) b++;
+         blocks[b]++;
+-        insns[b] += g_bc_insns[i];
++        insns[b] += g_bc[i].instructions;
+     }
+     std::string s = "blockcount (executions <= N: blocks/guest insns):";
+     char buf[64];
+@@ -329,15 +347,13 @@
+     code.align(4);
+     const u8* const entrypoint = code.getCurr();
+     if (g_bc_on && !ctx.IsSingleStep()) {
+-        if (!g_bc_counts) {
+-            g_bc_counts = static_cast<u32*>(std::calloc(kBcMax, sizeof(u32)));
+-            g_bc_insns = static_cast<u16*>(std::calloc(kBcMax, sizeof(u16)));
+-        }
++        if (!g_bc) g_bc = OpenBlockCounts();
+         const u32 i = g_bc_n.fetch_add(1);
+         if (i < kBcMax) {
+-            g_bc_insns[i] = static_cast<u16>(std::min<size_t>(block.CycleCount(), 65535));
++            g_bc[i].block = block.Location().Value();
++            g_bc[i].instructions = static_cast<u32>(block.CycleCount());
+             code.push(rax);
+-            code.mov(rax, reinterpret_cast<u64>(&g_bc_counts[i]));
++            code.mov(rax, reinterpret_cast<u64>(&g_bc[i].count));
+             code.inc(dword[rax]);
+             code.pop(rax);
+         }
+
