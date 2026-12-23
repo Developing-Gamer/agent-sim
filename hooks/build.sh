@@ -1,14 +1,22 @@
 #!/usr/bin/env bash
-# Build the hooks agent-sim loads into the phone's processes, on a Mac with Xcode's command line tools (no iOS SDK
-# needed): compiled for arm64 macOS, retagged as iOS simulator, ad-hoc signed. Output: hooks/prebuilt/. The test app
-# bench/snapshot measures on is built the same way, into bench/fixture/prebuilt/.
+# Build agent-sim's hooks into hooks/prebuilt/:
 #
 #   hooks/build.sh
+#
+# On a Mac with Xcode's command line tools (no iOS SDK needed), the libraries the phone's own processes load: compiled
+# for arm64 macOS, retagged as iOS simulator, ad-hoc signed. The test app bench/snapshot measures on is built the same
+# way, into bench/fixture/prebuilt/. On x86-64 Linux with a C compiler and the Vulkan headers (libvulkan-dev), the
+# Vulkan layer mtlvk loads.
 set -Eeuo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
-[ "$(uname -s)" = Darwin ] || { echo "hooks/build.sh: needs macOS (clang with the macOS SDK)" >&2; exit 1; }
-SDK=${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path)}
 mkdir -p prebuilt
+if [ "$(uname -s)" = Linux ]; then
+	out=prebuilt/libagentsim-vkwait.so
+	${CC:-cc} -O2 -Wall -Wextra -fPIC -shared -fvisibility=hidden -Wl,-s -o "$out" vkwait.c
+	echo "built $out"
+	exit 0
+fi
+SDK=${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path)}
 for src in springboard.c ax.c; do
 	out=prebuilt/libagentsim-${src%.c}.dylib
 	clang -arch arm64 -isysroot "$SDK" -mmacosx-version-min=14.0 -O2 -Wall -fblocks \

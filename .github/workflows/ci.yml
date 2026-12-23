@@ -32,6 +32,18 @@ jobs:
         run: cargo test --locked
       - name: Release build
         run: cargo build --release --locked
+      - name: Build the Vulkan layer and check it on lavapipe
+        env:
+          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
+          VK_LAYER_PATH: hooks/prebuilt
+          VK_INSTANCE_LAYERS: VK_LAYER_AGENTSIM_vkwait
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -yqq libvulkan-dev mesa-vulkan-drivers >/dev/null
+          cc -Wall -Wextra -o /tmp/vkwait_test hooks/vkwait_test.c -lvulkan
+          /tmp/vkwait_test
+          hooks/build.sh
+          /tmp/vkwait_test
 
   hooks:
     runs-on: macos-15
