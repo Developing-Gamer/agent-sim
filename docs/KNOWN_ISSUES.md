@@ -121,10 +121,20 @@ not in decoding. Not investigated further yet. (YouTube asks a datacenter IP to 
 Once the phone has settled, a snapshot takes 30 to 50 ms on the home screen, in Settings and in a list of 1000 rows, and
 about 80 ms on a long web page (Zen 5). An app reads its elements on its main thread, so one that is still starting, or a
 page that loads, answers when that thread gets to it: right after a boot the phone keeps every core busy (load 10-12 on
-8 vCPUs), and that takes seconds. The first snapshot of an app also translates its accessibility code (0.2-0.4 s).
+8 vCPUs), and that takes seconds. The first snapshot of an app also translates its accessibility code (0.2-0.4 s). While
+a page slides in, an app answers when it has arrived, since nothing on it can be tapped before that; it waits for that
+2 s at most, and once for each move.
 `snapshot` waits up to 3 s for an app, 5 s for SpringBoard and 8 s for web content, and up to 10 s for an app or
 SpringBoard that is at work on something else (it answers when that is done); the first line then says that the app is
 "not answering yet".
+
+### A tap can miss what moves without a page change
+
+While a page slides in, iOS says so, and `snapshot` waits for it. It does not wait for other moves. In Settings' search,
+"close" rides up to its place above the software keyboard, which takes up to half a second, and a tap at a place read
+on the way lands on the keyboard. Right after that keyboard was closed, a tap on a row can be lost (it probably still
+covers the row). A new tab in Safari can be read a moment before Safari shows the page, which gets no touches until
+then. All of this happens when the phone is busy. When a tap did nothing, `snapshot` and tap again.
 
 ### A pre-translation pass can fail
 

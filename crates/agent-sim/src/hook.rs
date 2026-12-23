@@ -37,6 +37,11 @@ const WATCH_FOR: Duration = Duration::from_secs(3);
 const LOOK: Duration = Duration::from_millis(25);
 const LOOK_WITH_BELL: Duration = Duration::from_millis(250);
 
+/// A main thread that works on one and the same thing for longer than this holds up what comes in (a frame takes 17 ms),
+/// and how often `free_for` looks at it.
+const HOLDS_UP: Duration = Duration::from_millis(25);
+const LOOK_AT_MAIN: Duration = Duration::from_millis(4);
+
 /// The time `from_now` in the Unix ms the hook reads.
 fn unix_ms(from_now: Duration) -> u64 {
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
@@ -193,6 +198,33 @@ impl Answers {
             if idle && !did && self.counts(pids).as_ref() == Some(&now) {
                 return true;
             }
+        }
+    }
+
+    /// Waits until the main thread of `pid` was free for `time`, but no longer than `most`. What it is sent while it is in
+    /// the middle of something long it takes when it is done with that, all of it at once.
+    pub fn free_for(&self, pid: u32, time: Duration, most: Duration) {
+        let works = |count: Option<u32>| count.is_some_and(|n| n % 2 == 1);
+        let start = Instant::now();
+        // what it is at and since when, and since when it is free
+        let (mut last, mut since, mut free) = (self.count(pid), start, start);
+        // (nobody knows for how long it was at that before)
+        let mut held_up = works(last);
+        loop {
+            let (now, count) = (Instant::now(), self.count(pid));
+            if count != last {
+                if held_up {
+                    free = now;
+                }
+                (last, since, held_up) = (count, now, false);
+            } else if works(count) && now - since > HOLDS_UP {
+                held_up = true;
+            }
+            let left = most.saturating_sub(now - start);
+            if (!held_up && now - free >= time) || left.is_zero() {
+                return;
+            }
+            std::thread::sleep(LOOK_AT_MAIN.min(left));
         }
     }
 
@@ -513,6 +545,46 @@ mod tests {
         let until = std::fs::read(a.dir().join("bell")).unwrap()[8..16].to_vec();
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
         assert!(u64::from_le_bytes(until.try_into().unwrap()) > now.as_millis() as u64);
+        let _ = std::fs::remove_dir_all(a.dir());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_is_free_unless_it_is_at_one_thing_for_long() {
+        let a = answers("free");
+        let count = MAINS + 7 * 8 + 4;
+        // on a busy machine all of this can take much longer, but not less
+        let (ms, long) = (Duration::from_millis, Duration::from_secs(20));
+        // `free_for`, while the process's count becomes each of `counts` after that many ms more
+        let took = |counts: &[(u32, u64)], time, most| {
+            let start = Instant::now();
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    for &(n, after) in counts {
+                        std::thread::sleep(ms(after));
+                        put(&a, count, n);
+                    }
+                });
+                a.free_for(7, time, most);
+                start.elapsed()
+            })
+        };
+        let within = |t: Duration, least| assert!(t >= ms(least) && t < long / 2, "{t:?}");
+        // an older hook, and a process at rest
+        within(took(&[], ms(60), long), 60);
+        put(&a, count - 4, 7);
+        put(&a, count, 2);
+        within(took(&[], ms(60), long), 60);
+        // in the middle of something: until it is over, and for `time` after that
+        put(&a, count, 3);
+        within(took(&[(4, 100)], Duration::ZERO, long), 100);
+        put(&a, count, 5);
+        within(took(&[(6, 100)], ms(60), long), 160);
+        // for long at something that begins meanwhile
+        within(took(&[(7, 10), (8, 400)], ms(60), long), 470);
+        // it hangs
+        put(&a, count, 9);
+        within(took(&[], ms(20), ms(150)), 150);
         let _ = std::fs::remove_dir_all(a.dir());
     }
 
