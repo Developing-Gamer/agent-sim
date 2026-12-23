@@ -183,7 +183,7 @@ Pick the checks you need before putting agent-sim in CI:
 | Check | agent-sim today |
 |---|---|
 | Agent-driven or scripted UI checks (launch, tap, type, read the screen, record) | yes |
-| XCTest and XCUITest suites | `agent-sim test` runs Xcode-built bundles (`--xctestrun`, `--ui-test-runner` with `--app`) through x86Sim 0.7, sharded over pooled phones with `--shards`; needs XCTest's frameworks from Xcode on the machine; not yet run end to end here |
+| XCTest and XCUITest suites | `agent-sim test` runs Xcode-built bundles (`--xctestrun`, `--ui-test-runner` with `--app`) through x86Sim 0.7, sharded over pooled phones with `--shards`; needs XCTest's frameworks from Xcode on the machine; hosted unit tests, logic tests and UI tests [checked against Apple's simulator](docs/CI.md#what-has-been-checked) |
 | Visual regressions | `agent-sim screenshot --compare baseline.png` (pixel diff, tolerance, masks) |
 | Real-device behavior (camera, push delivery, signing, FairPlay/DRM, device performance) | no: use a real device |
 
