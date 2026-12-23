@@ -27,7 +27,7 @@ That is a 70 MB fetch and a build of under a minute on 8 cores (Zen 5), with the
 | `0002-keep-the-fault-handler-after-guest-sigaction.patch` | fixed in x86Sim ([6433b48](https://github.com/x86sim/x86sim/commit/6433b48)); no longer applies to v0.8.1 |
 | `0003-release-unused-reservation-tails.patch` | in x86Sim since v0.7.0; no longer applies to v0.8.1 |
 | `0004-darlingserver-keep-the-interrupt-handlers-stack.patch` | applies |
-| `0007` to `0010`, `0014` | fixes x86Sim made after v0.8.1, taken back to it (below) |
+| `0007` to `0011`, `0014` | fixes x86Sim made after v0.8.1, taken back to it (below) |
 
 | Patch | What it fixes |
 |---|---|
@@ -39,6 +39,7 @@ That is a 70 MB fetch and a build of under a minute on 8 cores (Zen 5), with the
 | `0008-translator-from-x86sim-0.13.1.patch` | x86Sim's translator as of v0.13.1 (30 commits, codegen 0x4b, against dynarmic 2f16a399): faster translated code (dynarmic's inline dispatch probes), `thread_get_state` of another thread that keeps it alive while reading it (with 0009, a thread dying while suspended no longer hangs), a guest's own `svc #0x80`, SQRSHL/UQRSHL, guest fault handlers that switch stacks safely. It holds what were 0005 (`task_info(TASK_DYLD_INFO)` of itself answered with the simulator's dyld, x86Sim [#166](https://github.com/x86sim/x86sim/issues/166)) and 0006 (frees of received out-of-line Mach buffers without reading `/proc/self/maps`, with agent-sim's fallback for ranges of more than 64 mappings). The header lists each commit. |
 | `0009-darlingserver-robustness-from-x86sim.patch` | 14 of x86Sim's darlingserver fixes up to v0.13.1, server-internal only: a call, a thread's work, kernel work or a monitor callback that throws, and a `thread_terminate` of a process's thread, end that process instead of the server (and with it the whole phone); `thread_suspend` of a dying thread ends the wait; memory entries over several mappings; two kqueue-channel races; the wait-timer lock; the server looks for the next call for up to 20 us only while calls come close together. The header lists each commit. |
 | `0010-cli-boot-inner-reads-a-vanished-process.patch` | A boot stopped when a darlingserver process ended between being listed and its command line being read (`set -e`, x86Sim [#124](https://github.com/x86sim/x86sim/issues/124)). |
+| `0011-cli-image-builders-wait-for-the-container.patch` | Most of the pre-translated image was missing on a fresh machine (1506 of 1721 chunks on 8 vCPUs), so phones translated that code as they ran: all builders but the first joined their Darling container before it could start programs, and ended ("Error connecting to shellspawn"). |
 | `0014-cli-a-kept-phone-has-no-time-limit.patch` | A phone ended a day after its start: x86Sim ran its container under `timeout 86400` (x86Sim [#763](https://github.com/x86sim/x86sim/issues/763)). |
 
 After the translator changes, the pre-translated runtime image no longer matches it and is rebuilt

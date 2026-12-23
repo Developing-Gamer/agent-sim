@@ -1,0 +1,27 @@
+The image's builders wait until the container they join can start programs
+
+`x86sim aot update` starts its builders at once in one Darling container. The first starts the container, and the others
+join as soon as its .init.pid is written; its launchd makes shellspawn's socket up to a second later, and `darling shell`
+gives up at once without it ("Error connecting to shellspawn"). All builders but the first ended, and the chunks they held
+were left out of the pre-translated image: 1506 of 1721 on a fresh 8-vCPU machine. x86Sim fixed this in the tool that starts
+them, after v0.8.1 (GPL-3.0-or-later, 69586619). That tool is a compiled program; this waits in the script every builder
+starts with.
+
+--- a/tests/arm64/run.sh
++++ b/tests/arm64/run.sh
+@@ -7,6 +7,15 @@
+ R=/Volumes/SystemRoot${A64_RUNTIME:-$X86SIM_ROOT/runtimes/ios-27.2-24B8117-arm64/RuntimeRoot}
+ export DPREFIX="${A64_DPREFIX:-$X86SIM_SCRATCH/a64prefix}"
+ bin=$(realpath "$1"); shift
++# x86sim-aot starts its builders at once, and the first one starts the container. One that came after darlingserver was up
++# but before shellspawn listened ended with "Error connecting to shellspawn": wait for a socket made by this container.
++sock=$DPREFIX/var/run/shellspawn.sock i=0
++while [ "$i" -lt 600 ] && pid=$(cat "$DPREFIX/.init.pid" 2>/dev/null) && [ -d "/proc/$pid" ] &&
++	{ [ ! -S "$sock" ] || [ "$DPREFIX/.init.pid" -nt "$sock" ]; }; do
++	sleep 0.1
++	i=$((i + 1))
++done
++[ "$i" = 0 ] || sleep 0.1 # between bind and listen
+ # Speed 8: a private /dev/shm for the container (no tmpfs stacked over the host's, see darlingserver.cpp)
+ export X86SIM_PRIVATE_SHM=1
+ exec timeout "${TIMEOUT:-120}" "$X86SIM_DARLING" shell env LIBC_FATAL_STDERR_=1 DYLD_ROOT_PATH="$R" SIMULATOR_ROOT="$R" IPHONE_SIMULATOR_ROOT="$R" SIMULATOR_SHARED_RESOURCES_DIRECTORY=/Volumes/SystemRoot$X86SIM_SCRATCH/a64home HOME=/Volumes/SystemRoot$X86SIM_SCRATCH/a64home \
