@@ -103,21 +103,26 @@ impl Answers {
         }
     }
 
-    /// Waits until the main thread of `pid` has done nothing for `quiet`, but no longer than `timeout`. False when it
+    /// The counts of `pids`; None when one of them has none.
+    pub fn counts(&self, pids: &[u32]) -> Option<Vec<(u32, u32)>> {
+        pids.iter().map(|&p| Some((p, self.count(p)?))).collect()
+    }
+
+    /// Waits until the main threads of `pids` have done nothing for `quiet`, but no longer than `timeout`. False when one
     /// does not say what it does.
-    pub fn rests(&self, pid: u32, quiet: Duration, timeout: Duration) -> bool {
+    pub fn rests(&self, pids: &[u32], quiet: Duration, timeout: Duration) -> bool {
         let end = Instant::now() + timeout;
         loop {
-            let Some(n) = self.count(pid) else {
+            let Some(now) = self.counts(pids) else {
                 return false;
             };
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return true;
             }
-            let idle = n % 2 == 0;
-            let did = self.changed(&[(pid, n)], if idle { quiet.min(left) } else { left });
-            if idle && !did && self.count(pid) == Some(n) {
+            let idle = now.iter().all(|(_, n)| n % 2 == 0);
+            let did = self.changed(&now, if idle { quiet.min(left) } else { left });
+            if idle && !did && self.counts(pids).as_ref() == Some(&now) {
                 return true;
             }
         }
@@ -386,11 +391,11 @@ mod tests {
         let count = MAINS + 7 * 8 + 4;
         // on a busy machine the thread below can be late by more than a moment
         let (quiet, long) = (Duration::from_millis(400), Duration::from_secs(20));
-        assert!(!a.rests(7, quiet, long)); // an older hook
+        assert!(!a.rests(&[7], quiet, long)); // an older hook
         put(&a, count - 4, 7);
         put(&a, count, 2);
         let start = Instant::now();
-        assert!(a.rests(7, quiet, long));
+        assert!(a.rests(&[7], quiet, long));
         assert!(start.elapsed() >= quiet && start.elapsed() < long / 2);
         // it is still at work, is done, and soon does something more
         put(&a, count, 3);
@@ -403,14 +408,29 @@ mod tests {
                     put(&a, PASSES, n);
                 }
             });
-            assert!(a.rests(7, quiet, long));
+            assert!(a.rests(&[7], quiet, long));
             assert_eq!(a.count(7), Some(6));
             assert!(start.elapsed() >= Duration::from_millis(160) + quiet);
         });
+        // of two, both have to rest
+        put(&a, count + 4, 8);
+        put(&a, count + 8, 5);
+        let start = Instant::now();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                put(&a, count + 8, 6);
+                put(&a, PASSES, 9);
+            });
+            assert!(a.rests(&[7, 8], quiet, long));
+            assert_eq!(a.counts(&[7, 8]), Some(vec![(7, 6), (8, 6)]));
+            assert!(start.elapsed() >= Duration::from_millis(100) + quiet);
+        });
+        assert!(!a.rests(&[7, 9], quiet, long));
         // one that never rests is waited for until the time is over
         put(&a, count, 7);
         let start = Instant::now();
-        assert!(a.rests(7, quiet, Duration::from_millis(100)));
+        assert!(a.rests(&[7], quiet, Duration::from_millis(100)));
         assert!(start.elapsed() >= Duration::from_millis(100));
         let _ = std::fs::remove_dir_all(a.dir());
     }

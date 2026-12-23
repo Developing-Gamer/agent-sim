@@ -102,7 +102,19 @@ pub struct Snapshot {
     pub numbering: u64,
 }
 
+/// The state of a text field that has the cursor.
+const FOCUSED: &str = "focused";
+
 impl Snapshot {
+    /// Whether the text field with this reference has the cursor, if any has. One that made way for another when it was
+    /// tapped, as the search field of a list does, has it when any field does.
+    pub fn has_focus(&self, field: &str) -> Option<bool> {
+        let focused = |e: &&Element| e.states.iter().any(|s| s == FOCUSED);
+        let with = self.elements.iter().find(focused)?;
+        let there = self.elements.iter().any(|e| e.reference == field);
+        Some(!there || with.reference == field)
+    }
+
     /// Whether the apps it was read from have done nothing since.
     pub fn holds(&self, answers: &Answers) -> bool {
         self.seen.as_ref().is_some_and(|s| {
@@ -977,6 +989,9 @@ fn take(dev: &Device, how: Options, last: bool) -> Result<Option<Snapshot>> {
             if e.traits.iter().any(|t| t == "not-enabled") {
                 states.push("disabled".to_string());
             }
+            if e.traits.iter().any(|t| t == "editing") {
+                states.push(FOCUSED.to_string());
+            }
             elements.push(Element {
                 reference: format!("e{}", elements.len() + 1),
                 role: match role(&e.traits) {
@@ -1089,6 +1104,12 @@ impl<'a> Watch<'a> {
         self.vain = if now == self.listed { self.vain + 1 } else { 0 };
         self.listed = now;
         Ok(s)
+    }
+
+    /// The processes whose elements the last look listed: the app's and, of a web page, the page's.
+    pub fn who(&self) -> Vec<u32> {
+        let seen = self.seen.iter().flat_map(Seen::screen);
+        seen.map(|(pid, _)| *pid).collect()
     }
 
     /// Sleeps until the screen may list something else than at the last look, or until `timeout` passes.
@@ -1269,6 +1290,16 @@ pub fn resolve_with_orientation(dev: &Device, r: &str) -> Result<(Element, Optio
             .then(|| snapshot_with_options(dev, how).ok())
             .flatten()
     })
+}
+
+/// The reference of the text field the last snapshot has at this point.
+pub fn field_at(dev: &Device, (x, y): (f64, f64)) -> Option<String> {
+    let s = Saved::read(dev, SNAPSHOT).ok()?.snapshot;
+    let there = |e: &&Element| {
+        let [left, top, w, h] = e.frame;
+        e.role == "textfield" && (left..=left + w).contains(&x) && (top..=top + h).contains(&y)
+    };
+    s.elements.iter().find(there).map(|e| e.reference.clone())
 }
 
 /// The text field `text` names (its label, value or id equals it, else contains it), if there is one.
@@ -1455,6 +1486,43 @@ mod tests {
         assert_eq!(find_field(&s, "search").unwrap().reference, "e2");
         assert_eq!(find_field(&s, "name").unwrap().reference, "e3");
         assert!(find_field(&s, "email").is_none());
+    }
+
+    #[test]
+    fn a_tapped_field_has_the_focus_once_it_or_its_successor_has_the_cursor() {
+        let el = |r: &str, focused: bool| Element {
+            reference: r.into(),
+            role: "textfield".into(),
+            label: None,
+            value: None,
+            hint: None,
+            id: None,
+            states: Vec::from_iter(focused.then(|| FOCUSED.to_string())),
+            frame: [0.0; 4],
+            point: None,
+            owner: "x".into(),
+        };
+        let screen = |elements: Vec<Element>| Snapshot {
+            app: None,
+            locked: false,
+            notification_center: false,
+            switcher: false,
+            modal: None,
+            modal_not_answering: false,
+            app_not_answering: false,
+            orientation: None,
+            seen: None,
+            numbering: 0,
+            elements,
+        };
+        let has = |elements| screen(elements).has_focus("e2");
+        // the field before still has the cursor
+        assert_eq!(has(vec![el("e1", true), el("e2", false)]), Some(false));
+        assert_eq!(has(vec![el("e1", false), el("e2", true)]), Some(true));
+        assert_eq!(has(vec![el("e1", false), el("e2", false)]), None);
+        // the one that was tapped is gone, and another came up in its place
+        assert_eq!(has(vec![el("e3", false)]), None);
+        assert_eq!(has(vec![el("e3", true)]), Some(true));
     }
 
     #[test]

@@ -552,7 +552,7 @@ pub(crate) fn tap_at(
     h.touch("up", u, v)?;
     action.done(Kind::Touch);
     if role == "textfield" {
-        last::field_tapped(dev);
+        last::field_tapped(dev, (x, y));
     }
     Ok(())
 }
@@ -877,15 +877,19 @@ pub(crate) fn fill_at(
     std::thread::sleep(Duration::from_millis(80));
     h.touch("up", u, v)?;
     // focus reaches a web field a moment after the tap; typing before it lands elsewhere
-    std::thread::sleep(Duration::from_millis(1200));
+    last::field_tapped(dev, (x, y));
+    let page = last::focus(dev).context(
+        "the text field that was tapped did not get the cursor, another one still has it: nothing was typed",
+    )?;
     if replace {
         // select what the field holds (⌘A), so the text replaces it
-        h.key(crate::input::KEY_COMMAND, true)?;
-        h.key(4, true)?;
-        std::thread::sleep(Duration::from_millis(40));
-        h.key(4, false)?;
-        h.key(crate::input::KEY_COMMAND, false)?;
-        std::thread::sleep(Duration::from_millis(150));
+        page.press(|| {
+            h.key(crate::input::KEY_COMMAND, true)?;
+            h.key(4, true)?;
+            std::thread::sleep(Duration::from_millis(40));
+            h.key(4, false)?;
+            h.key(crate::input::KEY_COMMAND, false)
+        })?;
     }
     let typed = match last_alone(text) {
         // nothing in place of what is selected

@@ -16,7 +16,8 @@ Every command takes `--device NAME` (default `p`, or `$AGENT_SIM_DEVICE`).
    `agent-sim apps` lists installed apps and their bundle ids.
 3. `agent-sim snapshot`: read the screen. One element per line:
    `@e4 button "Sign in" id="login.submit" (201,640)`: reference, role, label, value/id, and the point a tap
-   activates it at (its middle, or its switch in a row that has one). While a sheet or alert is up, only it is listed.
+   activates it at (its middle, or its switch in a row that has one). `focused` marks the text field that has the
+   cursor. While a sheet or alert is up, only it is listed.
 4. Act:
    - `agent-sim tap @e4` (reference from the last snapshot; the tap goes to where that element is by now, and fails when
      it is gone), `agent-sim tap "Sign in"` (text), `agent-sim tap 201 640` (screen points)
