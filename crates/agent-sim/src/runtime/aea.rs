@@ -150,7 +150,7 @@ impl Part {
 
 /// Segments in a part of a cluster: all parts have the same size, so that a byte's part can be told from where it is
 fn per_part(per_cluster: usize) -> usize {
-    if per_cluster % PART == 0 {
+    if per_cluster.is_multiple_of(PART) {
         PART
     } else {
         per_cluster
@@ -254,7 +254,7 @@ impl Archive {
             let (next, macs) = macs.split_at(MAC);
             let mut segments = Vec::new();
             let mut left = self.size - u64::from(pos.cluster) * cluster_size;
-            for (i, mac) in macs.chunks_exact(MAC).enumerate() {
+            for (i, mac) in macs.as_chunks::<MAC>().0.iter().enumerate() {
                 let e = &sizes[i * self.entry..][..self.entry];
                 let (plain, stored) = (u32_at(e, 0) as usize, u32_at(e, 4) as usize);
                 // all segments are full but the last one, and there may be fewer in the last cluster
@@ -274,7 +274,7 @@ impl Archive {
                     index: i as u32,
                     plain,
                     stored,
-                    mac: mac.try_into()?,
+                    mac: *mac,
                 });
             }
             pos.mac = next.try_into()?;

@@ -159,13 +159,13 @@ fn convert_full(
     for (rows, ((y, u), v)) in rows.zip(planes) {
         let (top, bottom) = rows.split_at(width * 4);
         for (y, row) in y.chunks_exact_mut(ow).zip([top, bottom]) {
-            for (y, px) in y.iter_mut().zip(row.chunks_exact(4)) {
+            for (y, px) in y.iter_mut().zip(row.as_chunks::<4>().0) {
                 // `luma` of one pixel, whose sum fits 16 bits: twice as many at a time as with 32
                 let [b, g, r] = [px[0], px[1], px[2]].map(u16::from);
                 *y = ((66 * r + 129 * g + 25 * b + 128) >> 8) as u8 + 16;
             }
         }
-        let fours = top.chunks_exact(8).zip(bottom.chunks_exact(8));
+        let fours = (top.as_chunks::<8>().0.iter()).zip(bottom.as_chunks::<8>().0);
         for ((u, v), (t, b)) in u.iter_mut().zip(v).zip(fours) {
             let at = |px: &[u8]| u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
             let four = [at(t), at(&t[4..]), at(b), at(&b[4..])];

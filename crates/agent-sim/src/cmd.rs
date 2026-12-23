@@ -247,8 +247,8 @@ pub fn screenshot_image(dev: &Device, shot: Shot) -> Result<Image> {
         Some(q) => (crate::jpeg::encode(&bgra, w, h, q), "image/jpeg"),
         None => {
             let mut rgb = Vec::with_capacity(w * h * 3);
-            for px in bgra.chunks_exact(4) {
-                rgb.extend_from_slice(&[px[2], px[1], px[0]]);
+            for [b, g, r, _] in bgra.as_chunks().0 {
+                rgb.extend_from_slice(&[*r, *g, *b]);
             }
             let mut png_bytes = Vec::new();
             let mut enc = png::Encoder::new(&mut png_bytes, w as u32, h as u32);
@@ -310,8 +310,8 @@ fn halve(src: &[u8], w: usize) -> Vec<u8> {
     let rows = src.chunks_exact(2 * w * 4);
     for (out, rows) in out.chunks_exact_mut(w / 2 * 4).zip(rows) {
         let (top, bottom) = rows.split_at(w * 4);
-        let pairs = top.chunks_exact(8).zip(bottom.chunks_exact(8));
-        for (px, (t, b)) in out.chunks_exact_mut(4).zip(pairs) {
+        let pairs = (top.as_chunks::<8>().0.iter()).zip(bottom.as_chunks::<8>().0);
+        for (px, (t, b)) in out.as_chunks_mut::<4>().0.iter_mut().zip(pairs) {
             let at = |s: &[u8]| u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
             let four = [at(t), at(&t[4..]), at(b), at(&b[4..])];
             // two channels at a time, each with room for the sum of four; the 2 rounds the average
@@ -319,7 +319,7 @@ fn halve(src: &[u8], w: usize) -> Vec<u8> {
                 let sum = (four.iter()).fold(0x0002_0002, |s, p| s + (p >> shift & 0x00ff_00ff));
                 sum >> 2 & 0x00ff_00ff
             };
-            px.copy_from_slice(&(two(0) | two(8) << 8).to_le_bytes());
+            *px = (two(0) | two(8) << 8).to_le_bytes();
         }
     }
     out
@@ -1863,10 +1863,10 @@ fn read_prefix(path: &Path, max_bytes: usize) -> String {
 /// Checks whether an `oslog.<exe>.<pid>.log` header identifies `bundle` (or explicitly belongs to a different app).
 fn oslog_owner(path: &Path, bundle: &str, bundle_path: Option<&str>) -> OslogOwner {
     let head = read_prefix(path, 64 * 1024);
-    if let Some(bp) = bundle_path {
-        if head.contains(bp) {
-            return OslogOwner::Matches;
-        }
+    if let Some(bp) = bundle_path
+        && head.contains(bp)
+    {
+        return OslogOwner::Matches;
     }
     let domain_tag = format!("(Domain: {bundle},");
     let app_tag = format!("app<{bundle}");
@@ -1879,14 +1879,14 @@ fn oslog_owner(path: &Path, bundle: &str, bundle_path: Option<&str>) -> OslogOwn
     for line in head.lines() {
         if let Some(idx) = line.find("main bundle CFBundle ") {
             let rest = &line[idx..];
-            if let (Some(lt), Some(gt)) = (rest.find('<'), rest.find('>')) {
-                if gt > lt {
-                    let logged_path = &rest[lt + 1..gt];
-                    if bundle_path == Some(logged_path) {
-                        return OslogOwner::Matches;
-                    }
-                    return OslogOwner::Other;
+            if let (Some(lt), Some(gt)) = (rest.find('<'), rest.find('>'))
+                && gt > lt
+            {
+                let logged_path = &rest[lt + 1..gt];
+                if bundle_path == Some(logged_path) {
+                    return OslogOwner::Matches;
                 }
+                return OslogOwner::Other;
             }
         }
     }

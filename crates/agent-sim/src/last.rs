@@ -142,9 +142,8 @@ impl Last {
         Some(Self {
             kind: *Kind::ALL.get(usize::from(*kind))?,
             ended: UNIX_EPOCH + Duration::from_nanos(u64::from_le_bytes(ns.try_into().ok()?)),
-            before: grid
-                .chunks_exact(4)
-                .map(|p| u32::from_le_bytes(p.try_into().unwrap()))
+            before: (grid.as_chunks().0.iter())
+                .map(|p| u32::from_le_bytes(*p))
                 .collect(),
         })
     }

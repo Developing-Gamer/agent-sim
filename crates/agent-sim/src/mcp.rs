@@ -505,20 +505,19 @@ fn fits(p: &Value, v: &Value) -> std::result::Result<(), String> {
             }
         ));
     }
-    if let Some(choices) = p["enum"].as_array() {
-        if !choices.contains(v) {
-            return Err(format!(
-                "must be one of {} (got {v})",
-                Value::Array(choices.clone())
-            ));
-        }
+    if let Some(choices) = p["enum"].as_array()
+        && !choices.contains(v)
+    {
+        return Err(format!(
+            "must be one of {} (got {v})",
+            Value::Array(choices.clone())
+        ));
     }
-    if let Some(f) = v.as_f64() {
-        if p["minimum"].as_f64().is_some_and(|m| f < m)
-            || p["maximum"].as_f64().is_some_and(|m| f > m)
-        {
-            return Err(format!("is out of range (got {v})"));
-        }
+    if let Some(f) = v.as_f64()
+        && (p["minimum"].as_f64().is_some_and(|m| f < m)
+            || p["maximum"].as_f64().is_some_and(|m| f > m))
+    {
+        return Err(format!("is out of range (got {v})"));
     }
     if let Some(items) = v.as_array() {
         if p["minItems"]

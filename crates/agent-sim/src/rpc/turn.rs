@@ -473,16 +473,16 @@ impl Turn<'_> {
         if self.call.flag("settle").is_some() {
             (out["settle"], after) = self.settle(&before)?;
         }
-        if self.call.flag("verify").is_some() {
-            if let Some(s) = after.or_else(|| self.look().ok()) {
-                out["evidence"] = json!({
-                    "foregroundApp": s.app,
-                    "nodeCount": s.elements.len(),
-                    "interactiveNodeCount": s.elements.len(),
-                    "digest": digest(&s.elements),
-                    "changedFromBefore": digest(&s.elements) != digest(&before),
-                });
-            }
+        if self.call.flag("verify").is_some()
+            && let Some(s) = after.or_else(|| self.look().ok())
+        {
+            out["evidence"] = json!({
+                "foregroundApp": s.app,
+                "nodeCount": s.elements.len(),
+                "interactiveNodeCount": s.elements.len(),
+                "digest": digest(&s.elements),
+                "changedFromBefore": digest(&s.elements) != digest(&before),
+            });
         }
         Ok(out)
     }
@@ -1434,23 +1434,23 @@ impl Turn<'_> {
                 ));
             }
         };
-        if let [r] = target {
-            if r.starts_with('@') {
-                let Some(frame) = &self.state.frame else {
-                    return Err(Fail::args("No snapshot in session. Run snapshot first."));
-                };
-                let e = frame.element(r, true)?;
-                let mut out = json!({ "ref": e.reference, "node": screen::node(0, e) });
-                if what == "text" {
-                    out["text"] = json!(screen::text(e));
-                }
-                if frame.stale {
-                    out["warnings"] = json!([format!(
-                        "{r} is as the last snapshot had it; the screen may differ"
-                    )]);
-                }
-                return Ok(out);
+        if let [r] = target
+            && r.starts_with('@')
+        {
+            let Some(frame) = &self.state.frame else {
+                return Err(Fail::args("No snapshot in session. Run snapshot first."));
+            };
+            let e = frame.element(r, true)?;
+            let mut out = json!({ "ref": e.reference, "node": screen::node(0, e) });
+            if what == "text" {
+                out["text"] = json!(screen::text(e));
             }
+            if frame.stale {
+                out["warnings"] = json!([format!(
+                    "{r} is as the last snapshot had it; the screen may differ"
+                )]);
+            }
+            return Ok(out);
         }
         let aim = match self.aim(target) {
             Err(f) if what == "text" && f.code == "AMBIGUOUS_MATCH" => {
