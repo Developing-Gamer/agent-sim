@@ -1275,13 +1275,21 @@ pub fn apps(dev: &Device, all: bool) -> Result<String> {
 
 pub fn install(dev: &Device, path: &Path) -> Result<String> {
     let app = crate::ipa::prepare(path)?;
-    phone::x86sim_ok(dev, &["install", &app.path.to_string_lossy()])?;
+    if phone::translates_installs() {
+        phone::x86sim_ok(dev, &["install", &app.path.to_string_lossy()])?;
+    } else {
+        crate::ipa::into_phone(dev, &app)?;
+    }
     phone::refresh_penv(dev);
     Ok(format!("installed {}", app.bundle_id))
 }
 
 pub fn uninstall(dev: &Device, bundle: &str) -> Result<String> {
-    phone::x86sim_ok(dev, &["uninstall", bundle])?;
+    if phone::translates_installs() {
+        phone::x86sim_ok(dev, &["uninstall", bundle])?;
+    } else {
+        job::uninstall(dev, bundle)?;
+    }
     Ok(format!("uninstalled {bundle}"))
 }
 
