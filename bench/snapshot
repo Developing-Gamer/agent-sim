@@ -181,6 +181,9 @@ class Phone:
         text = {"home": "Settings", "settings": "General", "table": "Row 0005", "form": "Create account", "page": "Section 1"}[screen]
         if screen == "home":
             self.ok("press", "home")
+            time.sleep(1)
+            if text not in self.ok("snapshot"):  # it went home to the page of the app it left: once more, to the first
+                self.ok("press", "home")
         elif screen == "settings":
             self.run("terminate", "com.apple.Preferences")
             self.ok("launch", "com.apple.Preferences")
