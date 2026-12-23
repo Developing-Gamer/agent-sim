@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""Time a phone's boot and the first things an agent does after it.
+
+    bench/boot [--device p] [--runs 3] [--cold] [--out result.json] [--no-apps] [VAR=value ...]
+
+Each run stops the phone, boots it as `agent-sim up` does and prints, in seconds after the start:
+
+  first frame   the first picture that is not all black (the boot logo)
+  home          the first picture that is the home screen as it looks once everything has settled (compared with a
+                picture taken at the end of the run, so it does not depend on how phone.sh decides)
+  up            `agent-sim up` returned
+  snapshot      the first `agent-sim snapshot` that lists the home screen's icons
+  tap           the screen moved after the first tap (on the Settings icon)
+
+then, for the first launch of Safari and for another one of Settings and Safari after they were stopped, in milliseconds
+from the command: the first new picture, the screen still, the app's elements in a snapshot (asked for all the time), and
+the command back.
+
+--cold empties the page cache before each boot (needs sudo without a password). VAR=value pairs go into the phone's
+environment. Everything is also written as JSON to --out.
+"""
+import argparse
+import json
+import mmap
+import os
+import platform
+import statistics
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+from PIL import Image, ImageChops
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PHONE = os.path.join(ROOT, "scripts", "phone.sh")
+GRID = (67, 146)  # one pixel in twelve each way on a 2x phone
+APPS = {"Settings": ("com.apple.Preferences", "General"), "Safari": ("com.apple.mobilesafari", "Address")}
+
+
+def differ(a, b, channel=24):
+    """share of the grid's pixels that differ by more than `channel` in some color"""
+    if a.size != b.size:
+        return 1.0
+    d = ImageChops.difference(a, b).split()
+    m = ImageChops.lighter(ImageChops.lighter(d[0], d[1]), d[2]).histogram()
+    return sum(m[channel + 1:]) / (a.size[0] * a.size[1])
+
+
+class Screen(threading.Thread):
+    """Follows the frame ring and keeps a small copy of every new picture with the time it was seen."""
+
+    def __init__(self, ring):
+        super().__init__(daemon=True)
+        self.ring, self.frames, self.on = ring, [], True
+
+    def run(self):
+        mm = ident = None
+        last = stamp = 0
+        while self.on:
+            now = time.monotonic()
+            try:
+                st = os.stat(self.ring)
+            except OSError:
+                mm = ident = None
+                time.sleep(0.01)
+                continue
+            if ident != (st.st_ino, st.st_size) and st.st_size > 4096:
+                with open(self.ring, "r+b") as f:
+                    mm = mmap.mmap(f.fileno(), 0)
+                ident, last = (st.st_ino, st.st_size), 0
+            if mm is None or mm[:4] != b"SFBR":
+                time.sleep(0.005)
+                continue
+            if now - stamp > 0.25:  # frames are wanted for three more seconds (crates/agent-sim/src/ring.rs)
+                struct.pack_into("<Q", mm, 48, time.time_ns() + 3 * 10**9)
+                stamp = now
+            seq = struct.unpack_from("<Q", mm, 32)[0]
+            if seq == last:
+                time.sleep(0.005)
+                continue
+            last = seq
+            slot, size = struct.unpack_from("<I", mm, 40)[0], struct.unpack_from("<I", mm, 12)[0]
+            _, _, w, h, stride = struct.unpack_from("<QQIII", mm, 64 + 32 * slot)
+            if not w or not h:
+                continue
+            at = 4096 + slot * size
+            im = Image.frombuffer("RGB", (w, h), mm[at:at + stride * h], "raw", "BGRX", stride, 1)
+            self.frames.append((now, im.resize(GRID, Image.NEAREST)))
+
+    def first(self, since, ok):
+        return next((t for t, im in list(self.frames) if t >= since and ok(im)), None)
+
+    def moved(self, since, timeout):
+        """when the picture first changed after `since` (None: it did not)"""
+        before = [im for t, im in list(self.frames) if t < since]
+        ref = before[-1] if before else None
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            t = self.first(since, lambda im: ref is None or differ(im, ref) > 0.02)
+            if t:
+                return t
+            time.sleep(0.02)
+        return None
+
+    def still(self, since, quiet=0.4, timeout=20):
+        """when the picture stopped changing: the time of the last change that `quiet` seconds without one followed"""
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            seen = [f for f in list(self.frames) if f[0] >= since]
+            last = since
+            for a, b in zip(seen, seen[1:]):
+                if differ(a[1], b[1]) > 0.004:
+                    last = b[0]
+            if time.monotonic() - last > quiet:
+                return last
+            time.sleep(0.05)
+        return None
+
+
+class Bench:
+    def __init__(self, device, extra):
+        home = os.path.expanduser("~")
+        uid = os.getuid()
+        self.device = device
+        self.env = dict(os.environ, XDG_RUNTIME_DIR=f"/run/user/{uid}", AGENT_SIM_DEVICE=device,
+                        DBUS_SESSION_BUS_ADDRESS=f"unix:path=/run/user/{uid}/bus", **extra)
+        cache = os.environ.get("X86SIM_CACHE", f"{os.environ.get('XDG_CACHE_HOME', home + '/.cache')}/x86sim")
+        self.ring = f"{cache}/rings/x86sim-a64-{device}-simfb.ring"
+        self.cli = next((p for p in (os.path.join(ROOT, "bin/agent-sim"), os.path.join(ROOT, "target/release/agent-sim"),
+                                     f"{home}/.local/share/agent-sim/src/bin/agent-sim") if os.path.exists(p)), None)
+        if not self.cli:
+            sys.exit("bench/boot: build the CLI first (cargo build --release)")
+
+    def run(self, *args, timeout=900):
+        return subprocess.run([self.cli, *args], env=self.env, capture_output=True, text=True, timeout=timeout)
+
+    def elements(self):
+        r = self.run("snapshot", "--json", timeout=60)
+        try:
+            d = json.loads(r.stdout)
+            return d.get("app"), " ".join(str(e.get(k)) for e in d["elements"] for k in ("label", "value", "id") if e.get(k))
+        except (ValueError, KeyError):
+            return None, ""
+
+    def seen(self, word, app=None, timeout=60):
+        """when a snapshot first lists `word`"""
+        end = time.monotonic() + timeout
+        tries = 0
+        while time.monotonic() < end:
+            tries += 1
+            a, text = self.elements()
+            if word in text and (app is None or a == app):
+                return time.monotonic(), tries
+            time.sleep(0.05)
+        return None, tries
+
+    def launch(self, screen, app, word):
+        screen.still(time.monotonic(), 1)
+        t = time.monotonic()
+        p = subprocess.Popen([self.cli, "launch", app], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        back = []
+        waiter = threading.Thread(target=lambda: back.append((p.wait(), time.monotonic())))
+        waiter.start()
+        seen, _ = self.seen(word, app)
+        waiter.join()
+        moved = screen.moved(t, 5)
+        still = screen.still(t) if moved else None
+        ms = lambda x: round((x - t) * 1000) if x else None  # noqa: E731
+        return {"first_ms": ms(moved), "still_ms": ms(still), "elements_ms": ms(seen), "returned_ms": ms(back[0][1]),
+                "ok": back[0][0] == 0}
+
+    def boot(self, cold, apps):
+        self.run("down")
+        time.sleep(1)
+        if cold:
+            os.sync()
+            subprocess.run(["sudo", "-n", "tee", "/proc/sys/vm/drop_caches"], input="3", text=True, check=True,
+                           stdout=subprocess.DEVNULL)
+            time.sleep(1)
+        screen = Screen(self.ring)
+        t0 = time.monotonic()
+        # the last boot's ring stays until phone.sh removes it
+        old = os.stat(self.ring).st_ino if os.path.exists(self.ring) else None
+        if old:
+            os.remove(self.ring)
+        screen.start()
+        up = self.run("up")
+        res = {"up_s": time.monotonic() - t0, "ok": up.returncode == 0, "log": (up.stdout + up.stderr).strip()}
+        if up.returncode:
+            screen.on = False
+            return res
+        shot, tries = self.seen("Settings")
+        res["snapshot_s"], res["snapshot_tries"] = shot and shot - t0, tries
+        t = time.monotonic()
+        tap = self.run("tap", "Settings")
+        moved = screen.moved(t, 15)
+        res["tap_s"], res["tap_ms"] = moved and moved - t0, moved and round((moved - t) * 1000)
+        res["tap_ok"] = tap.returncode == 0
+        opened, _ = self.seen("General", APPS["Settings"][0])
+        res["tap_opened_ms"] = opened and round((opened - t) * 1000)
+        if apps:
+            self.run("press", "home")
+            screen.still(time.monotonic(), 0.5)
+            res["Safari"] = self.launch(screen, *APPS["Safari"])
+            for name, (app, word) in APPS.items():
+                self.run("terminate", app)
+                time.sleep(2)
+                res[name + " again"] = self.launch(screen, app, word)
+        self.run("press", "home")
+        time.sleep(3)
+        final = screen.frames[-1][1]
+        # the clock in the status bar moves on: not compared
+        body = lambda im: im.crop((0, GRID[1] // 14, *GRID))  # noqa: E731
+        black = Image.new("RGB", GRID)
+        first = screen.first(t0, lambda im: differ(im, black) > 0.001)
+        home = screen.first(t0, lambda im: differ(body(im), body(final)) < 0.02)
+        res["first_frame_s"], res["home_s"] = first and first - t0, home and home - t0
+        screen.on = False
+        return {k: round(v, 2) if isinstance(v, float) else v for k, v in res.items()}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--device", default="p")
+    ap.add_argument("--runs", type=int, default=3)
+    ap.add_argument("--cold", action="store_true")
+    ap.add_argument("--no-apps", action="store_true", help="only the boot, the first snapshot and the first tap")
+    ap.add_argument("--out")
+    ap.add_argument("env", nargs="*", help="VAR=value for the phone's environment")
+    a = ap.parse_args()
+    extra = dict(kv.split("=", 1) for kv in a.env)
+    b = Bench(a.device, extra)
+    cpu = next((l.split(":", 1)[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")), "?")
+    out = {"cpu": cpu, "cpus": os.cpu_count(), "kernel": platform.release(), "cold": a.cold, "env": extra, "runs": []}
+    print(f"{cpu} ({os.cpu_count()} CPUs), Linux {platform.release()}, {'cold' if a.cold else 'warm'} page cache {extra or ''}",
+          flush=True)
+    for i in range(a.runs):
+        r = b.boot(a.cold, not a.no_apps)
+        out["runs"].append(r)
+        s = lambda k: f"{r[k]:.1f}" if r.get(k) else "-"  # noqa: E731
+        print(f"  {i + 1}: first frame {s('first_frame_s')}  home {s('home_s')}  up {s('up_s')}  snapshot {s('snapshot_s')}"
+              f"  tap {s('tap_s')} s" + ("" if r["ok"] else "  FAILED: " + r["log"][-200:]), flush=True)
+        for k, v in r.items():
+            if isinstance(v, dict):
+                print(f"       {k:<15} first picture {v['first_ms']} ms, still {v['still_ms']}, elements {v['elements_ms']},"
+                      f" command {v['returned_ms']}", flush=True)
+    good = [r for r in out["runs"] if r["ok"]]
+    if len(good) > 1:
+        med = lambda k: statistics.median([r[k] for r in good if r.get(k)] or [0])  # noqa: E731
+        print(f"  median: first frame {med('first_frame_s'):.1f}  home {med('home_s'):.1f}  up {med('up_s'):.1f}"
+              f"  snapshot {med('snapshot_s'):.1f}  tap {med('tap_s'):.1f} s")
+    if a.out:
+        with open(a.out, "w") as f:
+            json.dump(out, f, indent=1)
+    sys.exit(0 if len(good) == a.runs else 1)
+
+
+if __name__ == "__main__":
+    main()
