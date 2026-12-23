@@ -259,18 +259,18 @@ runtime_root() {
 	return 1
 }
 
-# Apps and ExtensionKit extensions translate their own code as they run, without x86Sim's pre-translated image, in a full code
-# cache of their own. x86Sim gives each process one code cache of at most 2000 MB and puts the image (up to about
-# 1736 MB) in it, leaving about 260 MB for what the process translates itself. With app accessibility on, which
-# snapshot needs, apps ran past that (SpringBoard, Safari, Maps, Photos, Files, the photo picker): dynarmic stopped them
-# ("shared code cache full"), and SpringBoard restarted over and over. Daemons, most of a phone's memory, keep the
-# image. Programs are named by executable, from the runtime's and the installed apps' bundles; AGENT_SIM_JIT_LIVE=0
-# keeps the image for every program.
-# x86Sim 0.8.0 reworked the code cache's overflow handling: on 0.8.1 the same apps launch and snapshot with
-# AGENT_SIM_JIT_LIVE=0 and no "cache full" in the log. The setting stays on by default because every benchmark in
-# docs/BENCHMARKS.md ran with it, and it is needed on 0.7.x.
+# On x86Sim before 0.8, apps and ExtensionKit extensions translate their own code as they run, without x86Sim's
+# pre-translated image, in a full code cache of their own. x86Sim gives each process one code cache of at most 2000 MB
+# and puts the image (up to about 1736 MB) in it, leaving about 260 MB for what the process translates itself. With app
+# accessibility on, which snapshot needs, apps ran past that (SpringBoard, Safari, Maps, Photos, Files, the photo
+# picker): dynarmic stopped them ("shared code cache full"), and SpringBoard restarted over and over. Since 0.8.0 such
+# an app goes on in a second code cache of 2016 MB, so every program uses the image and shares its memory.
+# AGENT_SIM_JIT_LIVE=1 or =0 sets it for any release. Programs are named by executable, from the runtime's and the
+# installed apps' bundles.
 live_room_lines() {
-	[ "${AGENT_SIM_JIT_LIVE:-1}" = 1 ] || return 0
+	local live=0
+	[[ $X86SIM_VERSION != 0.[0-7].* ]] || live=1
+	[ "${AGENT_SIM_JIT_LIVE:-$live}" = 1 ] || return 0
 	local rr
 	rr=$(runtime_root) || rr=
 	python3 -I - "$rr" "$DIR/data/Containers/Bundle/Application" <<'PY' >>"$PENV" || true
