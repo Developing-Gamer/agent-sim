@@ -6,6 +6,7 @@
 use crate::device::Device;
 use crate::hook::Answers;
 use crate::phone;
+use crate::ring::Ring;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -91,6 +92,18 @@ pub struct Snapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orientation: Option<String>,
     pub elements: Vec<Element>,
+    /// whom it was read from (None when one of them does not count, or did not answer)
+    #[serde(skip)]
+    pub seen: Option<Seen>,
+}
+
+/// The processes a snapshot was read from, by their Darling pids, each with the count its answer holds up to (see
+/// `Answers::count`).
+#[derive(Debug, Clone)]
+pub struct Seen {
+    springboard: (u32, u32),
+    /// the app in front, what it hosts and its web pages
+    apps: Vec<(u32, u32)>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -220,6 +233,8 @@ struct Readers<'a> {
     /// (Linux pid, Darling pid) of the processes seen so far
     known: Vec<(u32, u32)>,
     asked: HashSet<u32>,
+    /// the count each answer holds up to
+    seen: Vec<(u32, u32)>,
 }
 
 impl Readers<'_> {
@@ -262,7 +277,7 @@ impl Readers<'_> {
         self.ask_for(inner, what)
     }
 
-    fn answer(&self, inner: u32, name: &str, timeout: Duration) -> Result<RawDump> {
+    fn answer(&mut self, inner: u32, name: &str, timeout: Duration) -> Result<RawDump> {
         let start = Instant::now();
         let second = Duration::from_secs(1);
         let text = loop {
@@ -280,7 +295,10 @@ impl Readers<'_> {
                 text => break text?,
             }
         };
-        serde_json::from_str(&text).with_context(|| format!("reading {name}"))
+        let d: RawDump = serde_json::from_str(&text).with_context(|| format!("reading {name}"))?;
+        self.seen.retain(|p| p.0 != inner);
+        self.seen.push((inner, d.count));
+        Ok(d)
     }
 
     /// The elements of the process, asking it first unless it was asked already; None when it is gone.
@@ -697,6 +715,7 @@ fn take(dev: &Device, no_occlusion: bool, last: bool) -> Result<Option<Snapshot>
         no_occlusion,
         known: found,
         asked: HashSet::new(),
+        seen: Vec::new(),
     };
     for name in ["front.json", SPRINGBOARD] {
         let _ = std::fs::remove_file(dir.join(name));
@@ -911,6 +930,13 @@ fn take(dev: &Device, no_occlusion: bool, last: bool) -> Result<Option<Snapshot>
                 .then(|| front.hosted_scene.clone())
                 .flatten()
         });
+    let all_told = !app_not_answering
+        && !modal_not_answering
+        && readers.seen.iter().all(|&(_, count)| count > 0);
+    let seen = all_told.then(|| Seen {
+        springboard: (sb.1, springboard.count),
+        apps: readers.seen.into_iter().filter(|p| p.0 != sb.1).collect(),
+    });
     let snap = Snapshot {
         app: front.bundle.filter(|_| {
             app.is_some() || app_not_answering || modal.is_some() || modal_not_answering
@@ -923,12 +949,117 @@ fn take(dev: &Device, no_occlusion: bool, last: bool) -> Result<Option<Snapshot>
         app_not_answering,
         orientation: Some(orient),
         elements,
+        seen,
     };
     std::fs::write(
         phone::state_dir(dev)?.join("snapshot.json"),
         serde_json::to_vec(&snap)?,
     )?;
     Ok(Some(snap))
+}
+
+/// Reads the screen again and again for somebody who waits for something on it, and leaves the phone alone in between
+/// while nothing happens there.
+pub struct Watch<'a> {
+    dev: &'a Device,
+    answers: Answers,
+    ring: Ring,
+    seen: Option<Seen>,
+    /// what the last look listed, when it began, how long it took and what had been drawn by then
+    listed: String,
+    began: Instant,
+    took: Duration,
+    drawn: (u64, bool),
+    /// how many looks in a row listed nothing new
+    vain: u32,
+}
+
+impl<'a> Watch<'a> {
+    pub fn new(dev: &'a Device) -> Result<Self> {
+        Ok(Self {
+            dev,
+            answers: Answers::open(dev)?,
+            ring: Ring::new(&dev.ring_path()?),
+            seen: None,
+            listed: String::new(),
+            began: Instant::now(),
+            took: Duration::ZERO,
+            drawn: (0, true),
+            vain: 0,
+        })
+    }
+
+    pub fn look(&mut self) -> Result<Snapshot> {
+        self.began = Instant::now();
+        self.drawn = self.ring.drawn();
+        self.seen = None;
+        let s = snapshot(self.dev)?;
+        self.took = self.began.elapsed();
+        self.seen.clone_from(&s.seen);
+        let now = format(&s);
+        self.vain = if now == self.listed { self.vain + 1 } else { 0 };
+        self.listed = now;
+        Ok(s)
+    }
+
+    /// Sleeps until the screen may list something else than at the last look, or until `timeout` passes.
+    pub fn sleep(&mut self, timeout: Duration) {
+        let end = Instant::now() + timeout;
+        let Some(seen) = self.seen.clone() else {
+            // an older hook, or an app that does not answer yet
+            std::thread::sleep(timeout.min(Duration::from_millis(400)));
+            return;
+        };
+        // SpringBoard always does something (a clock of its own): that counts only while it is the screen
+        let mut who = if seen.apps.is_empty() {
+            vec![seen.springboard]
+        } else {
+            seen.apps
+        };
+        let mut did: Option<Instant> = None;
+        loop {
+            let drew = self.drew();
+            let due = self.began + pause(self.took, self.vain, did.is_some(), drew);
+            let left = due.min(end).saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            // what an app did is drawn a moment after it; what others draw is noticed a little later
+            let soon = did.is_some_and(|t| t.elapsed() < Duration::from_millis(250));
+            let nap = match (drew, soon) {
+                (true, _) => left,
+                (false, true) => Duration::from_millis(25),
+                (false, false) => Duration::from_millis(250),
+            };
+            if self.answers.changed(&who, left.min(nap)) {
+                did = Some(Instant::now());
+                for (pid, n) in &mut who {
+                    *n = self.answers.count(*pid).unwrap_or(0);
+                }
+            }
+        }
+    }
+
+    /// Whether something was drawn since the last look began.
+    fn drew(&mut self) -> bool {
+        let now = self.ring.drawn();
+        now.1 || now != self.drawn
+    }
+}
+
+/// How long after the beginning of one look the next one is due, when the last `vain` ones listed nothing new: at once
+/// when an app did something, but a look keeps that app from its work as long as it `took`, so not all the time. After
+/// a look in vain it also has to have drawn something: most apps do something now and then that shows nowhere. What was
+/// drawn while no app did anything (a spinner, or something of SpringBoard's) is looked at up to once a second, and a
+/// phone where nothing happens every five: it could be hung, or an app may tell something new without showing it.
+fn pause(took: Duration, vain: u32, did: bool, drew: bool) -> Duration {
+    let ms = |first: u64, most: u64| Duration::from_millis((first << vain.min(10)).min(most));
+    match (did, drew) {
+        (true, _) if vain == 0 => (took * 3).min(ms(400, 400)),
+        (true, true) => ms(50, 400).max(took.min(ms(400, 400))),
+        (false, true) => ms(250, 1000),
+        (_, false) => ms(500, 5000),
+    }
 }
 
 /// The elements of the last snapshot (what `@eN` refers to).
@@ -1084,6 +1215,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_wait_looks_when_something_happened() {
+        let took = Duration::from_millis(20);
+        let ms = |vain, did, drew| pause(took, vain, did, drew).as_millis();
+        // the app did something: at once, unless the last look has only just been
+        assert_eq!(ms(0, true, false), 60);
+        // it keeps drawing and lists nothing new: less and less often
+        assert_eq!(
+            [1, 2, 3, 9].map(|v| ms(v, true, true)),
+            [100, 200, 400, 400]
+        );
+        // only something else draws (a spinner)
+        assert_eq!(
+            [0, 1, 2, 9].map(|v| ms(v, false, true)),
+            [250, 500, 1000, 1000]
+        );
+        // nothing is drawn, whatever the app does
+        for did in [false, true] {
+            assert_eq!(
+                [1, 2, 3, 4, 50].map(|v| ms(v, did, false)),
+                [1000, 2000, 4000, 5000, 5000]
+            );
+        }
+        // a slow phone is not asked all the time, and not left waiting either
+        assert_eq!(pause(took * 100, 0, true, true).as_millis(), 400);
+    }
+
+    #[test]
     fn roles_follow_traits() {
         let t = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(role(&t(&["button", "static-text"])), "button");
@@ -1133,6 +1291,7 @@ mod tests {
             modal_not_answering: false,
             app_not_answering: false,
             orientation: None,
+            seen: None,
             elements: vec![
                 el("e1", "heading", "Sign in"),
                 el("e2", "button", "Sign in"),
@@ -1166,6 +1325,7 @@ mod tests {
             modal_not_answering: false,
             app_not_answering: false,
             orientation: None,
+            seen: None,
             elements: vec![
                 el("e1", "button", "Search"),
                 el("e2", "textfield", "Search settings"),
@@ -1190,6 +1350,7 @@ mod tests {
             modal_not_answering: false,
             app_not_answering: false,
             orientation: None,
+            seen: None,
             elements: vec![Element {
                 reference: "e1".into(),
                 role: "element".into(),
@@ -1220,6 +1381,7 @@ mod tests {
             modal_not_answering: false,
             app_not_answering: false,
             orientation: None,
+            seen: None,
             elements: vec![],
         };
         assert_eq!(
@@ -1235,6 +1397,7 @@ mod tests {
             modal_not_answering: true,
             app_not_answering: false,
             orientation: None,
+            seen: None,
             elements: vec![],
         };
         assert!(format(&busy).contains("modal PhotosPicker not answering yet"));
@@ -1252,6 +1415,7 @@ mod tests {
             modal_not_answering: false,
             app_not_answering: false,
             orientation: None,
+            seen: None,
             elements: vec![],
         };
         assert_eq!(format(&s), "lock screen\n");

@@ -464,17 +464,18 @@ fn point_role(
         words => {
             // the screen may still be changing (an app opening, a page sliding in): look again for a moment
             let text = words.join(" ");
-            let start = Instant::now();
+            let end = Instant::now() + Duration::from_secs(3);
+            let mut watch = ax::Watch::new(dev)?;
             loop {
-                let s = ax::snapshot(dev)?;
+                let s = watch.look()?;
                 if let Some(e) = ax::find(&s, &text) {
                     let (x, y) = e.tap_point();
                     return Ok((x, y, describe(e), e.role.clone(), s.orientation));
                 }
-                if start.elapsed() > Duration::from_secs(3) {
+                if Instant::now() >= end {
                     bail!("nothing on screen matches \"{text}\"");
                 }
-                std::thread::sleep(Duration::from_millis(400));
+                watch.sleep(end.saturating_duration_since(Instant::now()));
             }
         }
     }
@@ -872,17 +873,18 @@ fn last_alone(text: &str) -> (&str, &str) {
 /// fills from, a web field read without its role). The screen may still be changing: look again for a moment.
 fn field_named(dev: &Device, text: &str) -> Result<(f64, f64, String, String, Option<String>)> {
     last::settle(dev);
-    let start = Instant::now();
+    let end = Instant::now() + Duration::from_secs(3);
+    let mut watch = ax::Watch::new(dev)?;
     loop {
-        let s = ax::snapshot(dev)?;
+        let s = watch.look()?;
         if let Some(e) = ax::find_field(&s, text).or_else(|| ax::find(&s, text)) {
             let (x, y) = e.tap_point();
             return Ok((x, y, describe(e), e.role.clone(), s.orientation));
         }
-        if start.elapsed() > Duration::from_secs(3) {
+        if Instant::now() >= end {
             bail!("nothing on screen matches \"{text}\"");
         }
-        std::thread::sleep(Duration::from_millis(400));
+        watch.sleep(end.saturating_duration_since(Instant::now()));
     }
 }
 
@@ -1272,10 +1274,11 @@ pub fn uninstall(dev: &Device, bundle: &str) -> Result<String> {
 /// Waits until an element whose label, value or id contains `text` is on screen (or, with `gone`, is not).
 pub fn wait(dev: &Device, text: &str, timeout: Duration, gone: bool) -> Result<String> {
     let start = Instant::now();
+    let mut watch = ax::Watch::new(dev)?;
     loop {
         // a phone that is up but busy (SpringBoard still starting, or slow to answer) is asked again until the timeout;
         // one that is not running fails at once
-        let s = match ax::snapshot(dev) {
+        let s = match watch.look() {
             Ok(s) => s,
             Err(_) if phone::is_running(dev) && start.elapsed() <= timeout => {
                 std::thread::sleep(Duration::from_millis(500));
@@ -1300,7 +1303,7 @@ pub fn wait(dev: &Device, text: &str, timeout: Duration, gone: bool) -> Result<S
                 timeout.as_secs_f64()
             );
         }
-        std::thread::sleep(Duration::from_millis(400));
+        watch.sleep(timeout.saturating_sub(start.elapsed()));
     }
 }
 

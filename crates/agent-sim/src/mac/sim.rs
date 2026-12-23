@@ -243,6 +243,7 @@ fn parse_snapshot(json: &str) -> Result<Snapshot> {
         app_not_answering: false,
         orientation: None,
         elements,
+        seen: None,
     })
 }
 
