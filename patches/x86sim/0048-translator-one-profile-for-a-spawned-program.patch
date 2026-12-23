@@ -1,0 +1,28 @@
+A spawned program keeps one profile
+
+A program that ends writes down which code it ran, for the next update of the pre-translated image. The file goes by the
+program's name, and `x86sim spawn` runs a copy with a new name each time (x86sim-spawn-1a2b3c4d-defaults). So every run
+left a file of up to 65 KB that no later run used. Nothing removed them, each update of the image read them all, and each
+counted as one more program that needs that code. agent-sim runs `defaults` that way after every test run.
+
+The profile goes by the program's own name now. scripts/setup-vm.sh removes the files that are there.
+
+New here: x86Sim 0.19.1 leaves these files, too. The generated code does not change.
+
+diff --git a/linux/arm64jit/jitcache.cpp b/linux/arm64jit/jitcache.cpp
+index f1cd23e..41174b4 100644
+--- a/linux/arm64jit/jitcache.cpp
++++ b/linux/arm64jit/jitcache.cpp
+@@ -319,7 +319,11 @@ void jitcache_prepare(const std::string &cache_path, const std::string &exe) {
+     snprintf(bh, sizeof bh, "%016llx", (unsigned long long)g_build);
+     g_key = std::string(hex) + "-" + bh;
+     const char *b = strrchr(exe.c_str(), '/');
+-    g_path = g_dir + "/" + g_key + "." + (b ? b + 1 : exe.c_str()) + ".bin";
++    // agent-sim: `x86sim spawn` runs a copy named x86sim-spawn-<8 hex digits>-<name>. Its profile is <name>'s: under the
++    // copy's name every run left a file (up to 65 KB for `defaults`) that nothing removed and every image update read.
++    std::string name = b ? b + 1 : exe;
++    if (name.size() > 22 && name.compare(0, 13, "x86sim-spawn-") == 0 && name[21] == '-') name.erase(0, 22);
++    g_path = g_dir + "/" + g_key + "." + name + ".bin";
+     g_aot_path = g_dir + "/" + g_key + ".aot";
+     g_aot_eligible = aot_eligible(exe);
+     if (getenv("X86SIM_A64_STATS"))

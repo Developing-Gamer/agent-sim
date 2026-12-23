@@ -379,6 +379,7 @@ PY
 pretranslate() {
 	local jc=$CACHE/jc-$RUNTIME_BUILD sizes=$HERE/image-sizes-$RUNTIME_BUILD.txt before args=()
 	rm -f "$jc/aot/measure.json" # of a setup that was stopped
+	find "$jc" -maxdepth 1 -name '*.x86sim-spawn-*' -delete 2>/dev/null || true # left by spawned programs before patches/x86sim/0048
 	aot_status
 	! pretranslated || return 0
 	log "Pre-translating the runtime's code, so the phone does not translate it as it runs"
