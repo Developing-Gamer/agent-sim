@@ -93,12 +93,18 @@ impl Settle {
         react: Duration::from_millis(1200),
         ..Self::ACTION
     };
-    /// After an app was started (its launch animation is mostly over by then) or a URL opened (a page loads).
+    /// Once an app that ran already is in front again and answers. When the screen has not moved by then, it showed that
+    /// app before.
+    pub const RETURN: Self = Self {
+        react: Duration::from_millis(400),
+        ..Self::ACTION
+    };
+    /// Once an app that was started, or given a URL, is in front and answers. Apps fill their first page bit by bit, so
+    /// it takes a longer rest to call it done.
     pub const LOAD: Self = Self {
-        react: Duration::from_millis(1000),
         quiet: Duration::from_millis(400),
-        min: Duration::ZERO,
         cap: Duration::from_secs(6),
+        ..Self::RETURN
     };
 }
 

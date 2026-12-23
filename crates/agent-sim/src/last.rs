@@ -31,16 +31,25 @@ pub enum Kind {
     Button,
     /// An app started, or a URL opened
     Load,
+    /// An app that runs already brought to the front
+    Return,
 }
 
 impl Kind {
-    const ALL: [Self; 4] = [Self::Touch, Self::Typing, Self::Button, Self::Load];
+    const ALL: [Self; 5] = [
+        Self::Touch,
+        Self::Typing,
+        Self::Button,
+        Self::Load,
+        Self::Return,
+    ];
 
     fn settle(self) -> Settle {
         match self {
             Self::Touch | Self::Typing => Settle::ACTION,
             Self::Button => Settle::BUTTON,
             Self::Load => Settle::LOAD,
+            Self::Return => Settle::RETURN,
         }
     }
 }
@@ -75,6 +84,13 @@ impl Action<'_> {
             std::fs::write(&new, last.to_bytes())?;
             Ok(std::fs::rename(new, f)?)
         });
+    }
+
+    /// The same, and waits here and now for what the phone does: for a command that is only done once that is over.
+    pub fn settle(self, kind: Kind) -> Option<Settled> {
+        let dev = self.dev;
+        self.done(kind);
+        settle(dev)
     }
 }
 

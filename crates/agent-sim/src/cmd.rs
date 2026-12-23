@@ -5,7 +5,7 @@ use crate::device::Device;
 use crate::hook::Answers;
 use crate::input::{BUTTONS, Hid};
 use crate::job;
-use crate::last::{self, Kind};
+use crate::last::{self, Action, Kind};
 use crate::mp4::Mp4;
 use crate::phone::{self, Screen};
 use crate::ring::Ring;
@@ -1037,31 +1037,223 @@ pub fn key(dev: &Device, name: &str, action: KeyAction) -> Result<String> {
     Ok(done)
 }
 
-fn launch_args(
+/// The request that starts `bundle` with `app_args` and with `env` (KEY=VALUE each) in its environment.
+fn launch_request(
+    dev: &Device,
     bundle: &str,
     logs: bool,
     env: &[String],
     app_args: &[String],
-) -> Result<Vec<String>> {
-    let mut out = vec!["launch".to_string()];
-    if logs {
-        out.push("--oslog".into());
+) -> Result<serde_json::Value> {
+    let mut vars = serde_json::Map::new();
+    // as simctl: SIMCTL_CHILD_X=v in the caller's environment is X=v in the app's
+    for (k, v) in std::env::vars() {
+        if let Some(k) = k.strip_prefix("SIMCTL_CHILD_") {
+            vars.insert(k.into(), v.into());
+        }
     }
     for entry in env {
-        let Some((key, _)) = entry.split_once('=') else {
+        let Some((key, value)) = entry.split_once('=') else {
             bail!("--env expects KEY=VALUE, got {entry:?}");
         };
         if key.is_empty() {
             bail!("--env expects a non-empty key, got {entry:?}");
         }
-        out.push("--env".into());
-        out.push(entry.clone());
+        vars.insert(key.into(), value.into());
     }
-    out.push(bundle.to_string());
-    out.extend(app_args.iter().cloned());
-    Ok(out)
+    if logs {
+        // x86Sim's os_log formatter writes to oslog.<executable>.<pid>.log there; the app sees the machine's files
+        // under /Volumes/SystemRoot
+        let dir = phone::data_dir(dev).join("var/log");
+        vars.insert("X86SIM_OSLOG".into(), "all".into());
+        vars.insert(
+            "X86SIM_OSLOG_DIR".into(),
+            format!("/Volumes/SystemRoot{}", dir.display()).into(),
+        );
+    }
+    Ok(json!({"bundle": bundle, "args": app_args, "env": vars}))
 }
 
+/// Asks the phone to start `bundle` (to bring it to the front when it runs) and returns its process, as
+/// phone::app_process gives it; None when the process has ended already.
+fn start_app(
+    dev: &Device,
+    bundle: &str,
+    request: &serde_json::Value,
+) -> Result<Option<(u32, u32)>> {
+    let answer =
+        job::ask_within(dev, "launch", request.clone(), Duration::from_secs(50)).map_err(|e| {
+            if format!("{e:#}").contains("returned nil for") {
+                anyhow::anyhow!("{bundle} is not installed (`agent-sim apps --all` lists what is)")
+            } else {
+                e
+            }
+        })?;
+    if let Some(inner) = answer["pid"].as_u64().filter(|p| *p > 0) {
+        record_launched_pid(dev, bundle, inner as u32);
+        let mut all = phone::app_processes(dev, bundle).into_iter();
+        return Ok(all.find(|p| u64::from(p.1) == inner));
+    }
+    // the phone opened the app without naming its process
+    let Some(app) = process_coming(dev, bundle) else {
+        bail!("{bundle} did not start (is it installed? `agent-sim apps`)");
+    };
+    record_launched_pid(dev, bundle, app.1);
+    Ok(Some(app))
+}
+
+/// The process of an app that was asked for, which the phone may still be starting; None when there is none after 5 s.
+fn process_coming(dev: &Device, bundle: &str) -> Option<(u32, u32)> {
+    let start = Instant::now();
+    loop {
+        let app = phone::app_process(dev, bundle);
+        if app.is_some() || start.elapsed() > Duration::from_secs(5) {
+            return app;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// What SpringBoard says is in front; None on the lock screen.
+fn front(dev: &Device) -> Result<Option<serde_json::Value>> {
+    springboard(dev, "front")?;
+    let file = phone::data_dir(dev).join("tmp/agent-sim/front.json");
+    let front: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file)?)?;
+    Ok((front["locked"].as_bool() != Some(true)).then_some(front))
+}
+
+/// Whether what `front` gave names the app with this process (with an alert or another app's sheet over it or not).
+fn shows(front: &serde_json::Value, (_, inner): (u32, u32)) -> bool {
+    front["pid"].as_u64() == Some(inner.into())
+}
+
+fn in_front(dev: &Device, app: (u32, u32)) -> Result<bool> {
+    Ok(front(dev)?.is_some_and(|f| shows(&f, app)))
+}
+
+/// Whether an app answers agent-sim's hook within `timeout`: it does so on its main thread, once it has started. False
+/// as soon as it ends.
+fn responds(dev: &Device, (linux, inner): (u32, u32), timeout: Duration) -> Result<bool> {
+    let answers = Answers::open(dev)?;
+    let dir = answers.dir();
+    let [request, answer] = ["cmd", "answer"].map(|f| dir.join(format!("{f}-{inner}.txt")));
+    let _ = std::fs::remove_file(&answer);
+    std::fs::write(&request, "ping")?;
+    let start = Instant::now();
+    let mut asked = false;
+    while !answer.exists() {
+        if start.elapsed() > timeout || !phone::runs(linux) {
+            let _ = std::fs::remove_file(&request);
+            return Ok(false);
+        }
+        // one that is still loading cannot be asked yet
+        asked = asked || phone::ask_hook(dir, linux, inner).is_ok();
+        std::thread::sleep(phone::poll_pause(start.elapsed()));
+    }
+    Ok(true)
+}
+
+/// What became of an app that was asked to the front.
+#[derive(Debug, PartialEq, Eq)]
+enum Start {
+    /// It is in front, answers, and the screen has settled
+    Up,
+    /// It runs, but this was not so in time
+    Slow(&'static str),
+    /// It came up and went away again: the phone was still on its way home, or to the lock screen, when asked for it
+    Left,
+    /// Its process ended
+    Ended,
+}
+
+/// How long an app gets to start before a command goes on without it, how long from then on to be in front, and how
+/// long to show something that can be read (a game or a video never does).
+const LAUNCH_WAIT: Duration = Duration::from_secs(20);
+const FRONT_WAIT: Duration = Duration::from_secs(5);
+const READ_WAIT: Duration = Duration::from_secs(5);
+
+/// Waits until an app that was started, or given a URL, is up. `opening` is that action, begun right before, and
+/// `ran` whether the app ran already.
+fn come_up(dev: &Device, app: (u32, u32), ran: bool, opening: Action) -> Result<Start> {
+    // SpringBoard shows an app before the app has started: it is up once its main thread takes requests
+    if !responds(dev, app, LAUNCH_WAIT)? && phone::runs(app.0) {
+        return Ok(Start::Slow("it does not answer yet"));
+    }
+    let answered = Instant::now();
+    loop {
+        if !phone::runs(app.0) {
+            return Ok(Start::Ended);
+        }
+        let front = front(dev)?;
+        if front.as_ref().is_some_and(|f| shows(f, app)) {
+            break;
+        }
+        if answered.elapsed() > FRONT_WAIT {
+            return Ok(Start::Slow(match front {
+                Some(_) => "it is not in front",
+                None => "the phone is locked",
+            }));
+        }
+        // not in a hurry: SpringBoard answers on the thread that brings the app up
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let page = match ran {
+        true => Some(opening),
+        // an app that starts takes requests, and its empty window is still, before its first page is there
+        false => until_read(dev, READ_WAIT, |s| {
+            shows_something(s) || !phone::runs(app.0)
+        })?,
+    };
+    let read = page.is_some();
+    let kind = if ran { Kind::Return } else { Kind::Load };
+    let settled = page.and_then(|p| p.settle(kind));
+    if !phone::runs(app.0) {
+        return Ok(Start::Ended);
+    }
+    Ok(match front(dev)? {
+        Some(f) if shows(&f, app) => match settled {
+            _ if !read => Start::Slow("nothing on its screen can be read so far: see a screenshot"),
+            Some(s) if s.seen && !s.quiet => Start::Slow("the screen is still changing"),
+            _ => Start::Up,
+        },
+        // it may have opened that one itself
+        Some(f) if f["pid"].as_u64() > Some(0) => Start::Slow("another app is in front now"),
+        _ => Start::Left,
+    })
+}
+
+/// Whether anything of an app, of a sheet or of an alert over it can be read (the status bar is not enough).
+fn shows_something(s: &ax::Snapshot) -> bool {
+    let theirs = |e: &ax::Element| e.owner != "SpringBoard" || e.role == "button";
+    s.modal.is_some() || s.elements.iter().any(theirs)
+}
+
+/// Reads the screen until it is as `shows` wants it, for up to `timeout`. The action it returns begins right before the
+/// look that found it so: what came is still being drawn, and settles with it.
+fn until_read(
+    dev: &Device,
+    timeout: Duration,
+    shows: impl Fn(&ax::Snapshot) -> bool,
+) -> Result<Option<Action<'_>>> {
+    let end = Instant::now() + timeout;
+    let mut watch = ax::Watch::new(dev)?;
+    loop {
+        let coming = last::begin(dev);
+        match watch.look() {
+            Ok(s) if shows(&s) => return Ok(Some(coming)),
+            Err(e) if !phone::is_running(dev) => return Err(e),
+            // not there yet, or a phone too busy to answer
+            _ => {}
+        }
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(None);
+        }
+        watch.sleep(left);
+    }
+}
+
+/// Starts `bundle`, or brings it to the front when it runs, and waits until it is up.
 pub fn launch(
     dev: &Device,
     bundle: &str,
@@ -1069,48 +1261,43 @@ pub fn launch(
     env: &[String],
     app_args: &[String],
 ) -> Result<String> {
-    let owned = launch_args(bundle, logs, env, app_args)?;
-    let args: Vec<&str> = owned.iter().map(String::as_str).collect();
-    // os_log capture starts with the process, so a running app is stopped first: here, where the exit is awaited and
-    // the settle time below applies, rather than by x86Sim's own stop-and-start inside one command (issue #6)
-    if logs && phone::x86sim_run(dev, &["pidof", bundle])?.status.success() {
+    let request = launch_request(dev, bundle, logs, env, app_args)?;
+    // a phone still on its way home, or to another app, goes there, and not to the app asked for meanwhile
+    last::settle(dev);
+    let mut ran = phone::app_process(dev, bundle);
+    // os_log capture starts with the process, so a running app is stopped first
+    if logs && ran.is_some() {
         terminate(dev, bundle)?;
+        ran = None;
     }
-    settle_after_terminate(dev, bundle);
-    let action = last::begin(dev);
-    // an app started right after it was stopped sometimes dies during startup: start it again once
+    let mut end = Start::Ended;
     for attempt in 0..2 {
-        if attempt == 1 {
-            std::thread::sleep(RELAUNCH_SETTLE);
+        if attempt > 0 && end == Start::Ended {
+            std::thread::sleep(RELAUNCH_PAUSE);
         }
-        let out = phone::x86sim_ok(dev, &args).map_err(|e| {
-            if format!("{e:#}").contains("returned nil for") {
-                anyhow::anyhow!("{bundle} is not installed (`agent-sim apps --all` lists what is)")
-            } else {
-                e
-            }
-        })?;
-        let pid = out.split_whitespace().last().unwrap_or("?").to_string();
-        if pid == "-1" {
-            bail!("{bundle} did not start (is it installed? `agent-sim apps`)");
-        }
-        if let Ok(p) = pid.parse::<u32>() {
-            record_launched_pid(dev, bundle, p);
-        }
-        std::thread::sleep(Duration::from_millis(1500));
-        let alive = phone::x86sim_run(dev, &["pidof", bundle])?.status.success();
-        if alive || attempt == 1 {
-            action.done(Kind::Load);
-            return Ok(format!("launched {bundle} (pid {pid})"));
+        let opening = last::begin(dev);
+        let Some(app) = start_app(dev, bundle, &request)? else {
+            continue;
+        };
+        let started = format!("launched {bundle} (pid {})", app.1);
+        end = come_up(dev, app, ran == Some(app), opening)?;
+        match end {
+            Start::Up => return Ok(started),
+            Start::Slow(why) => return Ok(format!("{started}; {why}")),
+            Start::Left | Start::Ended => {}
         }
     }
-    unreachable!()
+    if end == Start::Left {
+        bail!("{bundle} started and went to the background at once, twice");
+    }
+    bail!(
+        "{bundle} started and ended at once, twice (`agent-sim logs {bundle}` shows its last run)"
+    )
 }
 
-/// How long after an app was stopped before it is started again. RunningBoard and FrontBoard are still tearing the
-/// old process down, and a launch inside that window dies during startup, and after a few in a row can leave
-/// SpringBoard unresponsive (issue #6).
-const RELAUNCH_SETTLE: Duration = Duration::from_millis(1500);
+/// How long the phone gets after an app ended during its start, before the app is started once more: one started
+/// while the phone was still clearing away the process before it died like that (issue #6).
+const RELAUNCH_PAUSE: Duration = Duration::from_millis(1500);
 
 pub fn safe_bundle_key(bundle: &str) -> String {
     bundle
@@ -1123,11 +1310,6 @@ pub fn safe_bundle_key(bundle: &str) -> String {
             }
         })
         .collect()
-}
-
-/// The file whose modification time says when `terminate` last finished with `bundle`.
-fn terminated_marker(dev: &Device, bundle: &str) -> Result<PathBuf> {
-    Ok(phone::state_dir(dev)?.join(format!("terminated-{}", safe_bundle_key(bundle))))
 }
 
 /// Guest PIDs launched for `bundle` (newest first, up to 16), used to disambiguate `logs` when multiple
@@ -1162,78 +1344,75 @@ fn record_launched_pid(dev: &Device, bundle: &str, pid: u32) {
     }
 }
 
-/// What is left of the settle time for an app stopped `age` ago, if anything.
-fn settle_left(age: Duration) -> Option<Duration> {
-    RELAUNCH_SETTLE.checked_sub(age).filter(|d| !d.is_zero())
-}
-
-/// Waits out what is left of the settle time when `bundle` was stopped a moment ago (no wait otherwise).
-fn settle_after_terminate(dev: &Device, bundle: &str) {
-    let age = terminated_marker(dev, bundle)
-        .ok()
-        .and_then(|m| std::fs::metadata(m).ok())
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.elapsed().ok());
-    if let Some(left) = age.and_then(settle_left) {
-        std::thread::sleep(left);
-    }
-}
-
+/// Stops `bundle`. The phone answers once it has cleared the app away (its process, and what SpringBoard kept of it),
+/// so that it can be started again at once.
 pub fn terminate(dev: &Device, bundle: &str) -> Result<String> {
-    let action = last::begin(dev);
-    if let Err(e) = phone::x86sim_ok(dev, &["terminate", bundle]) {
+    let app = phone::app_process(dev, bundle);
+    // the home screen comes up in place of an app that was in front; one that was not leaves the screen as it is
+    let shown = app.is_some_and(|a| in_front(dev, a).unwrap_or(false));
+    let action = shown.then(|| last::begin(dev));
+    if let Err(e) = job::ask(dev, "terminate", json!({ "bundle": bundle })) {
         if format!("{e:#}").contains("not running") {
             return Ok(format!("{bundle} was not running"));
         }
         return Err(e);
     }
-    // x86Sim answers before the process has exited; a launch right away would race the old process
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(10) {
-        let out = phone::x86sim_run(dev, &["pidof", bundle])?;
-        if !out.status.success() {
-            break;
+    while app.is_some_and(|(linux, _)| phone::runs(linux)) {
+        if start.elapsed() > Duration::from_secs(10) {
+            bail!("{bundle} still runs 10 s after the phone stopped it");
         }
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(phone::poll_pause(start.elapsed()));
     }
-    if let Ok(marker) = terminated_marker(dev, bundle) {
-        let _ = std::fs::write(marker, b"");
+    if let Some(a) = action {
+        a.done(Kind::Button);
     }
-    action.done(Kind::Touch);
     Ok(format!("terminated {bundle}"))
 }
 
+const SAFARI: &str = "com.apple.mobilesafari";
+
+/// Waits until Safari shows the page it was given: until it has loaded, or some of it can be read. False when neither
+/// is so after PAGE_WAIT.
+fn page_shows(dev: &Device) -> Result<bool> {
+    const PAGE_WAIT: Duration = Duration::from_secs(10);
+    let shown = |s: &ax::Snapshot| {
+        let any = |is: fn(&ax::Element) -> bool| s.elements.iter().any(is);
+        !any(|e| e.id.as_deref() == Some("StopButton")) || any(|e| e.owner == "WebContent")
+    };
+    // there when Safari came up: it has settled with it
+    if ax::snapshot(dev).is_ok_and(|s| shown(&s)) {
+        return Ok(true);
+    }
+    let page = until_read(dev, PAGE_WAIT, shown)?;
+    Ok(page.map(|p| p.settle(Kind::Load)).is_some())
+}
+
+/// Opens `url` in the app it belongs to, and waits until that app is up and, in Safari, shows the page.
 pub fn open_url(dev: &Device, url: &str) -> Result<String> {
-    const SAFARI: &str = "com.apple.mobilesafari";
-    let web = url.starts_with("http://") || url.starts_with("https://");
-    let action = last::begin(dev);
+    last::settle(dev);
+    let mut taker = String::new();
+    let mut end = Start::Ended;
     for attempt in 0..2 {
-        job::open_url(dev, url)?;
-        if !web {
-            break;
+        if attempt > 0 && end == Start::Ended {
+            std::thread::sleep(RELAUNCH_PAUSE);
         }
-        // a web link starts Safari when it is not running; make sure it did (and still runs), else ask again
-        let start = Instant::now();
-        let mut up = false;
-        while start.elapsed() < Duration::from_secs(10) {
-            if phone::x86sim_run(dev, &["pidof", SAFARI])?.status.success() {
-                up = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(250));
+        let opening = last::begin(dev);
+        taker = job::open_url(dev, url)?;
+        let Some(app) = process_coming(dev, &taker) else {
+            continue;
+        };
+        end = come_up(dev, app, false, opening)?;
+        if end == Start::Up && taker == SAFARI && !page_shows(dev)? {
+            end = Start::Slow("the page is still loading");
         }
-        if up {
-            std::thread::sleep(Duration::from_millis(1000));
-            if phone::x86sim_run(dev, &["pidof", SAFARI])?.status.success() {
-                break;
-            }
-        }
-        if attempt == 1 {
-            bail!("Safari did not start for {url}");
+        match end {
+            Start::Up => return Ok(format!("opened {url}")),
+            Start::Slow(why) => return Ok(format!("opened {url} in {taker}; {why}")),
+            Start::Left | Start::Ended => {}
         }
     }
-    action.done(Kind::Load);
-    Ok(format!("opened {url}"))
+    bail!("{taker} did not stay in front with {url}")
 }
 
 /// Every installed app by its bundle id, as LaunchServices knows it: name, version, executable, containers.
@@ -1518,14 +1697,10 @@ fn tail(path: &Path, lines: usize, matching: Option<&str>) -> String {
 /// names a crash's cause and guest backtrace.
 pub fn logs(dev: &Device, bundle: &str, lines: usize, matching: Option<&str>) -> Result<String> {
     let meta = app_log_meta(&installed_apps(dev)?, bundle)?;
-    let mut candidate_pids = Vec::new();
-    if let Ok(out) = phone::x86sim_run(dev, &["pidof", bundle]) {
-        if out.status.success() {
-            if let Ok(p) = String::from_utf8_lossy(&out.stdout).trim().parse::<u32>() {
-                candidate_pids.push(p);
-            }
-        }
-    }
+    let mut candidate_pids: Vec<u32> = phone::app_process(dev, bundle)
+        .map(|(_, inner)| inner)
+        .into_iter()
+        .collect();
     if let Ok(path) = launched_pids_file(dev, bundle) {
         for p in read_launched_pids(&path) {
             if !candidate_pids.contains(&p) {
@@ -2110,13 +2285,15 @@ pub fn record(dev: &Device, out: &Path, secs: f64, fps: u32) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        RELAUNCH_SETTLE, TestRun, TypeStep, drag_progress, is_unknown_command, last_alone,
-        launch_args, parse_lat_lon, rotate, scroll_segment, settle_left, test_args, type_steps,
+        TestRun, TypeStep, drag_progress, is_unknown_command, last_alone, launch_request,
+        parse_lat_lon, rotate, scroll_segment, shows_something, test_args, type_steps,
         upright_bounds, upright_to_panel, validate_key_text, validate_pinch, validate_privacy,
         validate_push_payload,
     };
     use super::{key_usage_named, parse_region, shrink, target_words};
-    use std::time::Duration;
+    use crate::ax;
+    use crate::device::Device;
+    use serde_json::json;
 
     #[test]
     fn keys_by_name_and_character() {
@@ -2150,46 +2327,51 @@ mod tests {
         assert!(parse_region("a,b,c,d").is_err());
     }
 
+    fn phone(name: &str) -> Device {
+        Device::unused(
+            std::env::temp_dir().join(format!("agent-sim-cmd-{}-{name}", std::process::id())),
+        )
+    }
+
     #[test]
-    fn launch_args_forwards_logs_env_and_app_args() {
-        let args = launch_args(
+    fn a_launch_carries_logs_env_and_app_args() {
+        let request = launch_request(
+            &phone("launch"),
             "com.example.app",
             true,
             &["A=1".into(), "B=two=2".into()],
             &["-flag".into(), "YES".into()],
         )
         .unwrap();
-        assert_eq!(
-            args,
-            vec![
-                "launch",
-                "--oslog",
-                "--env",
-                "A=1",
-                "--env",
-                "B=two=2",
-                "com.example.app",
-                "-flag",
-                "YES",
-            ]
-        );
+        assert_eq!(request["bundle"], "com.example.app");
+        assert_eq!(request["args"], json!(["-flag", "YES"]));
+        assert_eq!(request["env"]["A"], "1");
+        assert_eq!(request["env"]["B"], "two=2");
+        assert_eq!(request["env"]["X86SIM_OSLOG"], "all");
+        let dir = request["env"]["X86SIM_OSLOG_DIR"].as_str().unwrap();
+        assert!(dir.starts_with("/Volumes/SystemRoot/") && dir.ends_with("/data/var/log"));
+        let plain = launch_request(&phone("launch"), "a", false, &[], &[]).unwrap();
+        assert!(plain["env"].get("X86SIM_OSLOG").is_none());
     }
 
     #[test]
-    fn relaunch_waits_only_for_what_is_left_of_the_settle_time() {
-        assert_eq!(settle_left(Duration::ZERO), Some(RELAUNCH_SETTLE));
-        assert_eq!(
-            settle_left(Duration::from_millis(1000)),
-            Some(Duration::from_millis(500))
-        );
-        assert_eq!(settle_left(RELAUNCH_SETTLE), None);
-        assert_eq!(settle_left(Duration::from_secs(60)), None);
+    fn an_empty_window_under_a_status_bar_shows_nothing() {
+        let screen = |owner: &str, role: &str| -> ax::Snapshot {
+            let e = json!({"role": role, "frame": [0.0, 0.0, 10.0, 10.0], "owner": owner});
+            serde_json::from_value(json!({"app": "a", "locked": false, "elements": [e]})).unwrap()
+        };
+        assert!(!shows_something(&screen("SpringBoard", "text")));
+        // an alert has buttons
+        assert!(shows_something(&screen("SpringBoard", "button")));
+        assert!(shows_something(&screen("Example", "text")));
     }
 
     #[test]
-    fn launch_args_rejects_malformed_env() {
-        assert!(launch_args("com.example.app", false, &["NOEQUALS".into()], &[]).is_err());
-        assert!(launch_args("com.example.app", false, &["=val".into()], &[]).is_err());
+    fn a_launch_refuses_malformed_env() {
+        for bad in ["NOEQUALS", "=val"] {
+            let env = [bad.to_string()];
+            assert!(launch_request(&phone("env"), "com.example.app", false, &env, &[]).is_err());
+        }
     }
 
     #[test]
