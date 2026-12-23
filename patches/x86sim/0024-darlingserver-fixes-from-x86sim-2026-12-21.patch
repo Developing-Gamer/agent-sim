@@ -1,0 +1,2544 @@
+darlingserver: x86Sim's fixes up to 2026-12-21, on v0.8.1's server
+
+Taken from x86Sim's darlingserver (GPL-3.0-or-later; Darling's code under its licenses), cherry-picked onto the server
+of x86Sim v0.8.1 after 0004, 0007 and 0009: what 0009 left out of v0.13.1's server, what v0.18.0's has beyond that, and
+two fixes made after it (fe0cf6a, b77c0a0). Server-internal changes only: none changes what the server and Darling's
+libraries say to each other. Where the code around a fix is newer than v0.8.1's, the fix was adapted.
+
+A phone or an app that stops:
+- fe0cf6a: thread_suspend no longer waits for a call that was woken and goes on to wait again; the suspender, and with it
+  the thread it had suspended, stood still for good
+- 0f05a84, 1caaa5c: a call of the server into a thread that dies fails instead of waiting for ever; the thread's death
+  wakes only semaphores that exist
+- d50967d, 80c71af: a reply or a kqueue channel's message that could not be sent (no buffers, no memory) is sent again on
+  a timer; the socket raises no event for it
+- 336da01 (x86sim/x86sim#207): the memory sweep doesn't hold the list of all maps while it prunes one; the server's main
+  thread could spin on that lock for good
+- c6c6528, 8e71d5b: kernelSync's completion is signalled under its lock, and its callback's exception reaches the caller
+- ad88cbd, 2881c60: a receive from a shared queue is bounded, whatever the task writes into it
+- 5da9d17: the lists of darling's debug tools go into a memfd, so a long one can't block the server on a pipe
+
+The server ends, or uses memory that is not its own:
+- d8ef0cd, 2efbd3f, 5b8fd7d, 8f2cc08: an allocation that fails while a process, a thread, a stack or a monitor is
+  registered leaves no half-made entry, no open descriptor and no lost stack
+- c4afa6c: a failing log write no longer ends the server from a destructor
+- c1eab40, c1c7654: a region lookup in a dead task, and a sigprocess call outside an interrupt, are answered with an error
+- 335ac71: host_statistics(HOST_VM_INFO) writes no more than the caller asked for
+- fbcbca3: vm_map_copyin refuses a size that wraps its allocation
+- 8dbd120: task_for_pid(0) and processor_set_tasks never hand out the kernel task
+
+Leaks:
+- b77c0a0: the threads that run kernel work beside a full pool are freed after it. Each kept its stack: about 400 for each
+  app that exits, until the server had no mappings left (vm.max_map_count) after about a day
+
+Wrong answers:
+- acb9df2 (x86sim/x86sim#439): a memory entry over several mappings shares those that are memory entries already, where
+  it handed out copies
+- a373de9 (part of it, as merged in 209013a): a shared mapping placed over another one replaces its record
+- cfb047a: a kqueue channel gets only the process events it asked for
+- c60cd12 (part of it): reading memory that is not there answers KERN_INVALID_ADDRESS, which crash reporters expect
+- 8f32d9e: a transfer that moved fewer bytes than asked for is an error
+
+Less work:
+- d0a63a8: a hole is answered from PROCMAP_QUERY (Linux 6.11 and later) without reading all of /proc/<pid>/maps; the
+  descriptor of that file is kept, until the process runs another program
+- 6b35685, f0bb869: where the text of maps or smaps has to be read, another thread reads it while calls go on
+  agent-sim's own addition to it: the thread that waited for such a read now wakes the server's loop. It was put on the
+  loop's queue only, and ran when the next call or timer came: without PROCMAP_QUERY (Linux before 6.11) a phone drew 17
+  frames a second instead of 48
+
+Logs: aca01f8 (a mutex used outside a microthread is reported at debug level only), 40ce07f (each line of the call counts
+names its server), d2abb44 (a trap ends the server with its own signal after it is logged, so a core is written).
+
+diff --git a/duct-tape/include/darlingserver/duct-tape/hooks.h b/duct-tape/include/darlingserver/duct-tape/hooks.h
+index c520ea1..c216f79 100644
+--- a/duct-tape/include/darlingserver/duct-tape/hooks.h
++++ b/duct-tape/include/darlingserver/duct-tape/hooks.h
+@@ -75,7 +75,8 @@ typedef bool (*dtape_hook_fd_identity_f)(int fd, uint64_t* device, uint64_t* ino
+ typedef uintptr_t (*dtape_hook_task_get_next_region_f)(void* task_context, uintptr_t address);
+ // counts the resident pages of the region that starts at `start_address`: pages only this task maps, and pages shared with other mappings
+ typedef bool (*dtape_hook_task_get_region_residency_f)(void* task_context, uintptr_t start_address, uint64_t* private_pages, uint64_t* shared_pages);
+-typedef bool (*dtape_hook_task_change_protection_f)(void* task_context, uintptr_t address, size_t page_count, int protection);
++// returns 0 or a Linux errno value (ESRCH: the task's threads are gone)
++typedef int (*dtape_hook_task_change_protection_f)(void* task_context, uintptr_t address, size_t page_count, int protection);
+ typedef bool (*dtape_hook_task_sync_memory_f)(void* task_context, uintptr_t address, size_t size, int sync_flags);
+ typedef void (*dtape_hook_task_context_dispose_f)(void* task_context, dtape_task_t* task);
+ typedef dtape_eternal_id_t (*dtape_hook_task_eternal_id_f)(void* thread_context);
+diff --git a/duct-tape/internal-include/darlingserver/duct-tape/memory.h b/duct-tape/internal-include/darlingserver/duct-tape/memory.h
+index 6b177b4..729a687 100644
+--- a/duct-tape/internal-include/darlingserver/duct-tape/memory.h
++++ b/duct-tape/internal-include/darlingserver/duct-tape/memory.h
+@@ -21,6 +21,13 @@ typedef struct dtape_map_shared_descriptor {
+ 	// (x86Sim: one list per hash bucket of the inode; the list of all descriptors was walked for every share)
+ 	struct dtape_map_shared_descriptor* all_next;
+ 	struct dtape_map_shared_descriptor** all_prev;
++	// x86Sim: the parts of a memory entry over several mappings that are other memfds (x86sim_share_pieces): a mapping
++	// of [offset, offset + size) of this memfd maps `desc` from src_offset there instead (memfd holds only a copy)
++	struct x86sim_entry_piece {
++		uint64_t offset, size, src_offset;
++		struct dtape_map_shared_descriptor* desc;
++	}* pieces;
++	uint32_t piece_count;
+ } dtape_map_shared_descriptor_t;
+ 
+ typedef struct dtape_map_shared_entry {
+diff --git a/duct-tape/internal-include/darlingserver/duct-tape/task.h b/duct-tape/internal-include/darlingserver/duct-tape/task.h
+index a11f0cb..0c5dede 100644
+--- a/duct-tape/internal-include/darlingserver/duct-tape/task.h
++++ b/duct-tape/internal-include/darlingserver/duct-tape/task.h
+@@ -40,5 +40,6 @@ static dtape_task_t* dtape_task_for_xnu_task(task_t xnu_task) {
+ };
+ 
+ void dtape_task_init(void);
++void dtape_task_release_borrowed(dtape_task_t* task);
+ 
+ #endif // _DARLINGSERVER_DUCT_TAPE_TASK_H_
+diff --git a/duct-tape/internal-include/darlingserver/duct-tape/thread.h b/duct-tape/internal-include/darlingserver/duct-tape/thread.h
+index 991bbad..481b5b0 100644
+--- a/duct-tape/internal-include/darlingserver/duct-tape/thread.h
++++ b/duct-tape/internal-include/darlingserver/duct-tape/thread.h
+@@ -85,13 +85,14 @@ struct dtape_thread {
+ 	// wait result. while it is set, the wait has already been completed (e.g. a receive has been handed its message)
+ 	// and must not be turned into an interruption; see dtape_thread_sigexc_enter()
+ 	bool wakeup_pending;
+-	// set when a signal arrived while `wakeup_pending` was set: the woken call runs on, but the next interruptible wait
+-	// it starts before it returns is interrupted at once. cleared then, or once the interrupted call is done
+-	// (dtape_thread_sigexc_enter2())
++	// set when a signal or one of Darling's own interrupts arrived while `wakeup_pending` was set: the woken call runs
++	// on, but the next interruptible wait it starts before it returns is interrupted at once. cleared then, or once
++	// the interrupted call is done (dtape_thread_sigexc_enter2())
+ 	bool interrupt_deferred;
+ 	// set when an interrupt of Darling's own machinery (a thread suspension, a server-to-client call) ended the
+-	// thread's wait: XNU would not have ended it, so a semaphore wait asks the client to wait again
+-	// (DSERVER_RPC_RESTART; see semaphore_wait_continue()). cleared then, or once the interrupted call is done
++	// thread's wait, or will end its next one (`interrupt_deferred`): XNU would not have ended it, so a semaphore wait
++	// asks the client to wait again (DSERVER_RPC_RESTART; see semaphore_wait_continue()). cleared then, or once the
++	// interrupted call is done
+ 	bool wait_restart;
+ 	// held from the TH_WAIT check in thread_block_parameter() until the
+ 	// microthread has been suspended; see thread_block_parameter()
+diff --git a/duct-tape/src/host.c b/duct-tape/src/host.c
+index 75c3434..cd211f7 100644
+--- a/duct-tape/src/host.c
++++ b/duct-tape/src/host.c
+@@ -384,7 +384,6 @@ static void linux_vm_page_counts(natural_t* free_count, natural_t* active_count,
+ 
+ kern_return_t host_statistics(host_t host, host_flavor_t flavor, host_info_t info, mach_msg_type_number_t* count) {
+ 	switch (flavor) {
+-		// we can get away with not implementing it
+ 		case HOST_VM_INFO: {
+ 			vm_statistics_t stat32 = (vm_statistics_t)info;
+ 
+@@ -392,7 +391,12 @@ kern_return_t host_statistics(host_t host, host_flavor_t flavor, host_info_t inf
+ 				return KERN_FAILURE;
+ 			}
+ 
+-			memset(stat32, 0, (*count) * sizeof(integer_t));
++			mach_msg_type_number_t returned_count = *count;
++			if (returned_count > HOST_VM_INFO_COUNT) {
++				returned_count = HOST_VM_INFO_COUNT;
++			}
++			memset(stat32, 0, returned_count * sizeof(integer_t));
++			*count = returned_count;
+ 
+ 			linux_vm_page_counts(&stat32->free_count, &stat32->active_count, &stat32->wire_count);
+ 
+diff --git a/duct-tape/src/locks.c b/duct-tape/src/locks.c
+index 6f242ac..2a13e00 100644
+--- a/duct-tape/src/locks.c
++++ b/duct-tape/src/locks.c
+@@ -56,7 +56,12 @@ void dtape_mutex_lock(dtape_mutex_t* mutex) {
+ 	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
+ 
+ 	if (!thread) {
+-		dtape_log_warning("Trying to lock mutex without an active thread!");
++		// this is the intended path for code that runs outside a microthread. the server's main loop does this on each
++		// reply to a server-to-client call (it signals the semaphore the waiting microthread sleeps on, which takes the
++		// semaphore's spin lock, i.e. its waitq's lock, and then the lock of the thread it wakes; spin locks are mutexes here)
++		// and when it checks a Mach port kqchan.
++		// a run of a large application does that millions of times, so this is not reported above debug level.
++		dtape_log_debug("Trying to lock mutex without an active thread!");
+ 		// if we don't have an active thread, we fall back to using the queue lock (which is a native lock).
+ 		// note that this means that any microthreads that want to lock the lock will sleep for real!
+ 		// therefore, callers that try to do this must only lock the lock for short periods
+@@ -114,7 +119,7 @@ bool dtape_mutex_try_lock(dtape_mutex_t* mutex) {
+ 	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
+ 
+ 	if (!thread) {
+-		dtape_log_warning("Trying to lock mutex without an active thread!");
++		dtape_log_debug("Trying to lock mutex without an active thread!");
+ 		// see lck_mtx_lock()
+ 		if (libsimple_lock_try_lock(&mutex->dtape_queue_lock)) {
+ 			if (mutex->dtape_owner == 0) {
+@@ -151,7 +156,7 @@ void dtape_mutex_unlock(dtape_mutex_t* mutex) {
+ 	dtape_thread_t* curr_thread = dtape_thread_for_xnu_thread(xcurr_thread);
+ 
+ 	if (!curr_thread) {
+-		dtape_log_warning("Trying to unlock mutex without an active thread!");
++		dtape_log_debug("Trying to unlock mutex without an active thread!");
+ 		// see lck_mtx_lock()
+ 		return libsimple_lock_unlock(&mutex->dtape_queue_lock);
+ 	}
+diff --git a/duct-tape/src/mach_sq.c b/duct-tape/src/mach_sq.c
+index f4a4abb..500181f 100644
+--- a/duct-tape/src/mach_sq.c
++++ b/duct-tape/src/mach_sq.c
+@@ -57,6 +57,9 @@
+ 
+ // bounds of the server's loops over words the task can also change
+ #define SQ_ATTEMPTS 64
++// a set's selections that come back to be tried again, before the set leaves the mode: each may walk every member's
++// queue, and the task can make every one a retry
++#define SQ_SET_RETRIES 4
+ 
+ typedef struct dtape_sq_slot {
+ 	struct dtape_sq_region* region;
+@@ -1247,6 +1250,7 @@ static boolean_t sq_set_receive(ipc_mqueue_t mqueue, mach_msg_option_t option, m
+ 		goto leave;
+ 	}
+ 
++	uint32_t retries = 0;
+ 	for (uint32_t attempt = 0; attempt < SQ_ATTEMPTS; attempt++) {
+ 		dsq_set_pick_t pick;
+ 		dtape_sq_slot_t* member;
+@@ -1266,6 +1270,9 @@ static boolean_t sq_set_receive(ipc_mqueue_t mqueue, mach_msg_option_t option, m
+ 		result = dsq_set_select(&region->view, pslot->index, DSQ_EPOCH_ANY, &pick);
+ 		if (result == DSQ_RETRY) {
+ 			dsq_set_exit(&region->view, pslot->index);
++			if (++retries >= SQ_SET_RETRIES) {
++				goto leave;
++			}
+ 			continue;
+ 		}
+ 		if (result == DSQ_EMPTY) {
+diff --git a/duct-tape/src/memory.c b/duct-tape/src/memory.c
+index 81a63c8..f74292e 100644
+--- a/duct-tape/src/memory.c
++++ b/duct-tape/src/memory.c
+@@ -186,6 +186,8 @@ static dtape_map_shared_descriptor_t* dtape_map_shared_descriptor_create(int mem
+ 
+ 	desc->memfd = memfd;
+ 	desc->size = size;
++	desc->pieces = NULL;
++	desc->piece_count = 0;
+ 
+ 	// x86Sim: register by inode (x86_64 glibc struct stat: st_ino at offset 8)
+ 	uint64_t st[18];
+@@ -238,6 +240,10 @@ static void dtape_map_shared_descriptor_release(dtape_map_shared_descriptor_t* d
+ 	dtape_mutex_unlock(&all_descriptors_lock);
+ 
+ 	close(desc->memfd);
++	for (uint32_t i = 0; i < desc->piece_count; ++i) {
++		dtape_map_shared_descriptor_release(desc->pieces[i].desc);
++	}
++	free(desc->pieces);
+ 	free(desc);
+ };
+ 
+@@ -266,7 +272,13 @@ static void dtape_map_insert_shared_entry_locked(dtape_map_t* map, dtape_map_sha
+ 	if (shared_entry->size > map->max_entry_size) {
+ 		map->max_entry_size = shared_entry->size;
+ 	}
+-	RB_INSERT(dtape_map_shared_entry_head, &map->shared_entries, shared_entry);
++	dtape_map_shared_entry_t* replaced = RB_INSERT(dtape_map_shared_entry_head, &map->shared_entries, shared_entry);
++	if (replaced) {
++		// the task mapped the new entry's object over the one that was mapped at this address
++		RB_REMOVE(dtape_map_shared_entry_head, &map->shared_entries, replaced);
++		dtape_map_shared_entry_destroy(replaced);
++		RB_INSERT(dtape_map_shared_entry_head, &map->shared_entries, shared_entry);
++	}
+ };
+ 
+ // x86Sim: the first entry that may overlap a range starting at `address` (no entry starting before
+@@ -379,13 +391,25 @@ void dtape_memory_sweep_tick(void) {
+ 	if (now - last < DTAPE_SWEEP_TICK_NS || !__atomic_compare_exchange_n(&last_tick, &last, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+ 		return;
+ 	}
++	// x86Sim (#207): the prune can suspend this microthread (on a kernel without PROCMAP_QUERY, the region lookup
++	// reads /proc/<pid>/maps off the call loop), so the list lock is not held across it: dtape_vm_map_create takes it
++	// on the server's main thread, which has no microthread and spins until the lock is free, and the call loop that
++	// would resume us is that thread. A reference to the task keeps the map and its process alive instead.
++	dtape_task_t* task = NULL;
+ 	dtape_mutex_lock(&all_maps_lock);
+ 	vm_map_t map = sweep_cursor ? sweep_cursor : all_maps;
+ 	if (map) {
+ 		sweep_cursor = map->all_next;
+-		dtape_map_prune_shared_entries(map);
++		// a task whose last reference is gone is being destroyed: its map leaves the list in a moment
++		if (map->dtape_task && os_ref_retain_try(&map->dtape_task->xnu_task.ref_count)) {
++			task = map->dtape_task;
++		}
+ 	}
+ 	dtape_mutex_unlock(&all_maps_lock);
++	if (task) {
++		dtape_map_prune_shared_entries(map);
++		dtape_task_release_borrowed(task);
++	}
+ };
+ 
+ void dtape_vm_map_destroy(vm_map_t map) {
+@@ -396,7 +420,7 @@ void dtape_vm_map_destroy(vm_map_t map) {
+ 	dtape_map_shared_entry_t* entry;
+ 	dtape_map_shared_entry_t* tmp;
+ 
+-	// x86Sim: out of the sweep's list first (a sweep in progress holds the list lock: it finishes this map before)
++	// x86Sim: out of the sweep's list first (a sweep holds a reference to the task while it prunes this map)
+ 	dtape_mutex_lock(&all_maps_lock);
+ 	if (sweep_cursor == map) {
+ 		sweep_cursor = map->all_next;
+@@ -620,6 +644,13 @@ kern_return_t vm_map_copyin_common(vm_map_t src_map, vm_map_address_t src_addr,
+ 
+ 	kern_return_t kr;
+ 
++	// a size that wraps the allocation below (sizeof + len), or a range that wraps the address space: the size comes from
++	// the caller (mach_vm_read_overwrite and mach_vm_read_list take 64-bit ones), and the copy into a wrapped allocation
++	// would overrun it
++	if (len > SIZE_MAX - sizeof(struct vm_map_copy) || src_addr + len < src_addr) {
++		return KERN_INVALID_ARGUMENT;
++	}
++
+ 	// x86Sim: a large copy from a task (lsd sends its 8 MB LaunchServices store to every client this way) goes into a
+ 	// frozen memfd, deduplicated by contents, that the receiver maps MAP_PRIVATE (copy-on-write): receivers share pages.
+ 	if (len >= 0x100000 && src_map != kernel_map && x86sim_frozen_enabled()) {
+@@ -663,7 +694,11 @@ kern_return_t vm_map_copyin_common(vm_map_t src_map, vm_map_address_t src_addr,
+ 	kr = copyinmap(src_map, src_addr, copy->cpy_kdata, (vm_size_t)len);
+ 	if (kr != KERN_SUCCESS) {
+ 		free(copy);
+-		return kr;
++		// as vm_map_copyin_kernel_buffer() does: a source that cannot be read is an invalid address. macOS 26.7.3 and
++		// 10.14.4 answer KERN_INVALID_ADDRESS from mach_vm_read_overwrite() for page zero and for an address
++		// with bit 60 set (a Swift async frame pointer). Crash reporters walking a stack end the walk on it;
++		// any other error makes them give up the whole report.
++		return KERN_INVALID_ADDRESS;
+ 	}
+ 
+ 	if (src_destroy) {
+@@ -1284,10 +1319,14 @@ static kern_return_t x86sim_fill_memfd(vm_map_t map, uintptr_t start, int fd, ui
+ // On XNU each page of the range belongs to a single object, and making a memory entry never changes the mappings of
+ // any other. Here, each piece is copied into the memfd at its offset (holes stay zero); only private anonymous pieces
+ // (the process's own memory, which the entry is meant to share) are mapped over by the memfd, each with its own
+-// protection. Mappings of files and of other memfds keep their pages, and the entry holds a copy of them.
++// protection. Mappings of files and of other memfds keep their pages. The entry holds a copy of a file's; a piece of
++// another memfd is recorded in desc->pieces, and a mapping of the entry maps that memfd there (x86sim_map_pieces), so
++// it shares those pages as on XNU (#439: libchannel's ring, whose data pages are remapped onto a mirror, handed out
++// as one entry: the receiver read a stale copy of the data pages and closed the channel).
+ // *out_remapped says whether any piece now maps the memfd.
+-static kern_return_t x86sim_share_pieces(vm_map_t map, uintptr_t start, size_t size, int memfd, bool snapshot, bool* out_remapped) {
++static kern_return_t x86sim_share_pieces(vm_map_t map, uintptr_t start, size_t size, dtape_map_shared_descriptor_t* desc, bool snapshot, bool* out_remapped) {
+ 	void* ctx = map->dtape_task->context;
++	int memfd = desc->memfd;
+ 	uintptr_t end = start + size;
+ 	uintptr_t at = start;
+ 	*out_remapped = false;
+@@ -1317,6 +1356,16 @@ static kern_return_t x86sim_share_pieces(vm_map_t map, uintptr_t start, size_t s
+ 			return kr;
+ 		}
+ 		X86SIM_MSTAT(16);
++		dtape_map_shared_descriptor_t* other = ri.shared ? dtape_map_shared_descriptor_find_inode(ri.inode) : NULL;
++		if (other) {
++			struct x86sim_entry_piece* p = realloc(desc->pieces, (desc->piece_count + 1) * sizeof(*p));
++			if (!p) {
++				dtape_map_shared_descriptor_release(other);
++				return KERN_RESOURCE_SHORTAGE;
++			}
++			desc->pieces = p;
++			p[desc->piece_count++] = (struct x86sim_entry_piece){ at - start, piece_end - at, ri.map_offset + (at - ri.start_address), other };
++		}
+ 		if (!snapshot && !ri.shared && ri.inode == 0) {
+ 			// still the same mapping after the copy (another thread may have mapped something over it meanwhile)
+ 			dtape_memory_region_info_t now;
+@@ -1363,6 +1412,9 @@ static kern_return_t dtape_share_region(vm_map_t map, uintptr_t start, size_t si
+ 	// MAP_SHARED mapping of one of our memfds is shared as that memfd (whether or not an entry says so);
+ 	// for private memory, an entry whose memfd no longer holds the same bytes is stale (see below).
+ 	uint64_t region_end = region_info.start_address + (region_info.page_count << map->dtape_page_shift);
++	// x86Sim (#439): entries are forgotten below only within the first mapping. In a range of several mappings, the
++	// entries of the later ones keep their memfds alive, and x86sim_share_pieces shares those memfds by them.
++	uint64_t forget_end = region_end < start + size ? region_end : start + size;
+ 	bool snapshot = false;
+ 	if (region_info.shared && region_end >= start + size) {
+ 		dtape_map_shared_descriptor_t* found = dtape_map_shared_descriptor_find_inode(region_info.inode);
+@@ -1396,8 +1448,8 @@ static kern_return_t dtape_share_region(vm_map_t map, uintptr_t start, size_t si
+ 		// snapshot below without touching the process's mapping.
+ 		dtape_map_shared_entry_t* entry;
+ 		dtape_map_shared_entry_t* tmp;
+-		DTAPE_FOREACH_OVERLAP_SAFE(entry, tmp, map, start, size) {
+-			if (entry->address + entry->size <= start || entry->address >= start + size) {
++		DTAPE_FOREACH_OVERLAP_SAFE(entry, tmp, map, start, forget_end - start) {
++			if (entry->address + entry->size <= start || entry->address >= forget_end) {
+ 				continue;
+ 			}
+ 			RB_REMOVE(dtape_map_shared_entry_head, &map->shared_entries, entry);
+@@ -1441,8 +1493,8 @@ static kern_return_t dtape_share_region(vm_map_t map, uintptr_t start, size_t si
+ 		// it crashed encoding the NULL shmem object (icons never reached SpringBoard).
+ 		dtape_map_shared_entry_t* entry;
+ 		dtape_map_shared_entry_t* tmp;
+-		DTAPE_FOREACH_OVERLAP_SAFE(entry, tmp, map, start, size) {
+-			if (entry->address + entry->size <= start || entry->address >= start + size) {
++		DTAPE_FOREACH_OVERLAP_SAFE(entry, tmp, map, start, forget_end - start) {
++			if (entry->address + entry->size <= start || entry->address >= forget_end) {
+ 				continue;
+ 			}
+ 			RB_REMOVE(dtape_map_shared_entry_head, &map->shared_entries, entry);
+@@ -1467,7 +1519,7 @@ static kern_return_t dtape_share_region(vm_map_t map, uintptr_t start, size_t si
+ 		// their memfd (the MAP_SHARED path above) and copies the rest again.
+ 		bool remapped = false;
+ 		// (a file at `start` asks for a snapshot of that file's pages only: x86sim_share_pieces never maps over them)
+-		kern_return_t kr = x86sim_share_pieces(map, start, size, memfd, snapshot && !region_info.shared, &remapped);
++		kern_return_t kr = x86sim_share_pieces(map, start, size, descriptor, snapshot && !region_info.shared, &remapped);
+ 		X86SIM_MSTAT(remapped ? 5 : 6);
+ 		x86sim_rpcstat_add(411, size >> 10);
+ 		if (kr != KERN_SUCCESS) {
+@@ -1622,6 +1674,38 @@ static uint64_t x86sim_mstat_us(void) {
+ };
+ static kern_return_t x86sim_vm_map_external(vm_map_t target_map, mach_vm_offset_t* address, mach_vm_size_t initial_size, mach_vm_offset_t mask, int flags, ipc_port_t port, vm_object_offset_t offset, boolean_t copy, vm_prot_t cur_protection, vm_prot_t max_protection, vm_inherit_t inheritance);
+ 
++// x86Sim (#439): the pieces of `desc` that are other memfds (x86sim_share_pieces), within [offset, offset + size). With
++// `map`, they are mapped at `addr` (which maps `offset`) from their own memfd; without, their current contents are copied
++// into desc's memfd, for a copy of the entry.
++static bool x86sim_map_pieces(vm_map_t map, dtape_map_shared_descriptor_t* desc, uint64_t offset, uint64_t size, uintptr_t addr, int prot) {
++	for (uint32_t i = 0; i < desc->piece_count; ++i) {
++		struct x86sim_entry_piece* p = &desc->pieces[i];
++		uint64_t lo = p->offset > offset ? p->offset : offset;
++		uint64_t hi = p->offset + p->size < offset + size ? p->offset + p->size : offset + size;
++		if (lo >= hi) {
++			continue;
++		}
++		uint64_t src = p->src_offset + (lo - p->offset);
++		if (map) {
++			if (dtape_hooks->task_map_file(map->dtape_task->context, p->desc->memfd, dtape_byte_count_to_page_count_round_up(hi - lo), prot, addr + (lo - offset),
++					src >> map->dtape_page_shift, dtape_memory_flag_fixed | dtape_memory_flag_overwrite) != addr + (lo - offset)) {
++				return false;
++			}
++			continue;
++		}
++		void* m = mmap(NULL, hi - lo, PROT_READ, MAP_SHARED, p->desc->memfd, src);
++		if (m == MAP_FAILED) {
++			return false;
++		}
++		long r = pwrite(desc->memfd, m, hi - lo, lo);
++		munmap(m, hi - lo);
++		if (r != (long)(hi - lo)) {
++			return false;
++		}
++	}
++	return true;
++};
++
+ // x86Sim: a copy=TRUE mach_vm_map of the memory entry `entry_name` into the calling task, done by the caller itself
+ // (libsystem_kernel's mach_vm_map; RPC x86sim_entry_copy_fd): returns a dup of the entry's memfd, the byte offset and
+ // size of the pages the mapping covers and what VM_FLAGS_RETURN_DATA_ADDR adds to the address, exactly as
+@@ -1642,7 +1726,8 @@ int dtape_entry_copy_fd(uint32_t entry_name, uint64_t offset, uint64_t size, int
+ 		if (page_offset + map_size > entry->size && page_offset < entry->size) {
+ 			map_size = mach_vm_round_page(entry->size - page_offset);
+ 		}
+-		if (page_offset + map_size <= entry->size && !(map_size >= 0x40000 && x86sim_frozen_enabled())) {
++		if (page_offset + map_size <= entry->size && !(map_size >= 0x40000 && x86sim_frozen_enabled()) &&
++			x86sim_map_pieces(NULL, entry->dtape_descriptor, entry->offset + page_offset, map_size, 0, 0)) {
+ 			int fd = dup(((dtape_map_shared_descriptor_t*)entry->dtape_descriptor)->memfd);
+ 			if (fd >= 0) {
+ 				*out_fd = fd;
+@@ -1708,6 +1793,9 @@ static kern_return_t x86sim_vm_map_external(vm_map_t target_map, mach_vm_offset_
+ 		size = mach_vm_round_page(entry->size - page_offset);
+ 	}
+ 
++	if (copy && !x86sim_map_pieces(NULL, descriptor, file_offset, size, 0, 0)) {
++		return KERN_FAILURE;
++	}
+ 	int frozen_fd = (copy && size >= 0x40000) ? x86sim_frozen_snapshot(descriptor->memfd, file_offset, size) : -1;
+ 	X86SIM_MSTAT(frozen_fd >= 0 ? 7 : copy ? 8 : 9);
+ 	if (frozen_fd >= 0) {
+@@ -1743,6 +1831,10 @@ static kern_return_t x86sim_vm_map_external(vm_map_t target_map, mach_vm_offset_
+ 		if (!addr) {
+ 			return KERN_NO_SPACE;
+ 		}
++		if (!x86sim_map_pieces(target_map, descriptor, file_offset, size, addr, prot)) {
++			dtape_hooks->task_free_pages(target_map->dtape_task->context, addr, dtape_byte_count_to_page_count_round_up(size));
++			return KERN_FAILURE;
++		}
+ 		dtape_map_shared_entry_t* shared = dtape_map_shared_entry_create(addr, size, file_offset >> target_map->dtape_page_shift, descriptor);
+ 		if (shared) {
+ 			dtape_map_insert_shared_entry(target_map, shared);
+@@ -1862,7 +1954,12 @@ kern_return_t mach_vm_protect(vm_map_t map, mach_vm_offset_t start, mach_vm_size
+ 		prot |= PROT_EXEC;
+ 	}
+ 
+-	if (!dtape_hooks->task_change_protection(map->dtape_task->context, start_memaddr, dtape_byte_count_to_page_count_round_up(protect_size), prot)) {
++	int error = dtape_hooks->task_change_protection(map->dtape_task->context, start_memaddr, dtape_byte_count_to_page_count_round_up(protect_size), prot);
++	if (error == 3 /* Linux ESRCH */) {
++		// the task died (also while the call was under way): what a message to a dead task's port gets on macOS
++		return MACH_SEND_INVALID_DEST;
++	}
++	if (error != 0) {
+ 		return KERN_FAILURE;
+ 	}
+ 
+diff --git a/duct-tape/src/processor.c b/duct-tape/src/processor.c
+index 20e874f..7035385 100644
+--- a/duct-tape/src/processor.c
++++ b/duct-tape/src/processor.c
+@@ -407,7 +407,8 @@ static kern_return_t processor_set_tasks_internal(processor_set_t pset, task_arr
+ 
+ 	// keep only the tasks the caller may get a port for
+ 	for (size_t i = 0; i < actual; ++i) {
+-		if (dtape_hooks->task_port_allowed(dtape_task_for_xnu_task(current_task())->context, tasks[i]->context, hook_flavor)) {
++		// never the kernel task, as in task_for_pid()
++		if (&tasks[i]->xnu_task != kernel_task && dtape_hooks->task_port_allowed(dtape_task_for_xnu_task(current_task())->context, tasks[i]->context, hook_flavor)) {
+ 			tasks[used++] = tasks[i];
+ 		} else {
+ 			dtape_task_release(tasks[i]);
+diff --git a/duct-tape/src/task.c b/duct-tape/src/task.c
+index b782b59..211040a 100644
+--- a/duct-tape/src/task.c
++++ b/duct-tape/src/task.c
+@@ -259,6 +259,14 @@ bool dtape_task_try_resume(dtape_task_t* task) {
+ 	return false;
+ };
+ 
++// x86Sim (#207): drops a reference taken for a short while (dtape_memory_sweep_tick). task_deallocate would take the
++// count going back to 1 for the importance link's last hold and disconnect a live task's importance.
++void dtape_task_release_borrowed(dtape_task_t* task) {
++	if (os_ref_release(&task->xnu_task.ref_count) == 0) {
++		dtape_task_destroy(task);
++	}
++};
++
+ void task_deallocate(task_t xtask) {
+ 	if (xtask == TASK_NULL) {
+ 		return;
+@@ -1059,6 +1067,13 @@ static kern_return_t task_for_pid_internal(mach_port_name_t target_tport, int pi
+ 		goto out;
+ 	}
+ 
++	// never the kernel task's control, read or inspect port (pid 0): its map is the server's own memory. As on macOS,
++	// where task_for_pid(0) fails even for root; root gets its name port there, which serves info calls only, and so
++	// does this one (convert_task_name_to_port, below)
++	if (pid == 0 && flavor != TASK_FLAVOR_NAME) {
++		goto out;
++	}
++
+ 	looked_up_task = dtape_hooks->task_lookup(pid, true, true);
+ 	if (!looked_up_task) {
+ 		goto out;
+diff --git a/duct-tape/src/thread.c b/duct-tape/src/thread.c
+index 34d366b..7322814 100644
+--- a/duct-tape/src/thread.c
++++ b/duct-tape/src/thread.c
+@@ -614,12 +614,17 @@ void dtape_thread_sigexc_enter(dtape_thread_t* thread, bool transparent) {
+ 	// receive its message); reporting the wait as interrupted would lose that (the caller would receive again and
+ 	// wait for a reply that has already been taken off the queue).
+ 	// the call still has to return for the signal to be handled, so interrupt the next wait it starts instead
+-	// (as before, one wait is interrupted per signal). a transparent interrupt (one of Darling's own: a thread
+-	// suspension or a server-to-client call) has no handler of the application to run, so it doesn't need that.
++	// (as before, one wait is interrupted per signal).
++	// a transparent interrupt (one of Darling's own: a thread suspension or a server-to-client call) needs that too:
++	// until the call returns, the thread can't take its suspension, and thread_suspend() waits for it in thread_wait().
++	// a woken send of a mach_msg RPC goes on to wait for its reply; if that reply has to come from a thread the
++	// suspender has already suspended (a collector stopping every thread of its process), it never comes. XNU's
++	// thread_suspend() doesn't wait for a thread that is blocked in the kernel. that wait is interrupted as if the
++	// interrupt had found it in progress (see below): a semaphore wait is restarted, a receive returns
++	// MACH_RCV_INTERRUPTED (which mach_msg() retries unless the caller asked for MACH_RCV_INTERRUPT).
+ 	if (thread->wakeup_pending) {
+-		if (!transparent) {
+-			thread->interrupt_deferred = true;
+-		}
++		thread->interrupt_deferred = true;
++		thread->wait_restart = transparent;
+ 	} else {
+ 		// the call has to return for the signal handler to talk to us, but in XNU, a thread suspension or a
+ 		// server-to-client call doesn't end a wait; see semaphore_wait_continue(). (TH_WAIT doesn't tell whether the
+diff --git a/internal-include/darlingserver/kqchan.hpp b/internal-include/darlingserver/kqchan.hpp
+index 29e83a3..5c728a2 100644
+--- a/internal-include/darlingserver/kqchan.hpp
++++ b/internal-include/darlingserver/kqchan.hpp
+@@ -45,6 +45,11 @@ namespace DarlingServer {
+ 		std::optional<Message> _deferredNotification = std::nullopt;
+ 		std::mutex _sendingMutex;
+ 		uint64_t _notificationCount = 0;
++		// one-shot timer that calls _sendQueued() again after ENOBUFS or ENOMEM (see MessageQueue::retryTimeoutMs());
++		// made the first time it is needed, guarded by _sendingMutex
++		std::shared_ptr<FD> _retryTimer;
++		std::shared_ptr<Monitor> _retryMonitor;
++		bool _monitoringStopped = false; // see _stopMonitoring(); guarded by _sendingMutex
+ 
+ 		Kqchan(std::shared_ptr<DarlingServer::Process> process);
+ 
+@@ -57,6 +62,17 @@ namespace DarlingServer {
+ 		void _sendNotification();
+ 		void _sendDeferredNotification();
+ 
++		/**
++		 * Sends the outbox until it is empty or the socket refuses a message. When the socket refused with ENOBUFS
++		 * or ENOMEM it arms the retry timer: those errors promise no writable event, so without the timer the
++		 * client would wait for ever for what is left in the outbox.
++		 */
++		void _sendQueued();
++		void _armSendRetry(int milliseconds);
++
++		// the peer is gone: stop watching the socket and the retry timer
++		void _stopMonitoring(std::shared_ptr<Monitor> socketMonitor);
++
+ 	public:
+ 		virtual ~Kqchan();
+ 
+diff --git a/internal-include/darlingserver/message.hpp b/internal-include/darlingserver/message.hpp
+index cfbc3cb..877a886 100644
+--- a/internal-include/darlingserver/message.hpp
++++ b/internal-include/darlingserver/message.hpp
+@@ -172,6 +172,9 @@ namespace DarlingServer {
+ 	class MessageQueue {
+ 	private:
+ 		std::deque<Message> _messages;
++
++		// the last sendMany() stopped with messages left because the kernel was out of memory (ENOBUFS, ENOMEM)
++		bool _outOfMemory = false;
+ 		mutable std::mutex _lock;
+ 		std::function<void()> _messageArrivalNotificationCallback = nullptr;
+ 
+@@ -212,7 +215,21 @@ namespace DarlingServer {
+ 
+ 		std::optional<Message> pop();
+ 
++		/**
++		 * Sends queued messages from the head until the queue is empty or the socket refuses one. Returns false when it
++		 * stopped with messages left. After EAGAIN the owner waits for the socket to become writable; after ENOBUFS or
++		 * ENOMEM it must retry on a timer (retryTimeoutMs()).
++		 */
+ 		bool sendMany(int socket);
++
++		/**
++		 * How soon the owner of the queue has to call sendMany() again, as an epoll_wait() timeout: a few milliseconds
++		 * when the last sendMany() stopped on ENOBUFS or ENOMEM, otherwise -1 (no limit).
++		 *
++		 * Those errors are not tied to anything that later makes the socket writable again, so no EPOLLOUT edge is promised.
++		 * Every client waits for its reply with no time limit, so one reply left in the queue for ever stalls all of them.
++		 */
++		int retryTimeoutMs() const;
+ 		bool receiveMany(int socket);
+ 
+ 		bool empty() const;
+diff --git a/internal-include/darlingserver/process.hpp b/internal-include/darlingserver/process.hpp
+index 96cdfa9..3af1148 100644
+--- a/internal-include/darlingserver/process.hpp
++++ b/internal-include/darlingserver/process.hpp
+@@ -131,7 +131,13 @@ namespace DarlingServer {
+ 		// so a lookup never issues the ioctl on a descriptor that another thread closed.
+ 		mutable std::mutex _mapsMutex;
+ 		mutable int _mapsFd = -1;
+-		bool _queryRegion(uintptr_t address, bool coveringOrNext, uintptr_t& start, uintptr_t& end, int& protection, bool& shared, uint64_t& offset) const;
++		// what a PROCMAP_QUERY lookup answered: a region, "no such region" (the kernel looked), or nothing (it could not be asked)
++		enum class RegionQuery {
++			found,
++			absent,
++			unavailable,
++		};
++		RegionQuery _queryRegion(uintptr_t address, bool coveringOrNext, uintptr_t& start, uintptr_t& end, int& protection, bool& shared, uint64_t& offset, uint64_t* device = nullptr, uint64_t* inode = nullptr, bool* anonShared = nullptr) const;
+ 		void _closeMapsDescriptor();
+ 
+ 		// `/proc/<pid>/smaps`, read front to back by regionResidency(). The kernel produces the text of one mapping
+@@ -153,6 +159,8 @@ namespace DarlingServer {
+ 		};
+ 		mutable std::mutex _smapsMutex;
+ 		mutable SmapsCursor _smaps;
++		// set by an exec: `_smaps` reads the replaced address space
++		mutable std::atomic<bool> _smapsStale{false};
+ 		bool _scanSmaps(uintptr_t startAddress, uint64_t& privateKiB, uint64_t& sharedKiB, bool& found) const;
+ 		void _closeSmapsDescriptor();
+ 		std::weak_ptr<Process> _parentProcess;
+@@ -220,8 +228,10 @@ namespace DarlingServer {
+ 		 * before the fork. The child may check in after that process has died, when the kernel has already made the
+ 		 * child the reaper's, so the parent recorded here is the one the child names rather than the one the kernel
+ 		 * reports. Zero means the caller does not know it.
++		 * Takes ownership of `pipe`, or opens a pidfd if it is empty. The descriptor
++		 * is closed if construction fails.
+ 		 */
+-		Process(ID id, NSID nsid, Architecture architecture, int pipe = -1, bool forkChild = false, NSID forkParentNSID = 0);
++		Process(ID id, NSID nsid, Architecture architecture, FD pipe = FD(), bool forkChild = false, NSID forkParentNSID = 0);
+ 		Process(KernelProcessConstructorTag tag);
+ 		~Process();
+ 
+diff --git a/internal-include/darlingserver/registry.hpp b/internal-include/darlingserver/registry.hpp
+index 26bbb8f..9a2d09e 100644
+--- a/internal-include/darlingserver/registry.hpp
++++ b/internal-include/darlingserver/registry.hpp
+@@ -28,6 +28,8 @@
+ #include <shared_mutex>
+ #include <optional>
+ #include <functional>
++#include <array>
++#include <tuple>
+ 
+ #include <sys/types.h>
+ 
+@@ -45,18 +47,68 @@ namespace DarlingServer {
+ 		std::unordered_map<typename Entry::NSID, std::shared_ptr<Entry>> _nsmap;
+ 		std::unordered_map<EternalID, std::shared_ptr<Entry>> _emap;
+ 		// this is only accessed with the lock held, so no need for atomics
+-		uint64_t _eternalCounter;
++		uint64_t _eternalCounter = 0;
+ 		mutable std::shared_mutex _rwlock;
+ 
+ 		// sometimes, the factory used with registerIfAbsent needs to be able to look up other entries
+ 		// (and the factory is called with the lock held, so trying to acquire the lock again would be a deadlock)
+-		static thread_local bool _registeringWithLockHeld;
++		struct FactoryScope;
++		static thread_local const FactoryScope* _factoryScope;
++		struct FactoryScope {
++			const Registry* registry;
++			const FactoryScope* previous;
++			explicit FactoryScope(const Registry* owner): registry(owner), previous(_factoryScope) {
++				_factoryScope = this;
++			}
++			~FactoryScope() { _factoryScope = previous; }
++			FactoryScope(const FactoryScope&) = delete;
++			FactoryScope& operator=(const FactoryScope&) = delete;
++		};
++
++		bool _factoryOwnsLock() const {
++			for (auto scope = _factoryScope; scope; scope = scope->previous) {
++				if (scope->registry == this) return true;
++			}
++			return false;
++		}
++
++		using RetiredEntries = std::array<std::shared_ptr<Entry>, 3>;
++		void _publishEntry(const std::shared_ptr<Entry>& entry, RetiredEntries& retired) {
++			auto byID = _map.end();
++			auto byNSID = _nsmap.end();
++			auto byEternalID = _emap.end();
++			bool addedID = false, addedNSID = false, addedEternalID = false;
++			try {
++				// Prepare every potentially allocating slot before changing an old
++				// value or the entry's identity. No lookup can observe these empty
++				// slots while the caller holds the registry's exclusive lock.
++				std::tie(byID, addedID) = _map.try_emplace(entry->id(), nullptr);
++				std::tie(byNSID, addedNSID) = _nsmap.try_emplace(entry->nsid(), nullptr);
++				std::tie(byEternalID, addedEternalID) = _emap.try_emplace(_eternalCounter, nullptr);
++			} catch (...) {
++				if (addedEternalID) _emap.erase(byEternalID);
++				if (addedNSID) _nsmap.erase(byNSID);
++				if (addedID) _map.erase(byID);
++				throw;
++			}
++
++			// Process and Thread identity setters are scalar assignments. The
++			// remaining pointer moves/copies cannot allocate. Keep any displaced
++			// owners alive until the caller has released the registry lock.
++			entry->_setEternalID(_eternalCounter++);
++			retired = {std::move(byID->second), std::move(byNSID->second), std::move(byEternalID->second)};
++			byID->second = entry;
++			byNSID->second = entry;
++			byEternalID->second = entry;
++		}
+ 
+ 	public:
+ 		using ID = typename Entry::ID;
+ 		using NSID = typename Entry::NSID;
+ 
+ 		std::shared_ptr<Entry> registerIfAbsent(NSID nsid, std::function<std::shared_ptr<Entry>()> entryFactory) {
++			std::shared_ptr<Entry> entry;
++			RetiredEntries retired;
+ 			std::unique_lock lock(_rwlock);
+ 
+ 			auto it2 = _nsmap.find(nsid);
+@@ -64,35 +116,29 @@ namespace DarlingServer {
+ 				return (*it2).second;
+ 			}
+ 
+-			_registeringWithLockHeld = true;
+-			auto entry = entryFactory();
+-			_registeringWithLockHeld = false;
++			{
++				FactoryScope registration(this);
++				entry = entryFactory();
++			}
+ 
+ 			if (!entry) {
+ 				return nullptr;
+ 			}
+ 
+-			entry->_setEternalID(_eternalCounter++);
+-
+-			_map[entry->id()] = entry;
+-			_nsmap[entry->nsid()] = entry;
+-			_emap[entry->eternalID()] = entry;
++			_publishEntry(entry, retired);
+ 
+ 			return entry;
+ 		};
+ 
+ 		bool registerEntry(std::shared_ptr<Entry> entry, bool replace = false) {
++			RetiredEntries retired;
+ 			std::unique_lock lock(_rwlock);
+ 
+ 			if (!replace && (_map.find(entry->id()) != _map.end() || _nsmap.find(entry->nsid()) != _nsmap.end())) {
+ 				return false;
+ 			}
+ 
+-			entry->_setEternalID(_eternalCounter++);
+-
+-			_map[entry->id()] = entry;
+-			_nsmap[entry->nsid()] = entry;
+-			_emap[entry->eternalID()] = entry;
++			_publishEntry(entry, retired);
+ 			return true;
+ 		};
+ 
+@@ -212,7 +258,7 @@ namespace DarlingServer {
+ 		std::optional<std::shared_ptr<Entry>> lookupEntryByID(ID id) {
+ 			std::shared_lock lock(_rwlock, std::defer_lock);
+ 
+-			if (!_registeringWithLockHeld) {
++			if (!_factoryOwnsLock()) {
+ 				lock.lock();
+ 			}
+ 
+@@ -227,7 +273,7 @@ namespace DarlingServer {
+ 		std::optional<std::shared_ptr<Entry>> lookupEntryByNSID(ID nsid) {
+ 			std::shared_lock lock(_rwlock, std::defer_lock);
+ 
+-			if (!_registeringWithLockHeld) {
++			if (!_factoryOwnsLock()) {
+ 				lock.lock();
+ 			}
+ 
+@@ -242,7 +288,7 @@ namespace DarlingServer {
+ 		std::optional<std::shared_ptr<Entry>> lookupEntryByEternalID(EternalID eid) {
+ 			std::shared_lock lock(_rwlock, std::defer_lock);
+ 
+-			if (!_registeringWithLockHeld) {
++			if (!_factoryOwnsLock()) {
+ 				lock.lock();
+ 			}
+ 
+@@ -301,7 +347,7 @@ namespace DarlingServer {
+ };
+ 
+ template<class T>
+-thread_local bool DarlingServer::Registry<T>::_registeringWithLockHeld = false;
++thread_local const typename DarlingServer::Registry<T>::FactoryScope* DarlingServer::Registry<T>::_factoryScope = nullptr;
+ 
+ #include <darlingserver/process.hpp>
+ #include <darlingserver/thread.hpp>
+diff --git a/internal-include/darlingserver/server.hpp b/internal-include/darlingserver/server.hpp
+index f109e14..f97d04b 100644
+--- a/internal-include/darlingserver/server.hpp
++++ b/internal-include/darlingserver/server.hpp
+@@ -48,9 +48,6 @@ namespace DarlingServer {
+ 		bool _canWrite = true;
+ 		bool _listenerWriteInterest = false;
+ 		int _wakeupFD;
+-		// x86Sim: what the eventfd is armed with now, and whether it fired since (the loop re-arms only then)
+-		uint32_t _wakeupEvents = 0;
+-		bool _wakeupFired = true;
+ 		// After a call, the main loop can look for more work without sleeping (epoll_wait with a zero timeout) for
+ 		// up to _spinNs, as the next call of a busy client often comes within a few microseconds and sleeping and being
+ 		// woken for it costs about as much as the call itself. It does so only while calls come close together: when
+diff --git a/internal-include/darlingserver/thread.hpp b/internal-include/darlingserver/thread.hpp
+index e7e3660..5162085 100644
+--- a/internal-include/darlingserver/thread.hpp
++++ b/internal-include/darlingserver/thread.hpp
+@@ -154,6 +154,11 @@ namespace DarlingServer {
+ 		bool _handlingInterruptedCall = false;
+ 		dtape_semaphore_t* _s2cInterruptEnterSemaphore = nullptr;
+ 		dtape_semaphore_t* _s2cInterruptExitSemaphore = nullptr;
++		// S2C calls on this thread (and wake-ups of their waits) under way; the S2C semaphores are not destroyed while
++		// there are any (see `_s2cPin()`); guarded by `_rwlock`
++		size_t _s2cPins = 0;
++		// the thread was released: its S2C semaphores are destroyed when the last pin goes; guarded by `_rwlock`
++		bool _s2cRetired = false;
+ 		bool _deferReplyForS2C = false;
+ 		std::optional<Message> _deferredReply = std::nullopt;
+ 
+@@ -187,6 +192,12 @@ namespace DarlingServer {
+ 		friend struct ::DTapeHooks;
+ 
+ 		std::optional<Message> _s2cPerform(Message&& call, dserver_s2c_msgnum_t expectedReplyNumber, size_t expectedReplySize, int& outErrno, size_t staleMappingLength = 0, bool staleMappingReusable = false);
++		std::optional<Message> _s2cPerformPinned(Message&& call, dserver_s2c_msgnum_t expectedReplyNumber, size_t expectedReplySize, int& outErrno, size_t staleMappingLength, bool staleMappingReusable);
++		bool _s2cPin(bool evenIfDead);
++		void _s2cUnpin();
++		void _s2cRetire();
++		void _s2cWakeForDeath();
++		bool _s2cFailIfDead(dtape_semaphore_t* wokenFrom, bool holdsPerformToken, int& outErrno);
+ 		void _s2cNoteStaleMapping(const Message& staleReply, size_t length, bool reusable);
+ 		void _s2cUndoStaleMappings();
+ 		uintptr_t _takeReusableStaleMapping(size_t length);
+@@ -271,6 +282,14 @@ namespace DarlingServer {
+ 		void resume();
+ 		void terminate();
+ 
++		/**
++		 * Drops the continuation the current thread is running, and so whatever it holds (x86Sim). For a function that
++		 * never returns from its continuation, as a kernel async runner ending with terminate(): otherwise anything
++		 * the continuation holds, including a reference on the thread itself, is never released.
++		 * Only for the current thread.
++		 */
++		void releaseCurrentContinuation();
++
+ 		void setThreadHandles(uintptr_t pthreadHandle, uintptr_t dispatchQueueAddress, uintptr_t cancelMarkedAddress);
+ 
+ 		int pthreadCanceled(int action);
+@@ -383,6 +402,20 @@ namespace DarlingServer {
+ 		 */
+ 		static void kernelSync(std::function<void()> fn);
+ 
++		/**
++		 * Runs the given function on a host thread set aside for blocking work and returns once it has returned,
++		 * rethrowing what it throws.
++		 *
++		 * On a microthread, the microthread is suspended meanwhile, so the server goes on with other calls instead of
++		 * waiting for the function. Anywhere else (or with interrupts disabled), the function runs right here.
++		 *
++		 * The function runs alongside other calls: it may only use state that is safe to use from any thread
++		 * (e.g. guarded by a native lock), never duct-taped code. It must not refer to the caller's stack either
++		 * (capture by value, return results through the heap): a new call that replaces the suspended one discards
++		 * the microthread's stack while the function may still be running.
++		 */
++		static void runBlocking(std::function<void()> fn);
++
+ 		static void interruptDisable();
+ 		static void interruptEnable();
+ 
+diff --git a/sq/mach-sq.c b/sq/mach-sq.c
+index 37e7f2d..a4d270c 100644
+--- a/sq/mach-sq.c
++++ b/sq/mach-sq.c
+@@ -68,12 +68,10 @@ static inline bool dsq_still_queued(uint32_t seq_after, uint64_t d)
+ 
+ uint32_t dsq_stamp_next(const dsq_view_t* v)
+ {
+-	for (;;)
+-	{
+-		uint32_t s = __atomic_add_fetch(&v->q->stamp, 1, __ATOMIC_RELAXED);
+-		if (s != 0)
+-			return s;
+-	}
++	// 0 is never a stamp; it gives 1 rather than another turn: the task can write the counter, and could keep the
++	// server here (holding the region's lock) by setting it back to UINT32_MAX
++	uint32_t s = __atomic_add_fetch(&v->q->stamp, 1, __ATOMIC_RELAXED);
++	return s != 0 ? s : 1;
+ }
+ 
+ int dsq_publish(const dsq_view_t* v, uint32_t slot, uint32_t index, uint32_t epoch, uint32_t qlimit,
+diff --git a/src/call.cpp b/src/call.cpp
+index fbfa006..4da88f8 100644
+--- a/src/call.cpp
++++ b/src/call.cpp
+@@ -91,7 +91,7 @@ static void x86sim_rpcstats_tick(unsigned number) {
+ 		if (was) {
+ 			FILE* f = fopen(logPath.c_str(), "a");
+ 			if (f) {
+-				fprintf(f, "t=%lld calls", (long long)sec);
++				fprintf(f, "t=%lld pid=%d calls", (long long)sec, (int)getpid());
+ 				for (int i = 0; i < 512; i++) { uint64_t c = x86sim_calls[i].exchange(0); if (c) fprintf(f, " %d:%llu", i, (unsigned long long)c); }
+ 				fprintf(f, " | shapes");
+ 				for (int i = 0; i < 10; i++) fprintf(f, " %llu", (unsigned long long)x86sim_shapes[i].exchange(0));
+@@ -135,14 +135,14 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
+ 		process = processRegistry().registerIfAbsent(header->pid, [&]() {
+ 			std::shared_ptr<Process> tmp = nullptr;
+ 
+-			int lifetimePipe = -1;
++			FD lifetimePipe;
+ 			bool forkChild = false;
+ 			Process::NSID forkParentNSID = 0;
+ 
+ 			if (header->number == dserver_callnum_checkin) {
+ 				auto checkinCall = reinterpret_cast<dserver_rpc_call_checkin_t*>(header);
+ 				if (checkinCall->body.lifetime_listener_pipe != -1) {
+-					lifetimePipe = requestMessage.extractDescriptorAtIndex(checkinCall->body.lifetime_listener_pipe);
++					lifetimePipe = FD(requestMessage.extractDescriptorAtIndex(checkinCall->body.lifetime_listener_pipe));
+ 					checkinCall->body.lifetime_listener_pipe = -1;
+ 				}
+ 				forkChild = checkinCall->body.is_fork;
+@@ -150,7 +150,7 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
+ 			}
+ 
+ 			try {
+-				tmp = std::make_shared<Process>(requestMessage.pid(), header->pid, static_cast<Process::Architecture>(header->architecture), lifetimePipe, forkChild, forkParentNSID);
++				tmp = std::make_shared<Process>(requestMessage.pid(), header->pid, static_cast<Process::Architecture>(header->architecture), std::move(lifetimePipe), forkChild, forkParentNSID);
+ 			} catch (std::system_error e) {
+ 				return tmp;
+ 			}
+@@ -1890,35 +1890,47 @@ void DarlingServer::Call::Groups::processCall() {
+ 	_sendReply(code, oldGroups.size());
+ };
+ 
++// A debug list is written into a memory file, rewound and sent. It used to go into a fresh pipe before the reply that
++// hands the reader its end, so a list longer than the pipe's buffer (64 KiB: a process with a few thousand ports)
++// blocked the server's thread in write() for good.
++static int debugListFile(int* fd) {
++	*fd = memfd_create("dserver-debug-list", MFD_CLOEXEC);
++	return *fd >= 0 ? 0 : -errno;
++}
++
++static void debugListRewind(int fd) {
++	if (fd >= 0)
++		lseek(fd, 0, SEEK_SET);
++}
++
+ void DarlingServer::Call::DebugListProcesses::processCall() {
+ 	int code = 0;
+ 	auto processes = processRegistry().copyEntries();
+-	int pipes[2] = {-1, -1};
++	int fd = -1;
+ 
+-	code = pipe(pipes);
++	code = debugListFile(&fd);
+ 	if (code == 0) {
+ 		for (const auto& process: processes) {
+ 			dserver_debug_process_t debugProcess;
+ 			debugProcess.pid = process->nsid();
+ 			debugProcess.port_count = dtape_debug_task_port_count(process->_dtapeTask);
+-			write(pipes[1], &debugProcess, sizeof(debugProcess));
++			write(fd, &debugProcess, sizeof(debugProcess));
+ 		}
+-
+-		close(pipes[1]);
+ 	}
+ 
+-	_sendReply(code, processes.size(), pipes[0]);
++	debugListRewind(fd);
++	_sendReply(code, processes.size(), fd);
+ };
+ 
+ void DarlingServer::Call::DebugListPorts::processCall() {
+ 	int code = 0;
+ 	uint64_t portCount = 0;
+-	int pipes[2] = {-1, -1};
++	int fd = -1;
+ 
+ 	if (auto maybeProcess = processRegistry().lookupEntryByNSID(_body.process)) {
+ 		auto process = *maybeProcess;
+ 
+-		code = pipe(pipes);
++		code = debugListFile(&fd);
+ 		if (code == 0) {
+ 			portCount = dtape_debug_task_list_ports(process->_dtapeTask, [](void* context, const dtape_debug_port_t* port) {
+ 				int& writeFD = *(int*)context;
+@@ -1932,24 +1944,25 @@ void DarlingServer::Call::DebugListPorts::processCall() {
+ 				write(writeFD, &debugPort, sizeof(debugPort));
+ 
+ 				return true;
+-			}, &pipes[1]);
++			}, &fd);
+ 		}
+ 	} else {
+ 		code = -ESRCH;
+ 	}
+ 
+-	_sendReply(code, portCount, pipes[0]);
++	debugListRewind(fd);
++	_sendReply(code, portCount, fd);
+ };
+ 
+ void DarlingServer::Call::DebugListMembers::processCall() {
+ 	int code = 0;
+ 	uint64_t portCount = 0;
+-	int pipes[2] = {-1, -1};
++	int fd = -1;
+ 
+ 	if (auto maybeProcess = processRegistry().lookupEntryByNSID(_body.process)) {
+ 		auto process = *maybeProcess;
+ 
+-		code = pipe(pipes);
++		code = debugListFile(&fd);
+ 		if (code == 0) {
+ 			portCount = dtape_debug_portset_list_members(process->_dtapeTask, _body.portset, [](void* context, const dtape_debug_port_t* port) {
+ 				int& writeFD = *(int*)context;
+@@ -1963,24 +1976,25 @@ void DarlingServer::Call::DebugListMembers::processCall() {
+ 				write(writeFD, &debugPort, sizeof(debugPort));
+ 
+ 				return true;
+-			}, &pipes[1]);
++			}, &fd);
+ 		}
+ 	} else {
+ 		code = -ESRCH;
+ 	}
+ 
+-	_sendReply(code, portCount, pipes[0]);
++	debugListRewind(fd);
++	_sendReply(code, portCount, fd);
+ };
+ 
+ void DarlingServer::Call::DebugListMessages::processCall() {
+ 	int code = 0;
+ 	uint64_t portCount = 0;
+-	int pipes[2] = {-1, -1};
++	int fd = -1;
+ 
+ 	if (auto maybeProcess = processRegistry().lookupEntryByNSID(_body.process)) {
+ 		auto process = *maybeProcess;
+ 
+-		code = pipe(pipes);
++		code = debugListFile(&fd);
+ 		if (code == 0) {
+ 			portCount = dtape_debug_port_list_messages(process->_dtapeTask, _body.port, [](void* context, const dtape_debug_message_t* port) {
+ 				int& writeFD = *(int*)context;
+@@ -1992,13 +2006,14 @@ void DarlingServer::Call::DebugListMessages::processCall() {
+ 				write(writeFD, &debugMessage, sizeof(debugMessage));
+ 
+ 				return true;
+-			}, &pipes[1]);
++			}, &fd);
+ 		}
+ 	} else {
+ 		code = -ESRCH;
+ 	}
+ 
+-	_sendReply(code, portCount, pipes[0]);
++	debugListRewind(fd);
++	_sendReply(code, portCount, fd);
+ };
+ 
+ void DarlingServer::Call::HostPid::processCall() {
+diff --git a/src/darlingserver.cpp b/src/darlingserver.cpp
+index 64253a3..b6dc4fb 100644
+--- a/src/darlingserver.cpp
++++ b/src/darlingserver.cpp
+@@ -291,13 +291,14 @@ static void detachStdio(void)
+ 		close(fd);
+ }
+ 
+-// x86Sim: the server's end always leaves a line in its log (<prefix>/private/var/log/dserver.log). Twice in ~6 hours
+-// of use darlingserver was gone with no core and nothing in its log, so every app froze with nothing to go on. After
+-// the server detaches from the launcher, its stdout and stderr go to the log instead of /dev/null (a duct-tape
+-// panic's text, "Server exited main loop!", std::terminate's "terminate called after throwing ...", glibc's malloc
+-// and stack-protector aborts); a fatal signal is logged with a backtrace before the default action (the core is still
+-// dumped); a terminating signal is logged with the pid and uid that sent it; exit() is logged with its status. Only a
+-// SIGKILL (OOM killer, a kill -9) leaves nothing here: then look in the kernel's log (journalctl -k: "Killed process").
++// The server's end always leaves a line in its log (<prefix>/private/var/log/dserver.log), so that a server that
++// went away while applications froze can be told apart from one that hung. After the server detaches from the
++// launcher, its stdout and stderr go to the log instead of /dev/null (a duct-tape panic's text, "Server exited main
++// loop!", std::terminate's "terminate called after throwing ...", glibc's malloc and stack-protector aborts). With
++// DSERVER_LOG_STDERR set, log messages therefore appear twice in the log. A fatal signal is logged with a backtrace
++// before the default action (the core is still dumped); a terminating signal is logged with the pid and uid that sent
++// it; exit() is logged with its status. Only a SIGKILL (OOM killer, a kill -9) leaves nothing here: then look in
++// the kernel's log (journalctl -k: "Killed process").
+ static int g_evidenceFd = -1;
+ 
+ static void evidenceWrite(const char* s) {
+@@ -361,9 +362,11 @@ static void evidenceFatal(int sig, siginfo_t* si, void*) {
+ 		backtrace_symbols_fd(frames, n, g_evidenceFd);
+ 	}
+ 	signal(sig, SIG_DFL);
+-	// a fault the kernel raised happens again on return, now with the default action (the core shows where);
+-	// a sent one (abort()'s raise, a kill) is raised again
+-	if (si && si->si_code > 0 && sig != SIGABRT) {
++	// a fault the kernel raised (SEGV, BUS, ILL, FPE) happens again on return, now with the default action (the core
++	// shows where); everything else (abort()'s raise, a kill, a breakpoint trap or a seccomp SIGSYS, which would not
++	// happen again) is raised again
++	bool refaults = sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE;
++	if (refaults && si && si->si_code > 0) {
+ 		return;
+ 	}
+ 	raise(sig);
+diff --git a/src/kqchan.cpp b/src/kqchan.cpp
+index 8cf23d3..4a712a7 100644
+--- a/src/kqchan.cpp
++++ b/src/kqchan.cpp
+@@ -5,7 +5,9 @@
+ #include <darlingserver/logging.hpp>
+ 
+ #include <sys/socket.h>
++#include <sys/timerfd.h>
+ #include <fcntl.h>
++#include <algorithm>
+ #include <atomic>
+ #include <cstddef>
+ #include <cstring>
+@@ -29,6 +31,15 @@ DarlingServer::Kqchan::Kqchan(std::shared_ptr<DarlingServer::Process> process):
+ 
+ DarlingServer::Kqchan::~Kqchan() {
+ 	kqchanLog.debug() << *this << ": Destroying kqchan" << kqchanLog.endLog;
++
++	// a channel freed without its peer hanging up (its process died) never reaches _stopMonitoring()
++	if (_retryMonitor) {
++		try {
++			Server::sharedInstance().removeMonitor(_retryMonitor);
++		} catch (const std::exception& e) {
++			kqchanLog.error() << "Failed to remove the send retry monitor of a destroyed kqchan: " << e.what() << kqchanLog.endLog;
++		}
++	}
+ };
+ 
+ uintptr_t DarlingServer::Kqchan::_idForProcess() const {
+@@ -79,15 +90,11 @@ int DarlingServer::Kqchan::setup() {
+ 			return;
+ 		}
+ 
+-		std::unique_lock lock(self->_sendingMutex);
+-
+ 		kqchanLog.debug() << *self << ": Got messages to send, attempting to send them" << kqchanLog.endLog;
+ 
+ 		// we probably won't be sending very many messages at once;
+ 		// we can send all the messages in the same context that they were pushed
+-		do {
+-			self->_canSend = self->_outbox.sendMany(self->_socket->fd());
+-		} while (self->_canSend && !self->_outbox.empty());
++		self->_sendQueued();
+ 	});
+ 
+ 	_monitor = std::make_shared<Monitor>(_socket, Monitor::Event::Readable | Monitor::Event::Writable | Monitor::Event::HangUp, true, false, [weakThis](std::shared_ptr<Monitor> monitor, Monitor::Event event) {
+@@ -105,7 +112,7 @@ int DarlingServer::Kqchan::setup() {
+ 			kqchanLog.debug() << *self << ": Peer hung up their socket; cleaning up monitor and kqchan" << kqchanLog.endLog;
+ 
+ 			// stop monitoring the socket (we're not gonna get any more events out of it)
+-			Server::sharedInstance().removeMonitor(monitor);
++			self->_stopMonitoring(monitor);
+ 
+ 			// and unregister ourselves from the process (if it still exists)
+ 			// (which means the instance should be freed once we return)
+@@ -133,7 +140,7 @@ int DarlingServer::Kqchan::setup() {
+ 				// must not take down the whole server: drop the channel as if the peer had hung up
+ 				kqchanLog.error() << *self << ": Failed to process incoming messages (" << e.what() << "); closing the kqchan" << kqchanLog.endLog;
+ 
+-				Server::sharedInstance().removeMonitor(monitor);
++				self->_stopMonitoring(monitor);
+ 
+ 				if (auto process = self->_process.lock()) {
+ 					process->unregisterKqchan(self);
+@@ -147,12 +154,8 @@ int DarlingServer::Kqchan::setup() {
+ 			// we can now send messages again;
+ 			// send as many messages as we can
+ 
+-			std::unique_lock lock(self->_sendingMutex);
+-
+ 			kqchanLog.debug() << *self << ": socket is now writable; sending all pending outgoing messages" << kqchanLog.endLog;
+-			do {
+-				self->_canSend = self->_outbox.sendMany(self->_socket->fd());
+-			} while (self->_canSend  && !self->_outbox.empty());
++			self->_sendQueued();
+ 		}
+ 	});
+ 
+@@ -161,6 +164,93 @@ int DarlingServer::Kqchan::setup() {
+ 	return fds[1];
+ };
+ 
++void DarlingServer::Kqchan::_sendQueued() {
++	std::unique_lock lock(_sendingMutex);
++
++	do {
++		_canSend = _outbox.sendMany(_socket->fd());
++	} while (_canSend && !_outbox.empty());
++
++	int retryMs = _outbox.retryTimeoutMs();
++
++	if (retryMs >= 0) {
++		try {
++			_armSendRetry(retryMs);
++		} catch (const std::exception& e) {
++			// nothing else wakes us for these errors; the next message pushed or writable event still sends the outbox
++			kqchanLog.error() << *this << ": Cannot arm the send retry timer (" << e.what() << "); queued messages wait for the next send" << kqchanLog.endLog;
++		}
++	}
++};
++
++// the caller holds _sendingMutex
++void DarlingServer::Kqchan::_armSendRetry(int milliseconds) {
++	if (_monitoringStopped) {
++		// the peer is gone or the channel was closed; nobody needs the rest of the outbox
++		return;
++	}
++
++	if (!_retryTimer) {
++		int fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
++
++		if (fd < 0) {
++			throw std::system_error(errno, std::generic_category(), "Failed to create the send retry timer");
++		}
++
++		auto timer = std::make_shared<FD>(fd);
++		std::weak_ptr<Kqchan> weakThis = sharedFromRoot();
++
++		auto monitor = std::make_shared<Monitor>(timer, Monitor::Event::Readable, false, false, [weakThis](std::shared_ptr<Monitor> timerMonitor, Monitor::Event event) {
++			auto self = weakThis.lock();
++
++			if (!self) {
++				return;
++			}
++
++			// clear the expiration so the level-triggered monitor stops firing
++			uint64_t expirations;
++			if (read(timerMonitor->fd()->fd(), &expirations, sizeof(expirations)) < 0 && errno != EAGAIN) {
++				kqchanLog.error() << *self << ": Failed to read the send retry timer: " << strerror(errno) << kqchanLog.endLog;
++			}
++
++			kqchanLog.debug() << *self << ": send retry timer expired; sending the outbox again" << kqchanLog.endLog;
++			self->_sendQueued();
++		});
++
++		Server::sharedInstance().addMonitor(monitor);
++
++		_retryTimer = std::move(timer);
++		_retryMonitor = std::move(monitor);
++	}
++
++	// a zero delay would disarm the timer instead of firing it
++	milliseconds = std::max(milliseconds, 1);
++
++	struct itimerspec spec = {};
++	spec.it_value.tv_sec = milliseconds / 1000;
++	spec.it_value.tv_nsec = (milliseconds % 1000) * 1000000L;
++
++	if (timerfd_settime(_retryTimer->fd(), 0, &spec, NULL) < 0) {
++		throw std::system_error(errno, std::generic_category(), "Failed to arm the send retry timer");
++	}
++};
++
++void DarlingServer::Kqchan::_stopMonitoring(std::shared_ptr<Monitor> socketMonitor) {
++	std::shared_ptr<Monitor> retryMonitor;
++
++	{
++		std::unique_lock lock(_sendingMutex);
++		_monitoringStopped = true;
++		retryMonitor = std::move(_retryMonitor);
++	}
++
++	Server::sharedInstance().removeMonitor(socketMonitor);
++
++	if (retryMonitor) {
++		Server::sharedInstance().removeMonitor(retryMonitor);
++	}
++};
++
+ void DarlingServer::Kqchan::_sendNotification() {
+ 	x86sim_rpcstat_slot(502);
+ 	std::unique_lock lock(_notificationMutex);
+@@ -951,6 +1041,22 @@ void DarlingServer::Kqchan::Process::_notify(uint32_t event, int64_t data) {
+ 
+ 	kqchanProcLog.debug() << *this << ": notified with {event=" << event << ",data=" << data << "}" << kqchanProcLog.endLog;
+ 
++	// Only queue events the listener can receive. A notification makes the listener's kqueue
++	// readable, and on macOS a kqueue is only readable when kevent() has an event to return:
++	// a program that then calls kevent() without a timeout would wait forever if the event
++	// were dropped on read (e.g. NOTE_FORK/NOTE_EXEC of a process watched for NOTE_EXIT only).
++	// NOTE_EXIT is always queued (the knote is removed on it), and NOTE_FORK/NOTE_CHILD with
++	// NOTE_TRACK (the child is followed even if the listener did not ask for NOTE_FORK).
++	{
++		std::unique_lock lock(_mutex);
++		bool wanted = (event & _flags) != 0 || event == NOTE_EXIT ||
++			((event & (NOTE_FORK | NOTE_CHILD)) != 0 && (_flags & NOTE_TRACK) != 0);
++		if (!wanted) {
++			kqchanProcLog.debug() << *this << ": listener is not interested in this event; ignoring it" << kqchanProcLog.endLog;
++			return;
++		}
++	}
++
+ 	newEvent.data = data;
+ 	newEvent.events = event;
+ 	newEvent.newKqchan = nullptr;
+diff --git a/src/logging.cpp b/src/logging.cpp
+index 32b5ebc..bcd4101 100644
+--- a/src/logging.cpp
++++ b/src/logging.cpp
+@@ -52,7 +52,12 @@ DarlingServer::Log::Stream::Stream(Type type, const Log& log):
+ 	{};
+ 
+ DarlingServer::Log::Stream::~Stream() {
+-	*this << endLog;
++	// Flushing is best effort during destruction, including exception unwinding.
++	// Exceptions from explicit endLog calls still reach their caller.
++	try {
++		*this << endLog;
++	} catch (...) {
++	}
+ };
+ 
+ DarlingServer::Log::Stream& DarlingServer::Log::Stream::operator<<(EndLog value) {
+diff --git a/src/message.cpp b/src/message.cpp
+index 0343533..c006731 100644
+--- a/src/message.cpp
++++ b/src/message.cpp
+@@ -24,6 +24,7 @@
+ #include <stdexcept>
+ #include <new>
+ #include <mutex>
++#include <atomic>
+ #include <system_error>
+ #include <darlingserver/logging.hpp>
+ #include <cstring>
+@@ -600,6 +601,8 @@ void DarlingServer::MessageQueue::pushOrSend(Message&& message, int socket) {
+ 
+ bool DarlingServer::MessageQueue::_sendManyLocked(int socket) {
+ 	bool canSendMore = true;
++	const bool wasOutOfMemory = _outOfMemory;
++	_outOfMemory = false;
+ 	struct mmsghdr mmsgs[16];
+ 	size_t len = 0;
+ 	int ret = 0;
+@@ -634,20 +637,33 @@ bool DarlingServer::MessageQueue::_sendManyLocked(int socket) {
+ 		ret = sendmmsg(socket, mmsgs, len, MSG_DONTWAIT | MSG_NOSIGNAL);
+ 
+ 		if (ret < 0) {
+-			if (errno == EAGAIN) {
++			const int err = errno;
++			if (err == EAGAIN) {
+ 				canSendMore = false;
+ 				break;
+-			} else if (errno == EINTR) {
++			} else if (err == EINTR) {
+ 				ret = 0;
+-			} else if (errno == ENOBUFS || errno == ENOMEM) {
++			} else if (err == ENOBUFS || err == ENOMEM) {
++				// logged once per stall, not at every retry
++				if (!wasOutOfMemory) {
++					static std::atomic<uint64_t> stalls{0};
++					messageLog.error() << "Cannot send replies (" << strerror(err) << "); retrying shortly (" << ++stalls << " stalls so far)" << messageLog.endLog;
++				}
++				_outOfMemory = true;
+ 				canSendMore = false;
+ 				break;
+-			} else if (errno == EBADF || errno == ENOTSOCK || errno == EFAULT) {
+-				throw std::system_error(errno, std::generic_category(), "Failed to send messages through socket");
++			} else if (err == EBADF || err == ENOTSOCK || err == EFAULT) {
++				throw std::system_error(err, std::generic_category(), "Failed to send messages through socket");
+ 			} else {
+ 				// sendmmsg reports an error only for the first message, so the failure belongs to that message's
+ 				// destination (e.g. its peer died or its address is unusable); drop it and keep sending the rest.
+-				messageLog.warning() << "Dropping outgoing message: " << strerror(errno) << messageLog.endLog;
++				if (err == ENOENT || err == ECONNREFUSED) {
++					// the client is gone, nobody waits for this reply
++					messageLog.warning() << "Dropping outgoing message: " << strerror(err) << messageLog.endLog;
++				} else {
++					static std::atomic<uint64_t> dropped{0};
++					messageLog.error() << "Dropping outgoing message (its client gets no reply): " << strerror(err) << " (" << ++dropped << " so far)" << messageLog.endLog;
++				}
+ 				_messages.pop_front();
+ 				ret = 0;
+ 			}
+@@ -665,6 +681,12 @@ bool DarlingServer::MessageQueue::_sendManyLocked(int socket) {
+ 	return canSendMore;
+ };
+ 
++int DarlingServer::MessageQueue::retryTimeoutMs() const {
++	static constexpr int outOfMemoryMs = 2;
++	std::scoped_lock lock(_lock);
++	return (_outOfMemory && !_messages.empty()) ? outOfMemoryMs : -1;
++};
++
+ bool DarlingServer::MessageQueue::receiveMany(int socket) {
+ 	bool canReadMore = true;
+ 	std::unique_lock lock(_lock);
+@@ -709,7 +731,8 @@ bool DarlingServer::MessageQueue::receiveMany(int socket) {
+ 			if (mmsgs[i].msg_hdr.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) {
+ 				// body or descriptor set did not fit; dropping it here lets its destructor close the received descriptors
+ 				// (the slot is kept between rounds: replace it, or its descriptors would stay open)
+-				messageLog.warning() << "Dropping incoming message that did not fit the receive buffer (flags " << mmsgs[i].msg_hdr.msg_flags << ")" << messageLog.endLog;
++				static std::atomic<uint64_t> dropped{0};
++				messageLog.error() << "Dropping incoming message that did not fit the receive buffer (flags " << mmsgs[i].msg_hdr.msg_flags << "; its client gets no reply; " << ++dropped << " so far)" << messageLog.endLog;
+ 				messages[i] = Message();
+ 				continue;
+ 			}
+diff --git a/src/process.cpp b/src/process.cpp
+index 0328c90..8392132 100644
+--- a/src/process.cpp
++++ b/src/process.cpp
+@@ -29,6 +29,7 @@
+ #include <kern/cs_blobs.h>
+ 
+ #include <fstream>
++#include <optional>
+ #include <sstream>
+ #include <utility> // x86Sim
+ #include <vector> // x86Sim
+@@ -49,17 +50,17 @@
+ 
+ static DarlingServer::Log processLog("process");
+ 
+-DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, int pipe, bool forkChild, NSID forkParentNSID):
++DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, FD pipe, bool forkChild, NSID forkParentNSID):
+ 	_pid(id),
+ 	_nspid(nsid),
+ 	_architecture(architecture)
+ {
+-	int pidfd = (pipe >= 0) ? pipe : syscall(SYS_pidfd_open, _pid, 0);
+-	if (pidfd < 0) {
++	FD pidfd(pipe.fd() >= 0 ? pipe.extract() : syscall(SYS_pidfd_open, _pid, 0));
++	if (pidfd.fd() < 0) {
+ 		throw std::system_error(errno, std::generic_category(), "Failed to open pidfd for process");
+ 	}
+ 
+-	_pidfd = std::make_shared<FD>(pidfd);
++	_pidfd = std::make_shared<FD>(std::move(pidfd));
+ 
+ 	// we could use stat instead of status, but it's more complicated with comm potentially getting in the way of parsing (it can include whitespace and parentheses)
+ 	std::ifstream statusFile("/proc/" + std::to_string(id) + "/status");
+@@ -302,8 +303,11 @@ bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAd
+ 	remote.iov_base = (void*)remoteAddress;
+ 	remote.iov_len = length;
+ 
+-	if (func(id(), &local, 1, &remote, 1, 0) < 0) {
+-		int code = errno;
++	const ssize_t transferred = func(id(), &local, 1, &remote, 1, 0);
++	// Callers require a complete buffer, including when a guest mapping changes
++	// between a region lookup and the transfer.
++	if (transferred < 0 || static_cast<size_t>(transferred) != length) {
++		int code = transferred < 0 ? errno : EFAULT;
+ 		processMemoryAccessLog.error()
+ 			<< "Failed to "
+ 			<< (isWrite ? "write " : "read ")
+@@ -395,7 +399,8 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
+ 
+ 		// the old `/proc/<pid>/maps` and smaps descriptors refer to the address space that the exec replaced
+ 		_closeMapsDescriptor();
+-		_closeSmapsDescriptor();
++		// a smaps scan may be running beside the call loop with the cursor locked; it is dropped at the next lookup
++		_smapsStale = true;
+ 
+ 		// replace the old task with a new task that inherits from it
+ 		auto oldTask = _dtapeTask;
+@@ -870,11 +875,27 @@ static bool parseMapsLine(const std::string& line, uintptr_t& start, uintptr_t&
+ };
+ 
+ // runs PROCMAP_QUERY on a `/proc/<pid>/maps` descriptor; returns 0 or an errno value
+-static int procmapQuery(int mapsFd, uint64_t address, uint64_t flags, struct procmap_query& query) {
++static int procmapQuery(int mapsFd, uint64_t address, uint64_t flags, struct procmap_query& query, char* name = nullptr, size_t nameSize = 0) {
+ 	memset(&query, 0, sizeof(query));
+ 	query.size = sizeof(query);
+ 	query.query_flags = flags;
+ 	query.query_addr = address;
++	if (name) {
++		// x86Sim: a name longer than the buffer fails with ENAMETOOLONG; only its start is wanted, so ask again without it
++		query.vma_name_addr = (uintptr_t)name;
++		query.vma_name_size = nameSize;
++		if (ioctl(mapsFd, PROCMAP_QUERY, &query) == 0) {
++			return 0;
++		}
++		if (errno != ENAMETOOLONG) {
++			return errno;
++		}
++		name[0] = '\0';
++		memset(&query, 0, sizeof(query));
++		query.size = sizeof(query);
++		query.query_flags = flags;
++		query.query_addr = address;
++	}
+ 	return (ioctl(mapsFd, PROCMAP_QUERY, &query) == 0) ? 0 : errno;
+ };
+ 
+@@ -895,6 +916,10 @@ static int procmapProtection(uint64_t vmaFlags) {
+ // set once the running kernel turns out not to support PROCMAP_QUERY
+ static std::atomic<bool> procmapQueryUnsupported(false);
+ 
++// the lowest address of the only mappings PROCMAP_QUERY leaves out: the x86_64 gate area ("[vsyscall]", at
++// 0xffffffffff600000), which `/proc/<pid>/maps` lists above everything a task can map
++static constexpr uintptr_t procmapGateAreaLowest = static_cast<uintptr_t>(1) << (sizeof(uintptr_t) * 8 - 1);
++
+ void DarlingServer::Process::_closeMapsDescriptor() {
+ 	std::unique_lock lock(_mapsMutex);
+ 	if (_mapsFd >= 0) {
+@@ -906,12 +931,14 @@ void DarlingServer::Process::_closeMapsDescriptor() {
+ //
+ // Looks up the VMA that covers `address` (or, with `coveringOrNext`, the first one above it) with PROCMAP_QUERY.
+ //
+-// Returns false if the lookup found nothing or could not be done at all; the caller then parses the text of
+-// `/proc/<pid>/maps`, which also lists the gate area ("[vsyscall]") that PROCMAP_QUERY does not report.
++// Returns `found` with the region, `absent` if the kernel says no region covers (or follows) the address, or
++// `unavailable` if the lookup could not be done at all. The caller parses the text of `/proc/<pid>/maps` for
++// `unavailable`, and for `absent` only where that text lists more: the gate area ("[vsyscall]") that PROCMAP_QUERY
++// does not report.
+ //
+-bool DarlingServer::Process::_queryRegion(uintptr_t address, bool coveringOrNext, uintptr_t& start, uintptr_t& end, int& protection, bool& shared, uint64_t& offset) const {
++DarlingServer::Process::RegionQuery DarlingServer::Process::_queryRegion(uintptr_t address, bool coveringOrNext, uintptr_t& start, uintptr_t& end, int& protection, bool& shared, uint64_t& offset, uint64_t* device, uint64_t* inode, bool* anonShared) const {
+ 	if (procmapQueryUnsupported.load(std::memory_order_relaxed)) {
+-		return false;
++		return RegionQuery::unavailable;
+ 	}
+ 
+ 	std::unique_lock lock(_mapsMutex);
+@@ -923,13 +950,16 @@ bool DarlingServer::Process::_queryRegion(uintptr_t address, bool coveringOrNext
+ 		if (_mapsFd < 0) {
+ 			_mapsFd = open(("/proc/" + std::to_string(_pid) + "/maps").c_str(), O_RDONLY | O_CLOEXEC);
+ 			if (_mapsFd < 0) {
+-				return false;
++				return RegionQuery::unavailable;
+ 			}
+ 			fresh = true;
+ 		}
+ 
+ 		struct procmap_query query;
+-		int error = procmapQuery(_mapsFd, address, coveringOrNext ? PROCMAP_QUERY_COVERING_OR_NEXT_VMA : 0, query);
++		// x86Sim: the name tells shared anonymous memory (a shmem object Linux names "/dev/zero (deleted)"). Room for the
++		// names of our own memfds, so that looking one up takes a single call.
++		char name[256];
++		int error = procmapQuery(_mapsFd, address, coveringOrNext ? PROCMAP_QUERY_COVERING_OR_NEXT_VMA : 0, query, anonShared ? name : nullptr, sizeof(name));
+ 
+ 		if (error == 0) {
+ 			start = query.vma_start;
+@@ -937,11 +967,20 @@ bool DarlingServer::Process::_queryRegion(uintptr_t address, bool coveringOrNext
+ 			protection = procmapProtection(query.vma_flags);
+ 			shared = (query.vma_flags & PROCMAP_QUERY_VMA_SHARED) != 0;
+ 			offset = query.vma_offset;
+-			return true;
++			if (device) {
++				*device = ((uint64_t)query.dev_major << 32) | query.dev_minor;
++			}
++			if (inode) {
++				*inode = query.inode;
++			}
++			if (anonShared) {
++				*anonShared = shared && query.vma_name_size > 0 && strncmp(name, "/dev/zero", 9) == 0;
++			}
++			return RegionQuery::found;
+ 		}
+ 
+ 		if (error == ENOENT) {
+-			return false;
++			return RegionQuery::absent;
+ 		}
+ 
+ 		close(_mapsFd);
+@@ -950,15 +989,15 @@ bool DarlingServer::Process::_queryRegion(uintptr_t address, bool coveringOrNext
+ 		// ENOTTY: the kernel predates PROCMAP_QUERY; EINVAL on a fresh descriptor: it rejects this layout of the query
+ 		if (error == ENOTTY || (fresh && error == EINVAL)) {
+ 			procmapQueryUnsupported.store(true, std::memory_order_relaxed);
+-			return false;
++			return RegionQuery::unavailable;
+ 		}
+ 
+ 		if (fresh) {
+-			return false;
++			return RegionQuery::unavailable;
+ 		}
+ 	}
+ 
+-	return false;
++	return RegionQuery::unavailable;
+ };
+ 
+ void DarlingServer::Process::_closeSmapsDescriptor() {
+@@ -1056,13 +1095,25 @@ bool DarlingServer::Process::regionResidency(uintptr_t startAddress, uint64_t& p
+ 		return false;
+ 	}
+ 
+-	uint64_t privateKiB = 0;
+-	uint64_t sharedKiB = 0;
+-	bool found = false;
++	struct Counts {
++		uint64_t privateKiB = 0;
++		uint64_t sharedKiB = 0;
++		bool found = false;
++	};
++	auto counts = std::make_shared<Counts>();
+ 
+-	{
++	// the kernel walks the page tables of a mapping to count its pages for smaps, which takes long for big mappings
++	Thread::runBlocking([this, keepAlive = shared_from_this(), startAddress, counts]() {
+ 		std::unique_lock lock(_smapsMutex);
+ 
++		if (_smapsStale.exchange(false)) {
++			// an exec replaced the address space that the cursor reads
++			if (_smaps.fd >= 0) {
++				close(_smaps.fd);
++			}
++			_smaps = SmapsCursor();
++		}
++
+ 		// Reading on from where the previous call stopped serves a walk over the mappings in ascending order.
+ 		// Anything else (an earlier mapping, the same mapping again, a mapping that was not found) starts reading the
+ 		// file from its start, which also gives the counts as they are now.
+@@ -1078,16 +1129,16 @@ bool DarlingServer::Process::regionResidency(uintptr_t startAddress, uint64_t& p
+ 		};
+ 
+ 		if (!resumable && !restart()) {
+-			return false;
++			return;
+ 		}
+ 
+-		bool readable = _scanSmaps(startAddress, privateKiB, sharedKiB, found);
++		bool readable = _scanSmaps(startAddress, counts->privateKiB, counts->sharedKiB, counts->found);
+ 
+-		if (!found && resumable) {
++		if (!counts->found && resumable) {
+ 			if (!restart()) {
+-				return false;
++				return;
+ 			}
+-			readable = _scanSmaps(startAddress, privateKiB, sharedKiB, found);
++			readable = _scanSmaps(startAddress, counts->privateKiB, counts->sharedKiB, counts->found);
+ 		}
+ 
+ 		if (!readable) {
+@@ -1095,68 +1146,24 @@ bool DarlingServer::Process::regionResidency(uintptr_t startAddress, uint64_t& p
+ 			close(_smaps.fd);
+ 			_smaps = SmapsCursor();
+ 		}
+-	}
++	});
+ 
+-	if (!found) {
++	if (!counts->found) {
+ 		return false;
+ 	}
+ 
+ 	const uint64_t pageKiB = sysconf(_SC_PAGESIZE) / 1024;
+-	privatePages = privateKiB / pageKiB;
+-	sharedPages = sharedKiB / pageKiB;
++	privatePages = counts->privateKiB / pageKiB;
++	sharedPages = counts->sharedKiB / pageKiB;
+ 	return true;
+ };
+ 
+-DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInfo(uintptr_t address) const {
+-	if (isDead()) {
+-		throw std::system_error(ESRCH, std::generic_category(), "dead process; can't call memoryRegionInfo");
+-	}
+-
+-	MemoryRegionInfo info = {};
+-	std::string path = "/proc/" + std::to_string(_pid) + "/maps";
+-	int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
++// x86Sim: finds the mapping that covers `address` in the text of `/proc/<pid>/maps`, read in chunks and parsed by hand
++// (a stream and sscanf per line take several times as long)
++static bool findRegionInMapsText(pid_t pid, uintptr_t address, DarlingServer::Process::MemoryRegionInfo& info) {
++	int fd = open(("/proc/" + std::to_string(pid) + "/maps").c_str(), O_RDONLY | O_CLOEXEC);
+ 	if (fd < 0) {
+-		processLog.warning() << *this << ": can't open \"" << path << "\"" << processLog.endLog;
+-		throw std::system_error(EFAULT, std::generic_category());
+-	}
+-
+-	// x86Sim: ask the kernel for the one VMA (PROCMAP_QUERY, Linux 6.11+) instead of reading and parsing the
+-	// whole maps file (a 256 KB buffer and thousands of lines per call; 5-9% of darlingserver while scrolling,
+-	// called for every out-of-line memory and memory entry); older kernels fall through to the parser
+-	{
+-		static bool noQuery = false;
+-		if (!noQuery) {
+-			char name[4096];
+-			struct procmap_query q;
+-			memset(&q, 0, sizeof(q));
+-			q.size = sizeof(q);
+-			q.query_addr = address;
+-			q.query_flags = 0; // the VMA covering the address
+-			q.vma_name_addr = (uintptr_t)name;
+-			q.vma_name_size = sizeof(name);
+-			if (ioctl(fd, PROCMAP_QUERY, &q) == 0) {
+-				close(fd);
+-				info.startAddress = q.vma_start;
+-				info.pageCount = (q.vma_end - q.vma_start) / sysconf(_SC_PAGESIZE);
+-				info.mapOffset = q.vma_offset;
+-				info.protection = 0;
+-				if (q.vma_flags & PROCMAP_QUERY_VMA_READABLE) info.protection |= PROT_READ;
+-				if (q.vma_flags & PROCMAP_QUERY_VMA_WRITABLE) info.protection |= PROT_WRITE;
+-				if (q.vma_flags & PROCMAP_QUERY_VMA_EXECUTABLE) info.protection |= PROT_EXEC;
+-				info.shared = (q.vma_flags & PROCMAP_QUERY_VMA_SHARED) != 0;
+-				info.device = ((uint64_t)q.dev_major << 32) | q.dev_minor;
+-				info.inode = q.inode;
+-				info.anonShared = info.shared && q.vma_name_size > 0 && strncmp(name, "/dev/zero", 9) == 0;
+-				return info;
+-			}
+-			if (errno == ENOTTY || errno == EINVAL) {
+-				noQuery = true;
+-			} else if (errno == ENOENT) {
+-				close(fd);
+-				processLog.warning() << *this << ": Address 0x" << std::hex << address << " not found in \"/proc/" << std::dec << _pid << "/maps\"" << processLog.endLog;
+-				throw std::system_error(EFAULT, std::generic_category());
+-			}
+-		}
++		return false;
+ 	}
+ 
+ 	// read in chunks; a line split across two reads is carried over
+@@ -1229,11 +1236,54 @@ DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInf
+ 	}
+ 	close(fd);
+ 
+-	if (found) {
+-		return info;
++	return found;
++};
++
++DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInfo(uintptr_t address) const {
++	if (isDead()) {
++		throw std::system_error(ESRCH, std::generic_category(), "dead process; can't call memoryRegionInfo");
++	}
++
++	MemoryRegionInfo info = {};
++	uintptr_t endAddress;
++
++	switch (_queryRegion(address, false, info.startAddress, endAddress, info.protection, info.shared, info.mapOffset, &info.device, &info.inode, &info.anonShared)) {
++		case RegionQuery::found:
++			info.pageCount = (endAddress - info.startAddress) / sysconf(_SC_PAGESIZE);
++			return info;
++
++		case RegionQuery::absent:
++			// Callers look up holes on purpose (a region walk asks for the address where the previous region ended, and
++			// the lookup then goes on with the next region). The kernel has just said nothing maps the address, so
++			// reading the whole `/proc/<pid>/maps` text to confirm that would cost time in proportion to the number of
++			// mappings, with the server's call loop waiting for it. Only the gate area, which sits in the top half of
++			// the address space and which PROCMAP_QUERY does not report, can still be found in the text.
++			if (address < procmapGateAreaLowest) {
++				throw std::system_error(EFAULT, std::generic_category());
++			}
++			break;
++
++		case RegionQuery::unavailable:
++			break;
++	}
++
++	// the kernel writes the text of every mapping before the one we look for, which takes long for a task with many mappings
++	auto listed = std::make_shared<std::optional<MemoryRegionInfo>>();
++	Thread::runBlocking([this, keepAlive = shared_from_this(), address, listed]() {
++		MemoryRegionInfo info = {};
++		if (findRegionInMapsText(_pid, address, info)) {
++			*listed = info;
++			return;
++		}
++
++		// here, while we hold a reference: the process may be gone by the time the call is resumed
++		processLog.warning() << *this << ": Address 0x" << std::hex << address << " not found in \"/proc/" << std::dec << _pid << "/maps\"" << processLog.endLog;
++	});
++
++	if (*listed) {
++		return **listed;
+ 	}
+ 
+-	processLog.warning() << *this << ": Address 0x" << std::hex << address << " not found in \"/proc/" << std::dec << _pid << "/maps\"" << processLog.endLog;
+ 	throw std::system_error(EFAULT, std::generic_category());
+ };
+ 
+@@ -1490,39 +1540,44 @@ uintptr_t DarlingServer::Process::getNextRegion(uintptr_t address) const {
+ 		uint64_t offset;
+ 
+ 		// the VMA covering or following `address + 1`; if that one starts at or below `address`, the next region follows it
+-		bool found = _queryRegion(address + 1, true, start, end, protection, shared, offset);
++		bool found = _queryRegion(address + 1, true, start, end, protection, shared, offset) == RegionQuery::found;
+ 		if (found && start <= address) {
+-			found = _queryRegion(end, true, start, end, protection, shared, offset);
++			found = _queryRegion(end, true, start, end, protection, shared, offset) == RegionQuery::found;
+ 		}
+ 		if (found) {
+ 			return start;
+ 		}
+ 	}
+ 
+-	std::ifstream file("/proc/" + std::to_string(_pid) + "/maps");
+-	std::string line;
++	// see memoryRegionInfo()
++	auto next = std::make_shared<uintptr_t>(0);
++	Thread::runBlocking([this, keepAlive = shared_from_this(), address, next]() {
++		std::ifstream file("/proc/" + std::to_string(_pid) + "/maps");
++		std::string line;
+ 
+-	while (std::getline(file, line)) {
+-		uintptr_t startAddress;
+-		uintptr_t endAddress;
+-		uintptr_t mapOffset;
+-		char perms[8];
++		while (std::getline(file, line)) {
++			uintptr_t startAddress;
++			uintptr_t endAddress;
++			uintptr_t mapOffset;
++			char perms[8];
+ 
+-		if (!parseMapsLine(line, startAddress, endAddress, perms, mapOffset)) {
+-			processLog.warning() << "Encountered malformed `/proc/<pid>/maps` entry? Definitely a bug (on our part)." << processLog.endLog;
+-			continue;
+-		}
++			if (!parseMapsLine(line, startAddress, endAddress, perms, mapOffset)) {
++				processLog.warning() << "Encountered malformed `/proc/<pid>/maps` entry? Definitely a bug (on our part)." << processLog.endLog;
++				continue;
++			}
+ 
+-		if (startAddress <= address) {
+-			continue;
+-		}
++			if (startAddress <= address) {
++				continue;
++			}
+ 
+-		// /proc/<pid>/maps is sorted in ascending order, so as soon as we find a line with a starting address greater than `address`, that's the next region
++			// /proc/<pid>/maps is sorted in ascending order, so as soon as we find a line with a starting address greater than `address`, that's the next region
+ 
+-		return startAddress;
+-	}
++			*next = startAddress;
++			return;
++		}
++	});
+ 
+-	return 0;
++	return *next;
+ };
+ 
+ void DarlingServer::Process::notifyDead() {
+diff --git a/src/server.cpp b/src/server.cpp
+index 80c3993..5fe06e0 100644
+--- a/src/server.cpp
++++ b/src/server.cpp
+@@ -461,7 +461,12 @@ struct DTapeHooks {
+ 	};
+ 
+ 	static uintptr_t dtape_hook_task_get_next_region(void* task_context, uintptr_t address) {
+-		return static_cast<DarlingServer::Process*>(task_context)->getNextRegion(address);
++		// a dead process has no regions; getNextRegion()'s ESRCH must not be thrown through the duct-tape's C code
++		try {
++			return static_cast<DarlingServer::Process*>(task_context)->getNextRegion(address);
++		} catch (...) {
++			return 0;
++		}
+ 	};
+ 
+ 	static bool dtape_hook_task_get_region_residency(void* task_context, uintptr_t start_address, uint64_t* private_pages, uint64_t* shared_pages) {
+@@ -472,12 +477,12 @@ struct DTapeHooks {
+ 		}
+ 	};
+ 
+-	static bool dtape_hook_task_change_protection(void* task_context, uintptr_t address, size_t page_count, int protection) {
++	static int dtape_hook_task_change_protection(void* task_context, uintptr_t address, size_t page_count, int protection) {
+ 		try {
+ 			static_cast<DarlingServer::Process*>(task_context)->changeProtection(address, page_count, protection);
+-			return true;
+-		} catch (std::system_error e) {
+-			return false;
++			return 0;
++		} catch (const std::system_error& e) {
++			return e.code().value() ? e.code().value() : EIO;
+ 		}
+ 	};
+ 
+@@ -635,8 +640,9 @@ struct DTapeHooks {
+ 	};
+ };
+ 
+-// set while the main loop runs a call inline; the loop flushes the outbox itself right afterwards, so no eventfd wakeup is needed
+-static thread_local bool runningInline = false;
++// set on the main loop's thread: before the loop sleeps it runs what is on the work queue and sends what is in the outbox, so what
++// this thread adds to either needs no eventfd wakeup
++static thread_local bool onMainLoop = false;
+ 
+ DarlingServer::Server::Server(std::string prefix):
+ 	_prefix(prefix),
+@@ -698,18 +704,14 @@ DarlingServer::Server::Server(std::string prefix):
+ 	}
+ 
+ 	settings.data.ptr = &_wakeupFD;
+-	settings.events = EPOLLIN | EPOLLONESHOT;
++	settings.events = EPOLLIN;
+ 
+ 	if (epoll_ctl(_epollFD, EPOLL_CTL_ADD, _wakeupFD, &settings) < 0) {
+ 		throw std::system_error(errno, std::generic_category(), "Failed to add eventfd to epoll context");
+ 	}
+ 
+ 	_outbox.setMessageArrivalNotificationCallback([this]() {
+-		// we don't really have to worry about the eventfd overflowing;
+-		// if it does, that means the main loop has been waiting a LONG time for the listener socket to become writable again.
+-		// in that case, we don't really care if the eventfd is being incremented; we can't send anything anyways.
+-		// once the socket becomes writable again, the eventfd will be monitored again.
+-		if (runningInline) {
++		if (onMainLoop) {
+ 			return;
+ 		}
+ 		eventfd_write(_wakeupFD, 1);
+@@ -830,6 +832,7 @@ void DarlingServer::Server::start() {
+ 	// perform dtape initialization that requires a microthread context
+ 	Thread::kernelSync(dtape_init_in_thread);
+ 
++	onMainLoop = true;
+ 	while (true) {
+ 		if (_canRead) {
+ 			const uint64_t arrivalNs = _spinNs ? monotonicNs() : 0;
+@@ -844,7 +847,8 @@ void DarlingServer::Server::start() {
+ 				try {
+ 					call = DarlingServer::Call::callFromMessage(std::move(*msg));
+ 				} catch (const std::exception& e) {
+-					serverLog.warning() << "Dropping message from PID " << senderPid << ": " << e.what() << serverLog.endLog;
++					static uint64_t dropped = 0;
++					serverLog.error() << "Dropping message from PID " << senderPid << " (its client gets no reply): " << e.what() << " (" << ++dropped << " so far)" << serverLog.endLog;
+ 					continue;
+ 				}
+ 				if (call) {
+@@ -870,25 +874,6 @@ void DarlingServer::Server::start() {
+ 			}
+ 		}
+ 
+-		// x86Sim: reset and re-arm the eventfd only when it fired or what it should be armed with changed: before, every
+-		// loop iteration (every RPC) made an eventfd read and an epoll_ctl even though nothing had written it
+-		uint32_t wantWakeup = (_canWrite) ? (EPOLLIN | EPOLLONESHOT) : 0;
+-		if (_wakeupFired || wantWakeup != _wakeupEvents) {
+-			// reset the eventfd by reading from it
+-			eventfd_t value;
+-			eventfd_read(_wakeupFD, &value);
+-
+-			struct epoll_event settings;
+-			settings.data.ptr = &_wakeupFD;
+-			settings.events = wantWakeup;
+-
+-			if (epoll_ctl(_epollFD, EPOLL_CTL_MOD, _wakeupFD, &settings) < 0) {
+-				throw std::system_error(errno, std::generic_category(), "Failed to modify eventfd in epoll context");
+-			}
+-			_wakeupEvents = wantWakeup;
+-			_wakeupFired = false;
+-		}
+-
+ 		struct epoll_event events[16];
+ 
+ 		// right after a call that came close to the previous ones, look for the next one without sleeping (see _spinNs)
+@@ -905,7 +890,24 @@ void DarlingServer::Server::start() {
+ 			}
+ 		}
+ 
+-		int ret = epoll_wait(_epollFD, events, 16, spinning ? 0 : -1);
++		// While the main loop believes the socket is full it waits for an EPOLLOUT edge, which is not promised after
++		// ENOBUFS or ENOMEM, and can be missed when another thread sends the queued replies and the loop is left with
++		// _canWrite false and the eventfd disarmed. A short timer bounds both; it only runs while _canWrite is false.
++		static constexpr int unwritableRetryMs = 10;
++		int sendRetryMs = _outbox.retryTimeoutMs();
++		if (sendRetryMs < 0 && !_canWrite) {
++			sendRetryMs = unwritableRetryMs;
++		}
++
++		int ret = epoll_wait(_epollFD, events, 16, spinning ? 0 : sendRetryMs);
++
++		if (!spinning && sendRetryMs >= 0) {
++			// retry on every wake-up, not only on a timeout: other events can come more often than the retry time
++			_canWrite = true;
++			if (ret == 0) {
++				continue;
++			}
++		}
+ 
+ 		if (ret == 0 && spinning) {
+ 			// about 0.4 us between looks on x86: fewer syscalls, and the core's other hardware thread (often the
+@@ -937,9 +939,9 @@ void DarlingServer::Server::start() {
+ 					_setListenerWriteInterest(false);
+ 				}
+ 			} else if (event->data.ptr == &_wakeupFD) {
+-				_wakeupFired = true;
+-				// we allow the loop to go back to the top and try to send some messages
+-				// (if _canWrite is true, the eventfd will be reset; otherwise, there's no point in resetting it)
++				// reset before the loop goes back to the top to run and send what is there: what is added after that wakes it again
++				eventfd_t value;
++				eventfd_read(_wakeupFD, &value);
+ 			} else if (event->data.ptr == &_timerFD) {
+ 				std::unique_lock lock(_timerLock);
+ 				uint64_t expirations = 0;
+@@ -1075,70 +1077,74 @@ void DarlingServer::Server::scheduleThread(std::shared_ptr<Thread> thread) {
+ 		return;
+ 	}
+ 	_workQueue.push(thread);
++	// the loop runs the queue itself (inline mode), so another thread (Thread::runBlocking()'s) has to wake it
++	if (_workQueue.isInline() && !onMainLoop) {
++		eventfd_write(_wakeupFD, 1);
++	}
+ };
+ 
+-void DarlingServer::Server::addMonitor(std::shared_ptr<Monitor> monitor) {
+-	bool valid = true;
+-
+-	_monitorsLock.lock();
+-	for (size_t i = 0; i < _monitors.size(); ++i) {
+-		if (_monitors[i].get() == monitor.get()) {
+-			valid = false;
+-			break;
+-		}
++static void reserveMonitorSlot(std::vector<std::shared_ptr<DarlingServer::Monitor>>& monitors) {
++	if (monitors.size() < monitors.capacity()) {
++		return;
++	}
++	const auto capacity = monitors.capacity();
++	const auto maximum = monitors.max_size();
++	if (capacity == maximum) {
++		throw std::length_error("Monitor registry capacity exhausted");
+ 	}
++	// Grow geometrically without overflowing size_t or exceeding max_size.
++	const auto next = capacity == 0 ? 1 : capacity <= maximum / 2 ? capacity * 2 : maximum;
++	monitors.reserve(next);
++};
+ 
+-	if (!valid) {
+-		_monitorsLock.unlock();
++void DarlingServer::Server::addMonitor(std::shared_ptr<Monitor> monitor) {
++	std::unique_lock registryLock(_monitorsLock);
++	if (std::find(_monitors.begin(), _monitors.end(), monitor) != _monitors.end()) {
+ 		return;
+ 	}
+ 
+-	monitor->_lock.lock();
+-	struct epoll_event settings;
++	// Keep the established registry -> monitor lock order. Reserve before
++	// epoll changes state; a failed allocation must leave no registration.
++	std::unique_lock monitorLock(monitor->_lock);
++	reserveMonitorSlot(_monitors);
++
++	struct epoll_event settings{};
+ 	settings.data.ptr = monitor.get();
+ 	settings.events = monitor->_events;
+ 
+ 	if (epoll_ctl(_epollFD, EPOLL_CTL_ADD, monitor->_fd->fd(), &settings) < 0) {
+-		monitor->_lock.unlock();
+-		_monitorsLock.unlock();
+ 		throw std::system_error(errno, std::generic_category(), "Failed to add descriptor to epoll context");
+ 	}
+ 
+-	monitor->_server = this;
+-
+-	monitor->_lock.unlock();
+-
++	// Capacity is available and shared_ptr copying does not throw, so ownership
++	// can now be published without another allocation.
+ 	_monitors.push_back(monitor);
+-
+-	_monitorsLock.unlock();
++	monitor->_server = this;
+ };
+ 
+ void DarlingServer::Server::removeMonitor(std::shared_ptr<Monitor> monitor) {
+-	bool valid = false;
+-
+-	_monitorsLock.lock();
+-	for (size_t i = 0; i < _monitors.size(); ++i) {
+-		if (_monitors[i].get() == monitor.get()) {
+-			valid = true;
+-			_monitorsWaitingToDie.push_back(monitor);
+-			_monitors.erase(_monitors.begin() + i);
+-			break;
++	{
++		std::unique_lock registryLock(_monitorsLock);
++		auto position = std::find(_monitors.begin(), _monitors.end(), monitor);
++		if (position == _monitors.end()) {
++			return;
+ 		}
+-	}
+ 
+-	if (!valid) {
+-		_monitorsLock.unlock();
+-		return;
+-	}
++		std::unique_lock monitorLock(monitor->_lock);
++		// Deferred ownership is necessary for raw event pointers already
++		// returned by epoll_wait. Make its only allocation before epoll DEL.
++		reserveMonitorSlot(_monitorsWaitingToDie);
++		if (epoll_ctl(_epollFD, EPOLL_CTL_DEL, monitor->_fd->fd(), NULL) < 0) {
++			throw std::system_error(errno, std::generic_category(), "Failed to remove descriptor from epoll context");
++		}
+ 
+-	if (epoll_ctl(_epollFD, EPOLL_CTL_DEL, monitor->_fd->fd(), NULL) < 0) {
+-		throw std::system_error(errno, std::generic_category(), "Failed to remove descriptor from epoll context");
++		// No allocation follows the native change: shared_ptr copy/move and
++		// destruction are nonthrowing. Preserve the existing batch boundary.
++		_monitorsWaitingToDie.push_back(monitor);
++		_monitors.erase(position);
++		monitor->_server = nullptr;
+ 	}
+ 
+-	monitor->_server = nullptr;
+-
+-	_monitorsLock.unlock();
+-
+ 	// force an event loop wakeup (so the removal can be finalized as soon as possible)
+ 	eventfd_write(_wakeupFD, 1);
+ };
+diff --git a/src/stack-pool.cpp b/src/stack-pool.cpp
+index af895be..44be6eb 100644
+--- a/src/stack-pool.cpp
++++ b/src/stack-pool.cpp
+@@ -41,6 +41,9 @@ DarlingServer::StackPool::StackPool(size_t idleStackCount, size_t stackSize, boo
+ 	_stackSize(stackSize),
+ 	_useGuardPages(useGuardPages)
+ {
++	// Returning a standard stack must not grow the cache during retirement.
++	// Reserve before acquiring mappings so a vector allocation cannot orphan one.
++	_stacks.reserve(_idleStackCount);
+ 	for (size_t i = 0; i < _idleStackCount; ++i) {
+ 		_stacks.push_back(_allocate(_stackSize, _useGuardPages));
+ 	}
+@@ -109,8 +112,8 @@ void DarlingServer::StackPool::free(Stack& stack) {
+ 	assert(stack.size == _stackSize);
+ 	assert(stack.usesGuardPages == _useGuardPages);
+ 
+-	if (_stacks.size() > _idleStackCount) {
+-		// we have more stacks than we want;
++	if (_stacks.size() >= _idleStackCount) {
++		// the cache is full (including a zero-sized cache);
+ 		// just free this one
+ 		_free(stack.base, stack.size, stack.usesGuardPages);
+ 	} else {
+diff --git a/src/thread.cpp b/src/thread.cpp
+index d6a962f..0587275 100644
+--- a/src/thread.cpp
++++ b/src/thread.cpp
+@@ -28,6 +28,7 @@
+ #include <sstream>
+ #include <cstring>
+ #include <cstdlib>
++#include <exception>
+ #include <unistd.h>
+ 
+ #include <sys/mman.h>
+@@ -47,6 +48,7 @@
+ #include <assert.h>
+ 
+ #include <limits>
++#include <array>
+ #include <utility>
+ #include <sys/ptrace.h>
+ #include <sys/user.h>
+@@ -942,6 +944,15 @@ void DarlingServer::Thread::setupKernelThread(std::function<void()> startupCallb
+ 	getcontext(&_resumeContext);
+ };
+ 
++void DarlingServer::Thread::releaseCurrentContinuation() {
++	if (currentThread().get() != this) {
++		throw std::runtime_error("releaseCurrentContinuation() called on a thread other than the current one");
++	}
++	// Moved out first: the continuation may hold the last reference on something whose destructor looks at us.
++	auto continuation = std::exchange(_currentContinuation, nullptr);
++	continuation = nullptr;
++};
++
+ void DarlingServer::Thread::startKernelThread(std::function<void()> startupCallback) {
+ 	setupKernelThread(startupCallback);
+ 	resume();
+@@ -1101,8 +1112,18 @@ static void kernelAsyncRunnerThreadWorker(bool permanent, std::shared_ptr<Darlin
+ 		}
+ 	} while (permanent);
+ 
++	// x86Sim: this function runs as the thread's continuation, the std::bind object that holds another copy of
++	// `self`. It never returns from here (terminate() suspends for good), so that copy kept every temporary runner
++	// alive forever, and with it its 64 KB microthread stack and guard page: a process exit queues kernel work for
++	// each of its threads and ports, spawning temporary runners in bursts (about 400 leaked stacks per app exit on
++	// hay), until darlingserver reached vm.max_map_count, every allocation failed and the phone locked up. Drop the
++	// continuation too. And hold no shared_ptr on this stack across terminate(): the stack is abandoned, never
++	// unwound, so one left here (even the temporary in `currentThread()->terminate()`) is never released either. The
++	// worker running us and notifyDead()'s self-reference keep the thread alive until it has left this stack.
+ 	self = nullptr;
+-	DarlingServer::Thread::currentThread()->terminate();
++	DarlingServer::Thread* current = DarlingServer::Thread::currentThread().get();
++	current->releaseCurrentContinuation();
++	current->terminate();
+ 	__builtin_unreachable();
+ };
+ 
+@@ -1113,42 +1134,59 @@ void DarlingServer::Thread::kernelAsync(std::function<void()> fn) {
+ 	}();
+ 
+ 	libsimple_lock_lock(&kernelAsyncRunnerQueueLock);
+-	kernelAsyncRunnerQueue.push(fn);
+-	// an available runner stays counted until it takes a job, so compare against the queued jobs, not 0: with one
+-	// runner available and two jobs queued, the second job would otherwise wait for the first to finish, forever if
+-	// the first waits on the second
+-	if (kernelAsyncRunnerQueue.size() > kernelAsyncRunnersAvailable) {
+-		// we need to get some work done, but there are no workers available.
+-		// if we have less workers than the max permanent number of workers,
+-		// let's spawn a permanent worker. otherwise, just spawn a temporary worker.
+-		auto thread = std::make_shared<Thread>(KernelThreadConstructorTag());
+-		auto permanent = permanentKernelAsyncRunners.size() < MAX_PERMANENT_KERNEL_RUNNERS;
+-		thread->startKernelThread(std::bind(kernelAsyncRunnerThreadWorker, permanent, thread));
+-		if (permanent) {
+-			permanentKernelAsyncRunners.push_back(std::move(thread));
++	std::exception_ptr spawnFailure;
++	try {
++		kernelAsyncRunnerQueue.push(fn);
++		// an available runner stays counted until it takes a job, so compare against the queued jobs, not 0: with one
++		// runner available and two jobs queued, the second job would otherwise wait for the first to finish, forever if
++		// the first waits on the second
++		if (kernelAsyncRunnerQueue.size() > kernelAsyncRunnersAvailable) {
++			// we need to get some work done, but there are no workers available.
++			// if we have less workers than the max permanent number of workers,
++			// let's spawn a permanent worker. otherwise, just spawn a temporary worker.
++			auto thread = std::make_shared<Thread>(KernelThreadConstructorTag());
++			auto permanent = permanentKernelAsyncRunners.size() < MAX_PERMANENT_KERNEL_RUNNERS;
++			thread->startKernelThread(std::bind(kernelAsyncRunnerThreadWorker, permanent, thread));
++			if (permanent) {
++				permanentKernelAsyncRunners.push_back(std::move(thread));
++			}
+ 		}
++	} catch (...) {
++		// x86Sim: out of memory here (std::bad_alloc, a failed mmap) left the queue lock held, and every runner and
++		// every later kernelAsync() waited for it forever. A job that made it into the queue is still handed to the
++		// runners there are.
++		spawnFailure = std::current_exception();
+ 	}
+ 	libsimple_lock_unlock(&kernelAsyncRunnerQueueLock);
+ 
+ 	// increment the semaphore to let workers know there's work available.
+ 	dtape_semaphore_up(kernelAsyncRunnerQueueSempahore);
++
++	if (spawnFailure) {
++		std::rethrow_exception(spawnFailure);
++	}
+ };
+ 
+ void DarlingServer::Thread::kernelSync(std::function<void()> fn) {
+ 	std::mutex mutex;
+ 	std::condition_variable condvar;
+ 	bool done = false;
++	std::exception_ptr failure;
+ 
+ 	kernelAsync([&]() {
+-		fn();
++		try {
++			fn();
++		} catch (...) {
++			failure = std::current_exception();
++		}
+ 
+ 		{
+ 			std::unique_lock lock2(mutex);
+ 			done = true;
++			// The caller can return once it observes done. Notify before it can
++			// acquire the mutex and destroy the condition variable.
++			condvar.notify_all();
+ 		}
+-
+-		// notify all, but there should only be one thread waiting
+-		condvar.notify_all();
+ 	});
+ 
+ 	// x86Sim: with inline work (no worker thread), the epoll thread is the one that runs the kernel microthread: run the
+@@ -1174,6 +1212,64 @@ void DarlingServer::Thread::kernelSync(std::function<void()> fn) {
+ 			return done;
+ 		});
+ 	}
++	if (failure) {
++		std::rethrow_exception(failure);
++	}
++};
++
++static DarlingServer::WorkQueue<std::function<void()>>& blockingWorkQueue() {
++	static DarlingServer::WorkQueue<std::function<void()>> queue([](std::function<void()> work) {
++		work();
++	});
++	return queue;
++};
++
++void DarlingServer::Thread::runBlocking(std::function<void()> fn) {
++	// not a shared_ptr: like `work`, it would leak with a discarded stack; the queued work keeps us alive
++	Thread* self = currentThread().get();
++	if (!self || interruptDisableCount > 0) {
++		fn();
++		return;
++	}
++
++	// shared with the blocking worker rather than kept on our stack, which can be discarded while the work runs
++	struct Work {
++		std::function<void()> fn;
++		libsimple_lock_t gate = LIBSIMPLE_LOCK_INITIALIZER;
++		bool done = false;
++		std::exception_ptr error;
++	};
++	auto work = std::make_shared<Work>();
++	work->fn = std::move(fn);
++
++	// the gate is held from before the work is queued until we are suspended (the server unlocks it then),
++	// so the worker can't miss us when it finishes
++	libsimple_lock_lock(&work->gate);
++	blockingWorkQueue().push([work, self = self->shared_from_this()]() {
++		try {
++			work->fn();
++		} catch (...) {
++			work->error = std::current_exception();
++		}
++		// what it captured goes now, even if our stack (with the last reference to `work`) is discarded
++		work->fn = nullptr;
++		// with the gate held, we are either suspended below or about to see `done`
++		libsimple_lock_lock(&work->gate);
++		work->done = true;
++		self->resume();
++		libsimple_lock_unlock(&work->gate);
++	});
++
++	// stay suspended until the work is done: we may be woken before that (e.g. to handle a signal)
++	while (!work->done) {
++		self->suspend(nullptr, &work->gate);
++		libsimple_lock_lock(&work->gate);
++	}
++	libsimple_lock_unlock(&work->gate);
++
++	if (work->error) {
++		std::rethrow_exception(work->error);
++	}
+ };
+ 
+ std::shared_ptr<DarlingServer::Thread> DarlingServer::Thread::threadForPort(uint32_t thread_port) {
+@@ -1243,6 +1339,10 @@ void DarlingServer::Thread::processSignal(int bsdSignalNumber, int linuxSignalNu
+ 
+ 	{
+ 		std::unique_lock lock(_rwlock);
++		// a signal processed outside an interrupt: there is no interrupt to take it (top() of an empty stack)
++		if (_interrupts.empty()) {
++			throw std::system_error(EINVAL, std::generic_category());
++		}
+ 		_interrupts.top().signal = 0;
+ 		_processingSignal = true;
+ 	}
+@@ -1301,7 +1401,101 @@ void DarlingServer::Thread::setPendingCallOverride(bool pendingCallOverride) {
+ 
+ static DarlingServer::Log s2cLog("s2c");
+ 
++//
++// S2C calls and the death of the thread they are made on
++//
++// A thread that dies never answers an S2C call another thread waits for on it (e.g. a debugger's mach_vm_protect on a
++// stopped task that is then killed), and the waits must not outlive the semaphores. So:
++// - every S2C call pins the thread's S2C semaphores while it runs (`_s2cPin()`); a released thread destroys them only
++//   once no pin is left (`_s2cRetire()`, `_s2cUnpin()`);
++// - a call on a dead thread fails at once with ESRCH;
++// - the death wakes every S2C wait (`_s2cWakeForDeath()`); a woken wait sees the dead thread, wakes the next waiter on
++//   the same semaphore, and fails its call with ESRCH (`_s2cFailIfDead()`).
++//
++
++bool DarlingServer::Thread::_s2cPin(bool evenIfDead) {
++	std::unique_lock lock(_rwlock);
++	if (_s2cRetired || (_dead && !evenIfDead)) {
++		return false;
++	}
++	++_s2cPins;
++	return true;
++};
++
++void DarlingServer::Thread::_s2cUnpin() {
++	std::array<dtape_semaphore_t*, 4> semaphores {};
++	{
++		std::unique_lock lock(_rwlock);
++		if (--_s2cPins > 0 || !_s2cRetired) {
++			return;
++		}
++		semaphores = { std::exchange(_s2cPerformSempahore, nullptr), std::exchange(_s2cReplySempahore, nullptr),
++			std::exchange(_s2cInterruptEnterSemaphore, nullptr), std::exchange(_s2cInterruptExitSemaphore, nullptr) };
++	}
++	for (auto semaphore: semaphores) {
++		if (semaphore) {
++			dtape_semaphore_destroy(semaphore);
++		}
++	}
++};
++
++void DarlingServer::Thread::_s2cRetire() {
++	{
++		std::unique_lock lock(_rwlock);
++		_s2cRetired = true;
++		// the last pin destroys them
++		++_s2cPins;
++	}
++	_s2cUnpin();
++};
++
++void DarlingServer::Thread::_s2cWakeForDeath() {
++	if (!_s2cPin(true)) {
++		return;
++	}
++	// x86Sim: a kernel thread has no S2C semaphores, and an exec replaces the main thread's (process.cpp): wake only
++	// those there are
++	std::array<dtape_semaphore_t*, 3> semaphores {};
++	{
++		std::unique_lock lock(_rwlock);
++		semaphores = { _s2cPerformSempahore, _s2cInterruptEnterSemaphore, _s2cReplySempahore };
++	}
++	for (auto semaphore: semaphores) {
++		if (semaphore) {
++			dtape_semaphore_up(semaphore);
++		}
++	}
++	_s2cUnpin();
++};
++
++// after a wait of an S2C call: if the thread died, pass the wake-up on to the next waiter on the same semaphore, give
++// up the call's turn (if it had it), and fail the call
++bool DarlingServer::Thread::_s2cFailIfDead(dtape_semaphore_t* wokenFrom, bool holdsPerformToken, int& outErrno) {
++	if (!isDead()) {
++		return false;
++	}
++	s2cLog.debug() << *this << ": thread died; failing the S2C call" << s2cLog.endLog;
++	if (wokenFrom) {
++		dtape_semaphore_up(wokenFrom);
++	}
++	if (holdsPerformToken) {
++		dtape_semaphore_up(_s2cPerformSempahore);
++	}
++	outErrno = ESRCH;
++	return true;
++};
++
+ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message&& call, dserver_s2c_msgnum_t expectedReplyNumber, size_t expectedReplySize, int& outErrno, size_t staleMappingLength, bool staleMappingReusable) {
++	if (!_s2cPin(false)) {
++		outErrno = ESRCH;
++		return std::nullopt;
++	}
++	auto reply = _s2cPerformPinned(std::move(call), expectedReplyNumber, expectedReplySize, outErrno, staleMappingLength, staleMappingReusable);
++	_s2cUnpin();
++	return reply;
++};
++
++std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerformPinned(Message&& call, dserver_s2c_msgnum_t expectedReplyNumber, size_t expectedReplySize, int& outErrno, size_t staleMappingLength, bool staleMappingReusable) {
+ 	std::optional<Message> reply = std::nullopt;
+ 	bool usingInterrupt = false;
+ 
+@@ -1354,6 +1548,9 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message
+ 		// got interrupted while waiting
+ 		return abandonedForInterrupt();
+ 	}
++	if (_s2cFailIfDead(nullptr, true, outErrno)) {
++		return std::nullopt;
++	}
+ 
+ 	s2cLog.debug() << *this << ": Going to perform S2C call" << s2cLog.endLog;
+ 
+@@ -1408,6 +1605,9 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message
+ 				dtape_semaphore_up(_s2cPerformSempahore);
+ 				return abandonedForInterrupt();
+ 			}
++			if (_s2cFailIfDead(_s2cInterruptEnterSemaphore, true, outErrno)) {
++				return std::nullopt;
++			}
+ 			s2cLog.debug() << *this << ": Got green light to perform S2C call" << s2cLog.endLog;
+ 			lock.lock();
+ 			_s2cInterruptEntered = false;
+@@ -1461,6 +1661,19 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message
+ 			s2cLog.debug() << *this << ": S2C reply wait interrupted; reply will be discarded" << s2cLog.endLog;
+ 			dtape_semaphore_up(_s2cPerformSempahore);
+ 			return abandonedForInterrupt();
++		} else if (_dead) {
++			// the thread died without answering
++			_s2cCallInFlight = false;
++			if (_deferReplyForS2C) {
++				_deferReplyForS2C = false;
++				if (_deferredReply) {
++					Server::sharedInstance().sendMessage(std::move(*_deferredReply));
++					_deferredReply = std::nullopt;
++				}
++			}
++			lock.unlock();
++			_s2cFailIfDead(_s2cReplySempahore, true, outErrno);
++			return std::nullopt;
+ 		} else {
+ 			continue;
+ 		}
+@@ -2041,6 +2254,11 @@ void DarlingServer::Thread::notifyDead() {
+ 	// keep ourselves alive until the duct-taped context is done
+ 	_selfReference = shared_from_this();
+ 
++	// S2C calls other threads wait for on this one are never answered now
++	kernelAsync([self = shared_from_this()]() {
++		self->_s2cWakeForDeath();
++	});
++
+ 	dtape_thread_dying(_dtapeThread);
+ 
+ 	if (canRelease) {
+@@ -2093,22 +2311,9 @@ void DarlingServer::Thread::_scheduleRelease() {
+ 	// dtape_thread_release needs a microthread context, so we call it within a kernel microthread
+ 	threadLog.debug() << *this << ": scheduling release" << threadLog.endLog;
+ 	kernelAsync([self = shared_from_this()]() {
+-		if (self->_s2cPerformSempahore) {
+-			dtape_semaphore_destroy(self->_s2cPerformSempahore);
+-			self->_s2cPerformSempahore = nullptr;
+-		}
+-		if (self->_s2cReplySempahore) {
+-			dtape_semaphore_destroy(self->_s2cReplySempahore);
+-			self->_s2cReplySempahore = nullptr;
+-		}
+-		if (self->_s2cInterruptEnterSemaphore) {
+-			dtape_semaphore_destroy(self->_s2cInterruptEnterSemaphore);
+-			self->_s2cInterruptEnterSemaphore = nullptr;
+-		}
+-		if (self->_s2cInterruptExitSemaphore) {
+-			dtape_semaphore_destroy(self->_s2cInterruptExitSemaphore);
+-			self->_s2cInterruptExitSemaphore = nullptr;
+-		}
++		// S2C calls that still wait on this thread were woken by its death (`notifyDead()`); the last of them to leave
++		// destroys the semaphores
++		self->_s2cRetire();
+ 		dtape_thread_release(self->_dtapeThread);
+ 		self->_dtapeThread = nullptr;
+ 	});
