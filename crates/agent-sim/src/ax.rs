@@ -582,6 +582,18 @@ pub fn snapshot(dev: &Device) -> Result<Snapshot> {
 
 pub fn snapshot_with_options(dev: &Device, no_occlusion: bool) -> Result<Snapshot> {
     let no_occlusion = no_occlusion || env_no_occlusion();
+    // an app that ends while it is read: SpringBoard names what is in front by then
+    for _ in 0..3 {
+        if let Some(s) = take(dev, no_occlusion, false)? {
+            return Ok(s);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    take(dev, no_occlusion, true)?.context("the app in front has ended")
+}
+
+/// One snapshot; None when the app in front was gone before it answered, unless this is the `last` try.
+fn take(dev: &Device, no_occlusion: bool, last: bool) -> Result<Option<Snapshot>> {
     let answers = Answers::open(dev)?;
     let dir = answers.dir();
     // The app that was in front at the last snapshot mostly still is: it is asked together with SpringBoard, and its
@@ -681,12 +693,15 @@ pub fn snapshot_with_options(dev: &Device, no_occlusion: bool) -> Result<Snapsho
     let app = if cover_sheet || switcher || modal.is_some() || modal_not_answering || !in_front {
         None
     } else {
-        readers
-            .read(front.pid, Duration::from_secs(3))
-            .unwrap_or_else(|_| {
+        match readers.read(front.pid, Duration::from_secs(3)) {
+            Ok(Some(d)) => Some(d),
+            // (SpringBoard did not read the home screen, as it took the app to be over it)
+            Ok(None) if !last => return Ok(None),
+            _ => {
                 app_not_answering = true;
                 None
-            })
+            }
+        }
     };
 
     // Remote FBScenes hosted inside the app's visible view hierarchy (for example third-party UIActivityViewController
@@ -851,7 +866,7 @@ pub fn snapshot_with_options(dev: &Device, no_occlusion: bool) -> Result<Snapsho
         phone::state_dir(dev)?.join("snapshot.json"),
         serde_json::to_vec(&snap)?,
     )?;
-    Ok(snap)
+    Ok(Some(snap))
 }
 
 /// The elements of the last snapshot (what `@eN` refers to).
