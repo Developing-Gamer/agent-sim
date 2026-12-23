@@ -1318,6 +1318,16 @@ pub fn uninstall(dev: &Device, bundle: &str) -> Result<String> {
 
 /// Waits until an element whose label, value or id contains `text` is on screen (or, with `gone`, is not).
 pub fn wait(dev: &Device, text: &str, timeout: Duration, gone: bool) -> Result<String> {
+    wait_seeing(dev, text, timeout, gone)?.0
+}
+
+/// The same (an error inside is that `timeout` passed), and the screen as it was read last.
+pub fn wait_seeing(
+    dev: &Device,
+    text: &str,
+    timeout: Duration,
+    gone: bool,
+) -> Result<(Result<String>, ax::Snapshot)> {
     let start = Instant::now();
     let mut watch = ax::Watch::new(dev)?;
     loop {
@@ -1331,14 +1341,16 @@ pub fn wait(dev: &Device, text: &str, timeout: Duration, gone: bool) -> Result<S
             }
             Err(e) => return Err(e),
         };
-        let hit = ax::find(&s, text);
-        match (hit, gone) {
-            (Some(e), false) => return Ok(format!("found {}", describe(e))),
-            (None, true) => return Ok(format!("\"{text}\" is gone")),
-            _ => {}
+        let found = match (ax::find(&s, text), gone) {
+            (Some(e), false) => Some(format!("found {}", describe(e))),
+            (None, true) => Some(format!("\"{text}\" is gone")),
+            _ => None,
+        };
+        if let Some(found) = found {
+            return Ok((Ok(found), s));
         }
         if start.elapsed() > timeout {
-            bail!(
+            let late = anyhow::anyhow!(
                 "{text:?} {} after {:.0} s",
                 if gone {
                     "is still on screen"
@@ -1347,6 +1359,7 @@ pub fn wait(dev: &Device, text: &str, timeout: Duration, gone: bool) -> Result<S
                 },
                 timeout.as_secs_f64()
             );
+            return Ok((Err(late), s));
         }
         watch.sleep(timeout.saturating_sub(start.elapsed()));
     }

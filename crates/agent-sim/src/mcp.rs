@@ -239,7 +239,7 @@ fn tools() -> Value {
         ),
         tool(
             "wait_for",
-            "Wait until text is on screen (gone=true: until it is not). Returns its element.",
+            "Wait until text is on screen (gone=true: until it is not). Returns its element, then the screen.",
             json!({"text": {"type": "string"}, "timeout": {"type": "number", "description": "Seconds, default 20"}, "gone": {"type": "boolean"}}),
             &["text"]
         ),
@@ -876,12 +876,17 @@ fn call(sess: &mut Session, default_device: &str, name: &str, args: &Value) -> R
         }
         "wait_for" => {
             let t = args.get("timeout").and_then(Value::as_f64).unwrap_or(20.0);
-            text(cmd::wait(
+            let (found, snap) = cmd::wait_seeing(
                 &dev,
                 s(args, "text")?,
                 Duration::from_secs_f64(t.clamp(0.0, 600.0)),
                 args.get("gone").and_then(Value::as_bool).unwrap_or(false),
-            )?)
+            )?;
+            match found {
+                _ if sess.quiet => Ok(in_batch(found?, None)),
+                Ok(found) => then_show(sess, &dev, found, None, Ok(snap)),
+                Err(late) => bail!("{late:#}\n\n{}", sess.show(&dev, snap, true)),
+            }
         }
         "location" => match s(args, "action")? {
             "set" => text(cmd::location_set(
