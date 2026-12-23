@@ -153,17 +153,39 @@ pub fn home() -> Result<PathBuf> {
     Ok(PathBuf::from(h).join(".local/share/agent-sim"))
 }
 
-/// The x86Sim release new setups install.
+/// The x86Sim release new setups install, and the newest one agent-sim can run (scripts/x86sim-version.sh says why).
 const X86SIM_DEFAULT: &str = "0.8.1";
 
+/// A release's numbers (`0.8.1`), None when it is not one agent-sim can run.
+fn supported_release(ver: &str) -> Option<[u32; 3]> {
+    let numbers = |v: &str| {
+        let n: Option<Vec<u32>> = v.split('.').map(|n| n.parse().ok()).collect();
+        <[u32; 3]>::try_from(n?).ok()
+    };
+    numbers(ver).filter(|v| Some(*v) <= numbers(X86SIM_DEFAULT))
+}
+
 /// x86Sim's launcher (the unpacked AppImage's AppRun): `$X86SIM_VERSION`'s, else the default release's, else the
-/// newest release installed. A machine set up before the default moved keeps working on what it has until
+/// newest older release installed. A machine set up before the default moved keeps working on what it has until
 /// `agent-sim setup` runs again.
 pub fn x86sim() -> Result<PathBuf> {
-    let home = home()?;
+    // set but empty counts as not set, as in the scripts
+    let wanted = std::env::var("X86SIM_VERSION")
+        .ok()
+        .filter(|v| !v.is_empty());
+    find_x86sim(&home()?, wanted.as_deref())
+}
+
+fn find_x86sim(home: &Path, wanted: Option<&str>) -> Result<PathBuf> {
     let app = |ver: &str| home.join(format!("x86sim-{ver}/AppRun"));
-    if let Ok(ver) = std::env::var("X86SIM_VERSION") {
-        let p = app(&ver);
+    if let Some(ver) = wanted {
+        if supported_release(ver).is_none() {
+            bail!(
+                "agent-sim cannot run x86Sim {ver} (set in X86SIM_VERSION). It runs {X86SIM_DEFAULT}, with fixes from \
+                 later releases added; unset X86SIM_VERSION to use it."
+            );
+        }
+        let p = app(ver);
         if !p.is_file() {
             bail!(
                 "x86Sim {ver} is not installed at {} (run agent-sim setup)",
@@ -176,19 +198,14 @@ pub fn x86sim() -> Result<PathBuf> {
     if p.is_file() {
         return Ok(p);
     }
-    let parse = |v: &str| {
-        v.split('.')
-            .map(|n| n.parse::<u32>().ok())
-            .collect::<Option<Vec<_>>>()
-    };
-    let newest = std::fs::read_dir(&home)
+    let newest = std::fs::read_dir(home)
         .ok()
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().into_string().ok()?;
-            let ver = parse(name.strip_prefix("x86sim-")?)?;
+            let ver = supported_release(name.strip_prefix("x86sim-")?)?;
             e.path()
                 .join("AppRun")
                 .is_file()
@@ -520,4 +537,55 @@ pub fn state_dir(dev: &Device) -> Result<PathBuf> {
         .join(dev.dir.file_name().unwrap_or_default());
     std::fs::create_dir_all(&d)?;
     Ok(d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An agent-sim home with these x86Sim releases unpacked in it.
+    fn home_with(name: &str, releases: &[&str]) -> PathBuf {
+        let home = std::env::temp_dir().join(format!("agent-sim-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        for r in releases {
+            let d = home.join(format!("x86sim-{r}"));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("AppRun"), "").unwrap();
+        }
+        home
+    }
+
+    #[test]
+    fn refuses_an_x86sim_release_it_cannot_run() {
+        let home = home_with("x86sim-newer", &["0.8.1", "0.18.0"]);
+        for ver in [
+            "0.18.0", "0.9.0", "0.8.2", "1.0.0", "v0.8.1", "0.8", "latest",
+        ] {
+            let e = find_x86sim(&home, Some(ver)).unwrap_err().to_string();
+            assert!(e.contains(&format!("cannot run x86Sim {ver} ")), "{e}");
+        }
+        assert_eq!(
+            find_x86sim(&home, Some("0.8.1")).unwrap(),
+            home.join("x86sim-0.8.1/AppRun")
+        );
+        // an older one may be asked for, and is then missing, not refused
+        let e = find_x86sim(&home, Some("0.7.3")).unwrap_err().to_string();
+        assert!(e.contains("x86Sim 0.7.3 is not installed"), "{e}");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn falls_back_to_the_newest_older_x86sim() {
+        let home = home_with("x86sim-older", &["0.5.3", "0.7.10", "0.7.3", "0.18.0"]);
+        assert_eq!(
+            find_x86sim(&home, None).unwrap(),
+            home.join("x86sim-0.7.10/AppRun")
+        );
+        std::fs::remove_dir_all(home).unwrap();
+        // a newer release alone is no x86Sim agent-sim can use
+        let home = home_with("x86sim-only-newer", &["0.18.0"]);
+        assert!(find_x86sim(&home, None).is_err());
+        std::fs::remove_dir_all(home).unwrap();
+    }
 }

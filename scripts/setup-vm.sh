@@ -5,7 +5,7 @@
 #   scripts/setup-vm.sh
 #
 # Environment:
-#   X86SIM_VERSION   x86Sim release (default 0.8.1)
+#   X86SIM_VERSION   x86Sim release (default 0.8.1; a newer one is refused, scripts/x86sim-version.sh says why)
 #   RUNTIME_BUILD    iOS runtime build from Apple's catalogue (default 24B8117, iOS 27.2); the phone is created on
 #                    it, and a phone already made on another runtime needs another DEVICE
 #   DEVICE, MODEL    the phone to create (default p, "iPhone 17 Pro")
@@ -24,7 +24,9 @@ set -Eeuo pipefail
 # what x86Sim creates for the phone must not be group-writable (scripts/phone.sh says why)
 umask 022
 
-X86SIM_VERSION=${X86SIM_VERSION:-0.8.1}
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$HERE/x86sim-version.sh"
+X86SIM_VERSION=${X86SIM_VERSION:-$X86SIM_DEFAULT}
 RUNTIME_BUILD=${RUNTIME_BUILD:-24B8117}
 DEVICE=${DEVICE:-p}
 FIDELITY=${FIDELITY:-fast}
@@ -36,7 +38,6 @@ ROOT=${AGENT_SIM_HOME:-$HOME/.local/share/agent-sim}
 X=$ROOT/x86sim-$X86SIM_VERSION/AppRun
 DATA=${X86SIM_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/x86sim}
 CACHE=${X86SIM_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/x86sim}
-HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$HERE/prefix-fs.sh"
 
 log() { printf '\n==> %s\n' "$*"; }

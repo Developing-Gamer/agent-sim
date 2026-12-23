@@ -5,9 +5,9 @@ name: Action
 on:
   push:
     branches: [main]
-    paths: [action.yml, cleanup/**, scripts/ci-action.sh, .github/**]
+    paths: [action.yml, cleanup/**, scripts/ci-action.sh, scripts/x86sim-version.sh, .github/**]
   pull_request:
-    paths: [action.yml, cleanup/**, scripts/ci-action.sh, .github/**]
+    paths: [action.yml, cleanup/**, scripts/ci-action.sh, scripts/x86sim-version.sh, .github/**]
 
 permissions:
   contents: read
@@ -26,12 +26,15 @@ jobs:
           python3 -c 'import yaml' 2>/dev/null || sudo apt-get install -yqq python3-yaml
           .github/scripts/check-action.py action.yml cleanup/action.yml
       - name: shellcheck
-        run: shellcheck scripts/ci-action.sh
+        run: shellcheck -x -P scripts scripts/ci-action.sh scripts/x86sim-version.sh
       - name: ci-action.sh without a phone
         run: |
           GITHUB_OUTPUT=$(mktemp) scripts/ci-action.sh cache-paths | tee paths
           grep -qx 'runtime-key=agent-sim-runtime-24B8117' paths
           grep -q '^phone-path=.*/x86sim-0.8.1 ' paths
+          # an x86Sim agent-sim cannot run is refused by the first step (nothing built or downloaded)
+          if X86SIM_VERSION=0.18.0 scripts/ci-action.sh cache-paths 2>err; then exit 1; fi
+          grep -q 'cannot run x86Sim 0.18.0' err
           # a bad phone count is refused before anything starts
           if scripts/ci-action.sh boot 0 2>err; then exit 1; fi
           grep -q 'number of phones' err
