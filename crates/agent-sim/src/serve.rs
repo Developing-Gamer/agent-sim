@@ -12,6 +12,7 @@ use axum::extract::{Path, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use axum::serve::ListenerExt;
 use serde::Deserialize;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -23,6 +24,9 @@ const VIEWER: &str = include_str!("viewer.html");
 /// With `--scale 0`, the stream is the largest integer fraction of the screen at most this wide: a 2x phone streams
 /// at full size, a 3x one at half.
 const MAX_AUTO_WIDTH: usize = 900;
+/// A viewer that takes nothing for this long is gone (its machine went to sleep, say), and the phone need not draw for
+/// it. The kernel would keep the connection for a quarter of an hour more. The page connects again when it is back.
+const GONE_AFTER: Duration = Duration::from_secs(10);
 
 pub struct Options {
     pub device: Device,
@@ -196,6 +200,28 @@ async fn viewer(mut sock: WebSocket, s: Arc<Shared>) {
     s.viewers.fetch_sub(1, Ordering::AcqRel);
 }
 
+/// Has the kernel end the connection once its other end has taken nothing for `GONE_AFTER`. (A time limit on sending
+/// would not do: the socket's buffer takes minutes of this stream.)
+fn end_when_gone(tcp: &tokio::net::TcpStream) {
+    #[cfg(target_os = "linux")]
+    {
+        let ms = GONE_AFTER.as_millis() as libc::c_uint;
+        // SAFETY: the descriptor is open while `tcp` is borrowed, and the value outlives the call, which only reads it.
+        #[allow(unsafe_code)]
+        unsafe {
+            libc::setsockopt(
+                std::os::fd::AsRawFd::as_raw_fd(tcp),
+                libc::IPPROTO_TCP,
+                libc::TCP_USER_TIMEOUT,
+                (&raw const ms).cast(),
+                size_of_val(&ms) as libc::socklen_t,
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (tcp, GONE_AFTER);
+}
+
 pub async fn run(opts: Options) -> Result<()> {
     let ring = opts.device.ring_path()?;
     let (frames, _) = broadcast::channel(8);
@@ -225,7 +251,8 @@ pub async fn run(opts: Options) -> Result<()> {
         .with_state(shared);
     let listener = tokio::net::TcpListener::bind(opts.listen)
         .await
-        .with_context(|| format!("listening on {}", opts.listen))?;
+        .with_context(|| format!("listening on {}", opts.listen))?
+        .tap_io(|tcp| end_when_gone(tcp));
     println!(
         "agent-sim: serving {} at http://{}/{}/",
         opts.device.dir.display(),
