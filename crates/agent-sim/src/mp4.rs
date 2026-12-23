@@ -4,7 +4,7 @@
 //! converted and encoded again for every tick of the frame rate. Raw video through a pipe has no times, so the frames
 //! go to ffmpeg as a Matroska stream (RFC 8794, RFC 9559) of the few elements that takes.
 
-use crate::video::bgra_to_i420;
+use crate::video::{Yuv, bgra_to_i420};
 use anyhow::{Context, Result, bail};
 use std::io::Write;
 use std::path::Path;
@@ -15,6 +15,7 @@ pub struct Mp4 {
     ffmpeg: Child,
     stdin: ChildStdin,
     size: (usize, usize),
+    yuv: Yuv,
     fps: u32,
     /// What the first write that failed said: ffmpeg ended, and `finish` tells why.
     broken: Option<std::io::Error>,
@@ -48,6 +49,7 @@ impl Mp4 {
             ffmpeg,
             stdin,
             size: (w, h),
+            yuv: Yuv::default(),
             fps,
             broken,
         })
@@ -57,8 +59,8 @@ impl Mp4 {
     pub fn frame(&mut self, at: u64, bgra: &[u8]) -> bool {
         if self.broken.is_none() {
             let ms = (at * 1000 + u64::from(self.fps) / 2) / u64::from(self.fps);
-            let yuv = bgra_to_i420(bgra, self.size.0, self.size.1, 1);
-            let planes = yuv.planes();
+            bgra_to_i420(bgra, self.size.0, self.size.1, 1, &mut self.yuv);
+            let planes = self.yuv.planes();
             self.broken = self
                 .stdin
                 .write_all(&block(ms, planes.iter().map(|p| p.len()).sum()))

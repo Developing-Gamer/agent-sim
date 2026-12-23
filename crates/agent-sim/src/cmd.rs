@@ -10,6 +10,7 @@ use crate::mp4::Mp4;
 use crate::phone::{self, Screen};
 use crate::refs;
 use crate::ring::{KeepDrawing, Ring};
+use crate::wide::wide;
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -280,7 +281,7 @@ fn crop(src: &[u8], w: usize, x0: usize, y0: usize, x1: usize, y1: usize) -> Vec
 /// picking one pixel in N would break thin strokes).
 fn shrink(src: &[u8], w: usize, h: usize, ow: usize, oh: usize) -> Vec<u8> {
     if (w, h) == (2 * ow, 2 * oh) {
-        return halve(src, w);
+        return halve_wide(src, w);
     }
     let mut out = Vec::with_capacity(ow * oh * 4);
     for oy in 0..oh {
@@ -305,6 +306,7 @@ fn shrink(src: &[u8], w: usize, h: usize, ow: usize, oh: usize) -> Vec<u8> {
 
 /// `shrink` to half the width and height, which is a 2x screen at one pixel per point: what agents ask for, so worth
 /// a loop the compiler can turn into vector instructions.
+#[inline(always)]
 fn halve(src: &[u8], w: usize) -> Vec<u8> {
     let mut out = vec![0; src.len() / 4];
     let rows = src.chunks_exact(2 * w * 4);
@@ -323,6 +325,10 @@ fn halve(src: &[u8], w: usize) -> Vec<u8> {
         }
     }
     out
+}
+
+wide! {
+    fn halve_wide = halve(src: &[u8], w: usize) -> Vec<u8>
 }
 
 /// Turns a BGRA image so a landscape or upside-down screen reads upright.
@@ -2909,6 +2915,8 @@ mod tests {
         assert_eq!(&half[8..], &[105, 106, 11, 255, 125, 126, 13, 255]);
         // the first nine as 3x3: not half the size, so summed the long way
         assert_eq!(shrink(&img[..36], 3, 3, 1, 1), [40, 41, 4, 255]);
+        let noise = crate::wide::noise(74 * 6 * 4);
+        assert_eq!(super::halve_wide(&noise, 74), super::halve(&noise, 74));
     }
 
     #[test]

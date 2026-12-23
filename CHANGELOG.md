@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Watching a phone (`agent-sim serve`) takes a quarter less CPU for each frame, and up to half on a busy machine: the
+  colours are converted with AVX2 where the CPU has it, and no longer on four new threads for every frame. Recordings
+  convert their frames the same way, and a JPEG screenshot is made in about a fifth less time. The pictures are the same.
+
 ## 0.4.0
 
 Setup and start

@@ -29,6 +29,7 @@ mod testrun;
 mod video;
 mod visual;
 mod watch;
+mod wide;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};

@@ -4,7 +4,7 @@
 use crate::device::Device;
 use crate::input::Hid;
 use crate::ring::Ring;
-use crate::video::{VideoEncoder, bgra_to_i420};
+use crate::video::{VideoEncoder, Yuv, bgra_to_i420};
 use anyhow::{Context, Result};
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -78,6 +78,7 @@ fn encode_loop(shared: Arc<Shared>, ring_path: std::path::PathBuf, scale: usize,
             std::process::exit(1);
         }
     };
+    let mut yuv = Yuv::default();
     let mut last = 0u64;
     loop {
         if shared.viewers.load(Ordering::Acquire) == 0 {
@@ -99,7 +100,7 @@ fn encode_loop(shared: Arc<Shared>, ring_path: std::path::PathBuf, scale: usize,
         } else {
             scale
         };
-        let yuv = bgra_to_i420(&frame.bgra, frame.width, frame.height, scale);
+        bgra_to_i420(&frame.bgra, frame.width, frame.height, scale, &mut yuv);
         let out = match encoder.encode(&yuv) {
             Ok(o) if !o.annexb.is_empty() => o,
             Ok(_) => continue,
