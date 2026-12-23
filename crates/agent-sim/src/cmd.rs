@@ -429,8 +429,7 @@ pub fn wait_still(dev: &Device, timeout: Duration) -> Result<String> {
 
 /// The screen, once what the last command set off is over.
 pub fn settled(dev: &Device, how: ax::Options) -> Result<ax::Snapshot> {
-    last::settle(dev);
-    ax::snapshot_with_options(dev, how)
+    last::settle_reading(dev, || ax::snapshot_with_options(dev, how)).1
 }
 
 /// What `agent-sim snapshot` prints. With `diff`, references stay with their elements and only what changed since the

@@ -7,7 +7,9 @@
 //! leaves the screen it began with and the time it was over, and the next command that reads the screen or acts on
 //! what is there waits until the phone has settled since then; one that comes later waits for nothing.
 
+use crate::ax;
 use crate::device::Device;
+use crate::hook::Answers;
 use crate::phone;
 use crate::ring::{Ring, Settle, Settled};
 use anyhow::Result;
@@ -125,6 +127,30 @@ fn last(dev: &Device) -> Option<Last> {
 /// Waits until the phone has settled since the last action. None when there was none in the last seconds, or another
 /// command has waited for it: what it did is over then.
 pub fn settle(dev: &Device) -> Option<Settled> {
+    settle_by(dev, Ring::settle_since)
+}
+
+/// The same, with the screen it led to, as `read` gives it: read in the last moments of the wait where it can be, so
+/// that nobody waits for it after that.
+pub fn settle_reading(
+    dev: &Device,
+    read: impl Fn() -> Result<ax::Snapshot>,
+) -> (Option<Settled>, Result<ax::Snapshot>) {
+    let answers = Answers::open(dev).ok();
+    let holds = |s: &Result<ax::Snapshot>| matches!((s, &answers), (Ok(s), Some(answers)) if s.holds(answers));
+    let mut snap = None;
+    let settled = settle_by(dev, |ring, before, start, how| {
+        let (settled, s) = ring.settle_reading(before, start, how, &read, holds);
+        snap = Some(s);
+        settled
+    });
+    (settled, snap.unwrap_or_else(read))
+}
+
+fn settle_by(
+    dev: &Device,
+    wait: impl FnOnce(&mut Ring, Option<&[u32]>, Instant, Settle) -> Settled,
+) -> Option<Settled> {
     let last = last(dev)?;
     let _ = std::fs::remove_file(file(dev, "last-action").ok()?);
     // an Err is a time ahead of the clock, which was set back meanwhile
@@ -139,11 +165,8 @@ pub fn settle(dev: &Device) -> Option<Settled> {
         how.react = Duration::from_secs(3);
     }
     let before = (!last.before.is_empty()).then_some(&last.before[..]);
-    let settled = Ring::new(&dev.ring_path().ok()?).settle_since(
-        before,
-        Instant::now().checked_sub(ago)?,
-        how,
-    );
+    let mut ring = Ring::new(&dev.ring_path().ok()?);
+    let settled = wait(&mut ring, before, Instant::now().checked_sub(ago)?, how);
     if debug {
         eprintln!("settle: {settled:?} after {:?}", last.kind);
     }

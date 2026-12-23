@@ -102,6 +102,16 @@ pub struct Snapshot {
     pub numbering: u64,
 }
 
+impl Snapshot {
+    /// Whether the apps it was read from have done nothing since.
+    pub fn holds(&self, answers: &Answers) -> bool {
+        self.seen.as_ref().is_some_and(|s| {
+            let same = |&(pid, n): &(u32, u32)| answers.count(pid) == Some(n);
+            s.screen().iter().all(same)
+        })
+    }
+}
+
 /// How a snapshot is taken.
 #[derive(Clone, Copy, Default)]
 pub struct Options {
@@ -148,6 +158,18 @@ pub struct Seen {
     springboard: (u32, u32),
     /// the app in front, what it hosts and its web pages
     apps: Vec<(u32, u32)>,
+}
+
+impl Seen {
+    /// Those whose elements are the screen's. SpringBoard always does something (a clock of its own): that counts only
+    /// where there is nobody else.
+    fn screen(&self) -> &[(u32, u32)] {
+        if self.apps.is_empty() {
+            std::slice::from_ref(&self.springboard)
+        } else {
+            &self.apps
+        }
+    }
 }
 
 #[derive(Deserialize, Clone)]
@@ -1070,12 +1092,7 @@ impl<'a> Watch<'a> {
             std::thread::sleep(timeout.min(Duration::from_millis(400)));
             return;
         };
-        // SpringBoard always does something (a clock of its own): that counts only while it is the screen
-        let mut who = if seen.apps.is_empty() {
-            vec![seen.springboard]
-        } else {
-            seen.apps
-        };
+        let mut who = seen.screen().to_vec();
         let mut did: Option<Instant> = None;
         loop {
             let drew = self.drew();
