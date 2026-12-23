@@ -18,8 +18,8 @@ Every command takes `--device NAME` (default `p`, or `$AGENT_SIM_DEVICE`).
    `@e4 button "Sign in" id="login.submit" (201,640)`: reference, role, label, value/id, and the point a tap
    activates it at (its middle, or its switch in a row that has one). While a sheet or alert is up, only it is listed.
 4. Act:
-   - `agent-sim tap @e4` (reference from the last snapshot), `agent-sim tap "Sign in"` (text), `agent-sim tap 201 640`
-     (screen points)
+   - `agent-sim tap @e4` (reference from the last snapshot; the tap goes to where that element is by now, and fails when
+     it is gone), `agent-sim tap "Sign in"` (text), `agent-sim tap 201 640` (screen points)
    - `agent-sim type "me@example.com" --into "Email"`: into that field (its label, placeholder or `@e3`), the way
      the app's own input does it, which is quicker and does not depend on the keyboard; `--replace` replaces what it
      holds. Without `--into`, tap the field first; `\n` presses Return

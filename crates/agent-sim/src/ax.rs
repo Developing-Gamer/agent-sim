@@ -132,6 +132,10 @@ struct Saved {
     /// the reference a new element gets
     #[serde(default)]
     next: u32,
+    #[serde(default)]
+    seen: Option<Seen>,
+    #[serde(default)]
+    no_occlusion: bool,
 }
 
 impl Saved {
@@ -139,6 +143,7 @@ impl Saved {
         let text = std::fs::read(phone::state_dir(dev)?.join(name))?;
         let mut s: Self = serde_json::from_slice(&text)?;
         s.snapshot.numbering = s.numbering;
+        s.snapshot.seen = s.seen.clone();
         Ok(s)
     }
 
@@ -153,7 +158,7 @@ impl Saved {
 
 /// The processes a snapshot was read from, by their Darling pids, each with the count its answer holds up to (see
 /// `Answers::count`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Seen {
     springboard: (u32, u32),
     /// the app in front, what it hosts and its web pages
@@ -1032,9 +1037,11 @@ fn take(dev: &Device, how: Options, last: bool) -> Result<Option<Snapshot>> {
         numbering,
     };
     let saved = Saved {
-        snapshot: snap,
         numbering,
         next,
+        seen: snap.seen.clone(),
+        no_occlusion: how.no_occlusion,
+        snapshot: snap,
     };
     saved.write(dev, SNAPSHOT)?;
     Ok(Some(saved.snapshot))
@@ -1139,24 +1146,18 @@ fn pause(took: Duration, vain: u32, did: bool, drew: bool) -> Duration {
     }
 }
 
-/// The elements of the last snapshot (what `@eN` refers to).
-pub fn last(dev: &Device) -> Result<Snapshot> {
-    Ok(Saved::read(dev, SNAPSHOT)
-        .context("no snapshot yet: run `agent-sim snapshot` first")?
-        .snapshot)
-}
-
 /// The last snapshot `agent-sim snapshot` printed, which `--diff` tells the changes since.
 pub fn last_shown(dev: &Device) -> Option<Snapshot> {
     Some(Saved::read(dev, SHOWN).ok()?.snapshot)
 }
 
 pub fn set_shown(dev: &Device, s: Snapshot) -> Result<()> {
-    let numbering = s.numbering;
     Saved {
-        snapshot: s,
-        numbering,
+        numbering: s.numbering,
         next: 0,
+        seen: None,
+        no_occlusion: false,
+        snapshot: s,
     }
     .write(dev, SHOWN)
 }
@@ -1238,17 +1239,36 @@ pub fn line(e: &Element) -> String {
     out
 }
 
-/// Finds an element by reference (`@e3` / `e3`) in the last snapshot, along with that snapshot's UI orientation.
+/// What an action was for is not on the screen.
+#[derive(Debug)]
+pub struct NotThere(pub String);
+
+impl std::fmt::Display for NotThere {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotThere {}
+
+/// Finds an element by its reference (`@e3` / `e3`) in the last snapshot, where it is by now, along with the UI
+/// orientation. The screen is read again if an app on it did something since: a page that was still loading, or the
+/// keyboard, moves what is there, and where the element was there may be another.
 pub fn resolve_with_orientation(dev: &Device, r: &str) -> Result<(Element, Option<String>)> {
-    let want = r.trim_start_matches('@');
-    let snap = last(dev)?;
-    let orient = snap.orientation;
-    let el = snap
-        .elements
-        .into_iter()
-        .find(|e| e.reference == want)
-        .with_context(|| format!("no element {r} in the last snapshot"))?;
-    Ok((el, orient))
+    let last =
+        Saved::read(dev, SNAPSHOT).context("no snapshot yet: run `agent-sim snapshot` first")?;
+    let how = Options {
+        no_occlusion: last.no_occlusion,
+        renumber: false,
+    };
+    // an older hook does not tell
+    let same =
+        last.snapshot.seen.is_none() || Answers::open(dev).is_ok_and(|a| last.snapshot.holds(&a));
+    refs::follow(last.snapshot, r, || {
+        (!same)
+            .then(|| snapshot_with_options(dev, how).ok())
+            .flatten()
+    })
 }
 
 /// The text field `text` names (its label, value or id equals it, else contains it), if there is one.

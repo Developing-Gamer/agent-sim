@@ -401,8 +401,15 @@ impl Session {
 }
 
 /// Runs an action, waits for the screen to settle, and answers with the action's result and the screen it led to.
+/// When what it was for is not there, the error says what is: an agent asks for that next.
 fn act(sess: &mut Session, dev: &Device, action: impl FnOnce() -> Result<String>) -> Result<Value> {
-    let done = action()?;
+    let done = match action() {
+        Err(e) if e.is::<ax::NotThere>() && !sess.quiet => match ax::snapshot(dev) {
+            Ok(s) => bail!("{e:#}\n\n{}", sess.show(dev, s, true)),
+            Err(_) => return Err(e),
+        },
+        done => done?,
+    };
     if sess.quiet {
         return Ok(in_batch(done, last::settle(dev)));
     }
