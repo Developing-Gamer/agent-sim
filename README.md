@@ -41,7 +41,8 @@ agent-sim up         # boot it: 12-30 s, depending on the CPU
 agent-sim snapshot
 ```
 
-From a checkout instead: `cargo build --release`, then `scripts/setup-vm.sh` and `target/release/agent-sim`.
+From a checkout instead: `cargo build --release`, then `scripts/setup-vm.sh` and `target/release/agent-sim`. Install
+`nasm` first: without it the browser stream's encoder is built without its assembly and takes twice the time.
 
 `agent-sim setup --fidelity high --device hifi` adds a phone that looks exactly like Apple's simulator (3x, every
 blur and animation) for screenshots; the default draws at 2x with reduced effects and scrolls twice as fast.
