@@ -8,7 +8,7 @@
 //!   own while it is being installed), its own OpenCore overlay and OVMF variables, `qmp.sock`, `qemu.pid`,
 //!   `qemu.log`.
 //! - `id_ed25519`: the SSH key every Mac authorises for its user.
-//! - `qemu`: a link to the QEMU build (scripts/mac-host.sh).
+//! - `qemu`: a link to the QEMU build, and `ReimsGraphics.rom`, that build's option ROM (scripts/mac-host.sh).
 
 use super::qmp::Qmp;
 use anyhow::{Context, Result, bail};
@@ -74,6 +74,12 @@ pub fn qemu_img() -> Result<PathBuf> {
     })
 }
 
+/// The option ROM of the build scripts/mac-host.sh made.
+pub fn graphics_rom() -> Option<PathBuf> {
+    let rom = home().ok()?.join("ReimsGraphics.rom");
+    rom.is_file().then_some(rom)
+}
+
 /// How the guest's screen is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -123,7 +129,7 @@ pub struct Config {
     /// The guest's user, for ssh.
     #[serde(default = "default_user")]
     pub user: String,
-    /// Reims vGPU's option ROM (reims-ctl's prebuilt firmware).
+    /// Reims vGPU's option ROM, for a build that left none in the Mac home (`HostCtx::graphics_rom`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graphics_rom: Option<String>,
     /// Memory checkpoints (savevm) wanted: QEMU refuses them with the CPU's invariant TSC flag, so it is left out
@@ -156,6 +162,9 @@ pub struct HostCtx {
     pub avx512_xstate: bool,
     /// The key macOS reads from the SMC (`smc_key`); empty when there is none yet, and `start` then says why.
     pub smc_key: String,
+    /// The option ROM of the Reims build in use, which draws the firmware's and OpenCore's screens. It belongs to the
+    /// device, so it goes before the one a Mac made under an earlier build names.
+    pub graphics_rom: Option<PathBuf>,
 }
 
 impl HostCtx {
@@ -168,6 +177,7 @@ impl HostCtx {
                 .find(|l| l.starts_with("flags"))
                 .is_some_and(|l| l.split_whitespace().any(|f| f == "avx512f")),
             smc_key: smc_key().unwrap_or_default(),
+            graphics_rom: graphics_rom(),
         }
     }
 }
@@ -333,7 +343,8 @@ impl Config {
         push(&["-vga", "none"]);
         if reims {
             let mut dev = String::from("reims-graphics-pci,id=gfx,bus=pcie.0,addr=0x4");
-            if let Some(rom) = &self.graphics_rom {
+            let built = ctx.graphics_rom.as_ref().map(|r| r.to_string_lossy());
+            if let Some(rom) = built.as_deref().or(self.graphics_rom.as_deref()) {
                 dev.push_str(&format!(",romfile={}", p(rom)));
             }
             dev.push_str(&format!(",resolution={}x{}", self.width, self.height));
@@ -602,6 +613,7 @@ mod tests {
                 allow_old_kernel: true,
                 avx512_xstate: true,
                 smc_key: "k".repeat(64),
+                graphics_rom: None,
             },
         );
         let s = a.join(" ");
@@ -618,6 +630,19 @@ mod tests {
         assert!(s.contains("-qmp unix:/m/qmp.sock,server=on,wait=off"));
         assert!(!s.contains("installer"));
         assert!(s.contains(&format!("isa-applesmc,osk={}", "k".repeat(64))));
+    }
+
+    #[test]
+    fn the_rom_of_the_build_in_use_goes_before_the_macs_own() {
+        let ctx = HostCtx {
+            allow_old_kernel: false,
+            avx512_xstate: false,
+            smc_key: "k".repeat(64),
+            graphics_rom: Some("/home/ReimsGraphics.rom".into()),
+        };
+        let s = cfg().qemu_args(Path::new("/m"), &ctx).join(" ");
+        assert!(s.contains("romfile=/home/ReimsGraphics.rom,"));
+        assert!(!s.contains("/r/ReimsGraphics.rom"));
     }
 
     #[test]
@@ -646,6 +671,7 @@ mod tests {
                     allow_old_kernel: false,
                     avx512_xstate: false,
                     smc_key: "k".repeat(64),
+                    graphics_rom: None,
                 },
             )
             .join(" ");
