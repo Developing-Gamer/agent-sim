@@ -494,6 +494,11 @@ pub fn start(dir: &Path, cfg: &Config, ctx: &HostCtx) -> Result<()> {
     if ctx.allow_old_kernel {
         cmd.env("AGENT_SIM_MAC_KERNEL_FLOOR", "off");
     }
+    // The keyboard reports a key's change and nothing else: that halves what an idle Mac in Recovery costs its host.
+    // `on` in the environment brings QEMU's repeated reports back (patches/reims-qemu/0002-*.patch).
+    if std::env::var_os("AGENT_SIM_MAC_IDLE_REPORTS").is_none() {
+        cmd.env("AGENT_SIM_MAC_IDLE_REPORTS", "off");
+    }
     let status = cmd.status().context("starting QEMU")?;
     if !status.success() {
         let tail = std::fs::read_to_string(&log).unwrap_or_default();
