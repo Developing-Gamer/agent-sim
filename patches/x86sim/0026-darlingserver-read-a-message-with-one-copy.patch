@@ -1,0 +1,79 @@
+darlingserver: read a Mach message with one system call
+
+agent-sim's own change to XNU's ipc_kmsg_get as Darling builds it, under that file's license.
+
+XNU reads a message's header, makes the buffer, then reads the rest. Here each read is a process_vm_readv of another
+process, which costs about as much as everything else a small message needs. The buffer is made first (the size is a
+parameter of the call), and the whole message is read into its place.
+
+diff --git a/duct-tape/xnu/osfmk/ipc/ipc_kmsg.c b/duct-tape/xnu/osfmk/ipc/ipc_kmsg.c
+index 4539394..5c517a1 100644
+--- a/duct-tape/xnu/osfmk/ipc/ipc_kmsg.c
++++ b/duct-tape/xnu/osfmk/ipc/ipc_kmsg.c
+@@ -1970,9 +1970,29 @@ ipc_kmsg_get(
+ 		len_copied = sizeof(mach_msg_legacy_base_t);
+ 	}
+ 
++#ifdef __DARLING__
++	// The whole message is read at once, into the place its body has in the kmsg: the caller's header then lies in
++	// front of the body, inside the larger header the kmsg has. XNU reads the header first and the body after it,
++	// but a read here is a system call on another process (find it, check that we may, pin its pages) that costs
++	// about as much as everything else a small message needs.
++	static_assert(sizeof(mach_msg_header_t) >= sizeof(mach_msg_legacy_header_t), "the caller's header fits into the kmsg's");
++	msg_and_trailer_size = size + LEGACY_HEADER_SIZE_DELTA + MAX_TRAILER_SIZE;
++	kmsg = ipc_kmsg_alloc(msg_and_trailer_size);
++	if (kmsg == IKM_NULL) {
++		return MACH_SEND_NO_BUFFER;
++	}
++	char* const user_message = (char*)(kmsg->ikm_header + 1) - sizeof(mach_msg_legacy_header_t);
++	if (copyinmsg(msg_addr, user_message, size)) {
++		ipc_kmsg_free(kmsg);
++		return MACH_SEND_INVALID_DATA;
++	}
++	// the kmsg's own header is written over it below
++	memcpy(&legacy_base, user_message, len_copied);
++#else
+ 	if (copyinmsg(msg_addr, (char *)&legacy_base, len_copied)) {
+ 		return MACH_SEND_INVALID_DATA;
+ 	}
++#endif // __DARLING__
+ 
+ 	/*
+ 	 * If the message claims to be complex, it must at least
+@@ -1980,6 +2000,9 @@ ipc_kmsg_get(
+ 	 */
+ 	if (len_copied < sizeof(mach_msg_legacy_base_t) &&
+ 	    (legacy_base.header.msgh_bits & MACH_MSGH_BITS_COMPLEX)) {
++#ifdef __DARLING__
++		ipc_kmsg_free(kmsg);
++#endif // __DARLING__
+ 		return MACH_SEND_MSG_TOO_SMALL;
+ 	}
+ 
+@@ -1997,11 +2020,13 @@ ipc_kmsg_get(
+ 	}
+ 	__unreachable_ok_pop
+ 
++#ifndef __DARLING__
+ 	    msg_and_trailer_size = size + MAX_TRAILER_SIZE;
+ 	kmsg = ipc_kmsg_alloc(msg_and_trailer_size);
+ 	if (kmsg == IKM_NULL) {
+ 		return MACH_SEND_NO_BUFFER;
+ 	}
++#endif // __DARLING__
+ 
+ 	kmsg->ikm_header->msgh_size                     = size;
+ 	kmsg->ikm_header->msgh_bits                     = legacy_base.header.msgh_bits;
+@@ -2024,10 +2049,12 @@ ipc_kmsg_get(
+ 	    kmsg->ikm_header->msgh_voucher_port,
+ 	    kmsg->ikm_header->msgh_id);
+ 
++#ifndef __DARLING__
+ 	if (copyinmsg(msg_addr, (char *)(kmsg->ikm_header + 1), size - (mach_msg_size_t)sizeof(mach_msg_header_t))) {
+ 		ipc_kmsg_free(kmsg);
+ 		return MACH_SEND_INVALID_DATA;
+ 	}
++#endif // __DARLING__
+ 
+ 	/* unreachable if !DEBUG */
+ 	__unreachable_ok_push
