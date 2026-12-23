@@ -1,0 +1,135 @@
+A saved code cache loads in a tenth of the time
+
+A program that runs without the shared pre-translated image (X86SIM_A64_AOT=0: SpringBoard and every app of agent-sim's
+phones, scripts/phone.sh) reads the code it translated before from its own <key>.<program>.bin. The file lists its
+blocks and its link targets in the bucket order of the hash tables they were saved from. LoadPersistentCache put them
+into three tables with the same hash that started small and doubled as they filled: the entries of the second half of
+the old table then land on slots the first half has just filled, each looks for a free one past thousands of others,
+and the three tables took 93% of the load's time. Their size is known from the file, so they now get it first, and
+every entry finds its own slot. SpringBoard's file (663,542 blocks, 147 MB) loaded in 6.2 s and loads in 0.47 s, on
+every start of SpringBoard. Nothing else changes: the same tables, code and files (the codegen version stays).
+
+agent-sim's own change to x86Sim's dynarmic at 7943ef15 (dynarmic is under the 0BSD license), not in x86Sim.
+
+diff --git a/src/dynarmic/backend/x64/a64_emit_x64.cpp b/src/dynarmic/backend/x64/a64_emit_x64.cpp
+index 939d891..17f026a 100644
+--- a/src/dynarmic/backend/x64/a64_emit_x64.cpp
++++ b/src/dynarmic/backend/x64/a64_emit_x64.cpp
+@@ -1812,6 +1812,14 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
+         patch_information.clear();
+         loaded = static_image.n_blocks;
+     }
++    if (!lazy) {
++        // agent-sim: the file lists blocks and link targets in the bucket order of the tables they were saved from,
++        // and the tables here have the same hash. Put into ones that grow on the way, the later entries land on the
++        // slots the first ones have just filled and probe past thousands of them: 93% of the time of a load (5 s of
++        // SpringBoard's start with 550,000 blocks). With the final size from the start each finds its own slot.
++        block_descriptors.reserve(block_descriptors.size() + entries.size());
++        lf_map.Reserve(entries.size());
++    }
+     for (const auto& [desc_v, off, sz] : (lazy ? decltype(entries){} : entries)) {
+         const A64::LocationDescriptor desc{IR::LocationDescriptor{desc_v}};
+         const u64 pc = desc.PC();
+@@ -1837,6 +1845,11 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
+     // Rebuild link sites (the slab holds every site in its unlinked form) and link callers to loaded blocks.
+     if (!lazy) {
+         patch_information.clear();
++        size_t targets = 0;  // the sites of one target follow each other in the file
++        for (size_t i = 0; i < links.size(); i++) {
++            targets += i == 0 || links[i].target != links[i - 1].target;
++        }
++        patch_information.Reserve(targets, links.size());
+     }
+     for (const auto& l : (lazy ? decltype(links){} : links)) {
+         if (static_cast<u64>(l.site_off) + 10 > hdr.code_size || l.kind > PatchInformation::MOV_RCX) {
+diff --git a/src/dynarmic/backend/x64/emit_x64.cpp b/src/dynarmic/backend/x64/emit_x64.cpp
+index c334b77..63a9754 100644
+--- a/src/dynarmic/backend/x64/emit_x64.cpp
++++ b/src/dynarmic/backend/x64/emit_x64.cpp
+@@ -86,6 +86,36 @@ void EmitX64::LockFreeBlockMap::Insert(Table* t, u64 k, CodePtr c) {
+     }
+ }
+ 
++// Moves the live entries to a table of n (a power of two) slots and publishes it.
++EmitX64::LockFreeBlockMap::Table* EmitX64::LockFreeBlockMap::GrowTo(size_t n) {
++    Table* t = table.load(std::memory_order_relaxed);
++    Table* nt = Alloc(n);
++    used = 0;
++    for (size_t i = 0; i <= t->mask; i++) {
++        const u64 e = t->e[i].key.load(std::memory_order_relaxed);
++        CodePtr ec = t->e[i].code.load(std::memory_order_relaxed);
++        if (e && ec) {
++            Insert(nt, e, ec);
++            used++;
++        }
++    }
++    table.store(nt, std::memory_order_release);
++    // Readers still in t see zeros (miss) from here on; the mapping is never unmapped.
++    madvise(t, 16 + (t->mask + 1) * sizeof(Entry), MADV_DONTNEED);
++    return nt;
++}
++
++void EmitX64::LockFreeBlockMap::Reserve(size_t n) {
++    size_t slots = table.load(std::memory_order_relaxed)->mask + 1;
++    const size_t now = slots;
++    while ((used + n) * 4 > slots * 3) {
++        slots *= 2;
++    }
++    if (slots != now) {
++        GrowTo(slots);
++    }
++}
++
+ void EmitX64::LockFreeBlockMap::Set(u64 k, CodePtr c) {
+     if (!k) return;
+     Table* t = table.load(std::memory_order_relaxed);
+@@ -100,21 +130,7 @@ void EmitX64::LockFreeBlockMap::Set(u64 k, CodePtr c) {
+     // x86Sim (Speed 10): grow at 75% load (was 50%: the table sat 25-50% full, SpringBoard's at 32 MB). Linear
+     // probing at 75% costs ~2.5 probes per hit, ~8 per miss; misses go on to translate anyway.
+     if ((used + 1) * 4 > (t->mask + 1) * 3) {
+-        const size_t n = (t->mask + 1) * 2;
+-        Table* nt = Alloc(n);
+-        used = 0;
+-        for (size_t i = 0; i <= t->mask; i++) {
+-            const u64 e = t->e[i].key.load(std::memory_order_relaxed);
+-            CodePtr ec = t->e[i].code.load(std::memory_order_relaxed);
+-            if (e && ec) {
+-                Insert(nt, e, ec);
+-                used++;
+-            }
+-        }
+-        table.store(nt, std::memory_order_release);
+-        // Readers still in t see zeros (miss) from here on; the mapping is never unmapped.
+-        madvise(t, 16 + (t->mask + 1) * sizeof(Entry), MADV_DONTNEED);
+-        t = nt;
++        t = GrowTo((t->mask + 1) * 2);
+     }
+     for (size_t i = Hash(k) & t->mask;; i = (i + 1) & t->mask) {
+         const u64 e = t->e[i].key.load(std::memory_order_relaxed);
+diff --git a/src/dynarmic/backend/x64/emit_x64.h b/src/dynarmic/backend/x64/emit_x64.h
+index 6ef5793..4e13e76 100644
+--- a/src/dynarmic/backend/x64/emit_x64.h
++++ b/src/dynarmic/backend/x64/emit_x64.h
+@@ -251,6 +251,12 @@ protected:
+             next.push_back(head);
+             head = static_cast<u32>(sites.size());
+         }
++        // agent-sim: room for the link sites of a saved code cache (LoadPersistentCache)
++        void Reserve(size_t n_targets, size_t n_sites) {
++            heads.reserve(n_targets);
++            sites.reserve(n_sites);
++            next.reserve(n_sites);
++        }
+         bool count(const IR::LocationDescriptor& target) const { return heads.count(target.Value()) != 0; }
+         template<typename F>
+         void ForEachSite(const IR::LocationDescriptor& target, F&& f) const {
+@@ -326,6 +332,9 @@ protected:
+             }
+         }
+         void Set(u64 k, CodePtr c);
++        // agent-sim: grows the table so that n keys fit below its load limit (LoadPersistentCache)
++        void Reserve(size_t n);
++        Table* GrowTo(size_t n);
+         void Clear();
+         size_t MemoryBytes() const { return (table.load()->mask + 1) * sizeof(Entry); }
+         static Table* Alloc(size_t n);
