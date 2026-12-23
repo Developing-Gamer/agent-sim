@@ -8,6 +8,7 @@ use crate::job;
 use crate::last::{self, Action, Kind};
 use crate::mp4::Mp4;
 use crate::phone::{self, Screen};
+use crate::refs;
 use crate::ring::Ring;
 use anyhow::{Context, Result, bail};
 use serde_json::json;
@@ -426,14 +427,30 @@ pub fn wait_still(dev: &Device, timeout: Duration) -> Result<String> {
     })
 }
 
-pub fn snapshot(dev: &Device, json: bool, no_occlusion: bool) -> Result<String> {
-    last::settle(dev);
-    let s = ax::snapshot_with_options(dev, no_occlusion)?;
-    Ok(if json {
+/// The screen, once what the last command set off is over.
+pub fn settled(dev: &Device, how: ax::Options) -> Result<ax::Snapshot> {
+    last::settle_reading(dev, || ax::snapshot_with_options(dev, how)).1
+}
+
+/// What `agent-sim snapshot` prints. With `diff`, references stay with their elements and only what changed since the
+/// last one it printed is told; without it they begin at e1, whatever was on the screen before.
+pub fn snapshot(dev: &Device, json: bool, no_occlusion: bool, diff: bool) -> Result<String> {
+    let s = settled(
+        dev,
+        ax::Options {
+            no_occlusion,
+            renumber: !diff,
+        },
+    )?;
+    let out = if json {
         serde_json::to_string_pretty(&s)?
+    } else if diff {
+        refs::since(&s, ax::last_shown(dev).as_ref())
     } else {
         ax::format(&s).trim_end().to_string()
-    })
+    };
+    ax::set_shown(dev, s)?;
+    Ok(out)
 }
 
 /// Effective UI orientation for mapping input coordinates: matches the physical orientation when the
@@ -476,23 +493,39 @@ fn point_role(
         }
         [] => bail!("tap what? an element (@e3), a point (x y) or text"),
         words => {
-            // the screen may still be changing (an app opening, a page sliding in): look again for a moment
             let text = words.join(" ");
-            let end = Instant::now() + Duration::from_secs(3);
-            let mut watch = ax::Watch::new(dev)?;
-            loop {
-                let s = watch.look()?;
-                if let Some(e) = ax::find(&s, &text) {
-                    let (x, y) = e.tap_point();
-                    return Ok((x, y, describe(e), e.role.clone(), s.orientation));
-                }
-                if Instant::now() >= end {
-                    bail!("nothing on screen matches \"{text}\"");
-                }
-                watch.sleep(end.saturating_duration_since(Instant::now()));
-            }
+            look_for(dev, &text, |s, _| ax::find(s, &text))
         }
     }
+}
+
+/// Where the element is that `find` takes from the screen, as point_role answers. The screen may still be changing (an
+/// app opening, a page sliding in): it is looked at again for 3 s from the first look on, which an app that is at work
+/// on something long answers when that is done. `find` is told which look is the last.
+fn look_for(
+    dev: &Device,
+    text: &str,
+    find: impl Fn(&ax::Snapshot, bool) -> Option<&ax::Element>,
+) -> Result<(f64, f64, String, String, Option<String>)> {
+    let mut watch = ax::Watch::new(dev)?;
+    let mut s = watch.look()?;
+    let end = Instant::now() + Duration::from_secs(3);
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        if let Some(e) = find(&s, left.is_zero()) {
+            let (x, y) = e.tap_point();
+            return Ok((x, y, describe(e), e.role.clone(), s.orientation));
+        }
+        if left.is_zero() {
+            return Err(nothing_matches(text));
+        }
+        watch.sleep(left);
+        s = watch.look()?;
+    }
+}
+
+fn nothing_matches(text: &str) -> anyhow::Error {
+    ax::NotThere(format!("nothing on screen matches \"{text}\"")).into()
 }
 
 fn describe(e: &ax::Element) -> String {
@@ -531,7 +564,7 @@ pub(crate) fn tap_at(
     h.touch("up", u, v)?;
     action.done(Kind::Touch);
     if role == "textfield" {
-        last::field_tapped(dev);
+        last::field_tapped(dev, (x, y));
     }
     Ok(())
 }
@@ -755,8 +788,17 @@ pub fn type_text(dev: &Device, text: &str, keys: bool) -> Result<String> {
     last::before_typing(dev);
     let action = last::begin(dev);
     let typed = type_into_focus(dev, text, keys)?;
-    action.done(Kind::Typing);
+    action.done(typing(text));
     Ok(typed)
+}
+
+/// Text stays in its field; a Return can lead to another page.
+fn typing(text: &str) -> Kind {
+    if text.contains('\n') {
+        Kind::Typing
+    } else {
+        Kind::Text
+    }
 }
 
 fn type_into_focus(dev: &Device, text: &str, keys: bool) -> Result<String> {
@@ -801,6 +843,9 @@ fn insert_text(dev: &Device, text: &str) -> Result<bool> {
 /// for the focus to arrive. `replace` replaces what the field holds. A web page's field, or one the app does not
 /// answer for, is tapped and typed into as before.
 pub fn fill(dev: &Device, target: &[String], text: &str, replace: bool) -> Result<String> {
+    if let [_] = target {
+        last::before_field(dev);
+    }
     let (x, y, what, role, _) = match target {
         [t] if !t.starts_with('@') => field_named(dev, t)?,
         _ => point_role(dev, target)?,
@@ -825,7 +870,7 @@ pub(crate) fn fill_at(
         &format!("fill\n{ax:.1} {ay:.1} {}\n{text}", u8::from(replace)),
     )?;
     if let Some(a) = answer.as_deref().and_then(|a| a.strip_prefix("ok ")) {
-        action.done(Kind::Typing);
+        action.done(typing(text));
         let class = a.split_whitespace().next().unwrap_or("field");
         return Ok(format!("typed {} into {what} ({class})", characters(text)));
     }
@@ -844,15 +889,19 @@ pub(crate) fn fill_at(
     std::thread::sleep(Duration::from_millis(80));
     h.touch("up", u, v)?;
     // focus reaches a web field a moment after the tap; typing before it lands elsewhere
-    std::thread::sleep(Duration::from_millis(1200));
+    last::field_tapped(dev, (x, y));
+    let page = last::focus(dev).context(
+        "the text field that was tapped did not get the cursor, another one still has it: nothing was typed",
+    )?;
     if replace {
         // select what the field holds (⌘A), so the text replaces it
-        h.key(crate::input::KEY_COMMAND, true)?;
-        h.key(4, true)?;
-        std::thread::sleep(Duration::from_millis(40));
-        h.key(4, false)?;
-        h.key(crate::input::KEY_COMMAND, false)?;
-        std::thread::sleep(Duration::from_millis(150));
+        page.press(|| {
+            h.key(crate::input::KEY_COMMAND, true)?;
+            h.key(4, true)?;
+            std::thread::sleep(Duration::from_millis(40));
+            h.key(4, false)?;
+            h.key(crate::input::KEY_COMMAND, false)
+        })?;
     }
     let typed = match last_alone(text) {
         // nothing in place of what is selected
@@ -872,7 +921,7 @@ pub(crate) fn fill_at(
         }
         _ => type_into_focus(dev, text, false)?,
     };
-    action.done(Kind::Typing);
+    action.done(typing(text));
     Ok(format!("tapped {what}, {typed}"))
 }
 
@@ -883,66 +932,39 @@ fn last_alone(text: &str) -> (&str, &str) {
     text.split_at(last.map_or(0, |(at, _)| at))
 }
 
-/// The text field `text` names, as point_role answers; any element it names when no field does (a container the app
-/// fills from, a web field read without its role). The screen may still be changing: look again for a moment.
+/// The text field `text` names, as point_role answers. What else it names while the screen still changes (the heading
+/// of the page before) is not what is meant. Any element it names when no field comes: a container the app fills from,
+/// a web field read without its role.
 fn field_named(dev: &Device, text: &str) -> Result<(f64, f64, String, String, Option<String>)> {
-    last::settle(dev);
-    let end = Instant::now() + Duration::from_secs(3);
-    let mut watch = ax::Watch::new(dev)?;
-    loop {
-        let s = watch.look()?;
-        if let Some(e) = ax::find_field(&s, text).or_else(|| ax::find(&s, text)) {
-            let (x, y) = e.tap_point();
-            return Ok((x, y, describe(e), e.role.clone(), s.orientation));
-        }
-        if Instant::now() >= end {
-            bail!("nothing on screen matches \"{text}\"");
-        }
-        watch.sleep(end.saturating_duration_since(Instant::now()));
-    }
+    look_for(dev, text, |s, last| {
+        let any = || last.then(|| ax::find(s, text)).flatten();
+        ax::find_field(s, text).or_else(any)
+    })
 }
 
 /// Sends `req` to the hook in the app in front and returns its answer; None when no app is in front (the home screen,
-/// the lock screen) or it does not answer within 3 s.
+/// the lock screen) or it does not take the request within 3 s. One it took is waited for: the first field of an app
+/// that gets the focus brings up the keyboard, which can take longer, and what is typed after giving up on it would be
+/// typed twice.
 fn ask_front_app(dev: &Device, req: &str) -> Result<Option<String>> {
     springboard(dev, "front")?;
     let answers = Answers::open(dev)?;
     let dir = answers.dir();
-    let front: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(dir.join("front.json"))?)?;
-    if front
-        .get("locked")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
-        return Ok(None);
-    }
-    let Some(pid) = front
-        .get("hosted_pid")
-        .and_then(|p| p.as_u64())
-        .filter(|p| *p > 0)
-        .or_else(|| front.get("pid").and_then(|p| p.as_u64()).filter(|p| *p > 0))
-    else {
+    let Some(pid) = answers.front()? else {
         return Ok(None);
     };
-    let pid = pid as u32;
     let Some(&linux) = phone::processes(dev, |inner, _| inner == pid)?.first() else {
         return Ok(None);
     };
-    let answer = dir.join(format!("answer-{pid}.txt"));
-    let _ = std::fs::remove_file(&answer);
-    let cmd = dir.join(format!("cmd-{pid}.txt"));
-    std::fs::write(&cmd, req)?;
+    let (cmd, answer) = (format!("cmd-{pid}.txt"), format!("answer-{pid}.txt"));
+    let _ = std::fs::remove_file(dir.join(&answer));
+    std::fs::write(dir.join(&cmd), req)?;
     if phone::ask_hook(dir, linux, pid).is_err() {
         return Ok(None);
     }
-    let text = answers.until(Duration::from_secs(3), || {
-        std::fs::read_to_string(&answer).ok()
-    });
-    if text.is_none() {
-        let _ = std::fs::remove_file(cmd);
-    }
-    Ok(text)
+    let times = (Duration::from_secs(3), Duration::from_secs(20));
+    let alive = || Path::new(&format!("/proc/{linux}")).exists();
+    answers.reply(&cmd, &answer, times, alive)
 }
 
 pub fn press(dev: &Device, button: &str, ms: u64) -> Result<String> {
@@ -1480,6 +1502,16 @@ pub fn uninstall(dev: &Device, bundle: &str) -> Result<String> {
 
 /// Waits until an element whose label, value or id contains `text` is on screen (or, with `gone`, is not).
 pub fn wait(dev: &Device, text: &str, timeout: Duration, gone: bool) -> Result<String> {
+    wait_seeing(dev, text, timeout, gone)?.0
+}
+
+/// The same (an error inside is that `timeout` passed), and the screen as it was read last.
+pub fn wait_seeing(
+    dev: &Device,
+    text: &str,
+    timeout: Duration,
+    gone: bool,
+) -> Result<(Result<String>, ax::Snapshot)> {
     let start = Instant::now();
     let mut watch = ax::Watch::new(dev)?;
     loop {
@@ -1493,14 +1525,16 @@ pub fn wait(dev: &Device, text: &str, timeout: Duration, gone: bool) -> Result<S
             }
             Err(e) => return Err(e),
         };
-        let hit = ax::find(&s, text);
-        match (hit, gone) {
-            (Some(e), false) => return Ok(format!("found {}", describe(e))),
-            (None, true) => return Ok(format!("\"{text}\" is gone")),
-            _ => {}
+        let found = match (ax::find(&s, text), gone) {
+            (Some(e), false) => Some(format!("found {}", describe(e))),
+            (None, true) => Some(format!("\"{text}\" is gone")),
+            _ => None,
+        };
+        if let Some(found) = found {
+            return Ok((Ok(found), s));
         }
         if start.elapsed() > timeout {
-            bail!(
+            let late = anyhow::anyhow!(
                 "{text:?} {} after {:.0} s",
                 if gone {
                     "is still on screen"
@@ -1509,6 +1543,7 @@ pub fn wait(dev: &Device, text: &str, timeout: Duration, gone: bool) -> Result<S
                 },
                 timeout.as_secs_f64()
             );
+            return Ok((Err(late), s));
         }
         watch.sleep(timeout.saturating_sub(start.elapsed()));
     }

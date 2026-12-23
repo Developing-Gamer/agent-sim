@@ -1,0 +1,862 @@
+darlingserver: read large memory only where something is in it, and once
+
+agent-sim's own changes, under Darling's license (GPL-3.0-or-later). While the server copies memory it answers no other
+call of the phone; five apps launching kept it for up to 64 ms at a time.
+
+- A process that shares private memory (an IOSurface, a Metal heap or buffer) has it copied into a memfd first. Most of
+  that memory was only just allocated: of 660 MB read while five apps launched, 10 MB held anything. Private anonymous
+  pages that were never used are now known from /proc/<pid>/pagemap (neither present nor swapped out) and left out.
+- Memory of 256 KB and more that is sent or copied (lsd's 8 MB database goes to every app that asks for it) is kept as a
+  frozen copy that receivers map privately. The search for an equal one read the memory into fresh pages and mapped the
+  copies. It is compared a piece at a time in a buffer that stays in the cache, and memory that is itself an unmodified
+  mapping of a kept copy is known by its file and its pagemap, without reading it.
+- A MAP_MEM_VM_COPY entry is a snapshot. It was made like a shared one, with the sender's memory moved into the memfd, so
+  it went on changing with the sender's later writes. From 256 KB on it now stands on a frozen copy.
+- Frozen copies that nobody asks for again are let go after 10 seconds, others after 10 minutes. The last eight were kept
+  for good.
+- Looking for a mapping that is not there raised two C++ exceptions, and does so for each entry of memory that was
+  unmapped. It is an ordinary answer now.
+- A shared mapping is matched to a memory entry by device and inode. By the inode alone, a file with the same number was
+  taken for the entry's memory.
+
+diff --git a/duct-tape/include/darlingserver/duct-tape/hooks.h b/duct-tape/include/darlingserver/duct-tape/hooks.h
+index c216f79..c3153d9 100644
+--- a/duct-tape/include/darlingserver/duct-tape/hooks.h
++++ b/duct-tape/include/darlingserver/duct-tape/hooks.h
+@@ -75,6 +75,8 @@ typedef bool (*dtape_hook_fd_identity_f)(int fd, uint64_t* device, uint64_t* ino
+ typedef uintptr_t (*dtape_hook_task_get_next_region_f)(void* task_context, uintptr_t address);
+ // counts the resident pages of the region that starts at `start_address`: pages only this task maps, and pages shared with other mappings
+ typedef bool (*dtape_hook_task_get_region_residency_f)(void* task_context, uintptr_t start_address, uint64_t* private_pages, uint64_t* shared_pages);
++// returns a new descriptor of the task's /proc/<pid>/pagemap, or -1
++typedef int (*dtape_hook_task_open_pagemap_f)(void* task_context);
+ // returns 0 or a Linux errno value (ESRCH: the task's threads are gone)
+ typedef int (*dtape_hook_task_change_protection_f)(void* task_context, uintptr_t address, size_t page_count, int protection);
+ typedef bool (*dtape_hook_task_sync_memory_f)(void* task_context, uintptr_t address, size_t size, int sync_flags);
+@@ -154,6 +156,7 @@ typedef struct dtape_hooks {
+ 	dtape_hook_fd_identity_f fd_identity;
+ 	dtape_hook_task_get_next_region_f task_get_next_region;
+ 	dtape_hook_task_get_region_residency_f task_get_region_residency;
++	dtape_hook_task_open_pagemap_f task_open_pagemap;
+ 	dtape_hook_task_change_protection_f task_change_protection;
+ 	dtape_hook_task_sync_memory_f task_sync_memory;
+ 	dtape_hook_task_context_dispose_f task_context_dispose;
+diff --git a/duct-tape/internal-include/darlingserver/duct-tape/memory.h b/duct-tape/internal-include/darlingserver/duct-tape/memory.h
+index 729a687..6403064 100644
+--- a/duct-tape/internal-include/darlingserver/duct-tape/memory.h
++++ b/duct-tape/internal-include/darlingserver/duct-tape/memory.h
+@@ -15,9 +15,9 @@ typedef struct dtape_map_shared_descriptor {
+ 	os_refcnt_t refcount;
+ 	int memfd;
+ 	uint64_t size;
+-	// x86Sim: the memfd's inode, and a link in the list of all descriptors (to find the descriptor of a
+-	// process's existing MAP_SHARED mapping by the inode in /proc/<pid>/maps)
+-	uint64_t inode;
++	// x86Sim: the memfd's device and inode, and a link in the list of all descriptors (to find the descriptor of a
++	// process's existing MAP_SHARED mapping by those in /proc/<pid>/maps)
++	uint64_t device, inode;
+ 	// (x86Sim: one list per hash bucket of the inode; the list of all descriptors was walked for every share)
+ 	struct dtape_map_shared_descriptor* all_next;
+ 	struct dtape_map_shared_descriptor** all_prev;
+@@ -28,6 +28,11 @@ typedef struct dtape_map_shared_descriptor {
+ 		struct dtape_map_shared_descriptor* desc;
+ 	}* pieces;
+ 	uint32_t piece_count;
++	// agent-sim: the memfd is a frozen copy (x86sim_frozen_fd), which others map privately: nobody may write it. Whoever
++	// shares the memory gets `writable`, a copy made at that time, which the entry stands for from then on
++	// (x86sim_entry_descriptor)
++	bool frozen;
++	struct dtape_map_shared_descriptor* writable;
+ } dtape_map_shared_descriptor_t;
+ 
+ typedef struct dtape_map_shared_entry {
+diff --git a/duct-tape/src/memory.c b/duct-tape/src/memory.c
+index f74292e..c3c77eb 100644
+--- a/duct-tape/src/memory.c
++++ b/duct-tape/src/memory.c
+@@ -59,7 +59,7 @@ int close(int fd);
+ int dup(int fd); // x86Sim: dtape_memfd_for_region
+ int ftruncate(int fd, off_t length);
+ long pwrite(int fd, const void* buf, size_t count, off_t offset); // x86Sim: x86sim_fill_memfd (ssize_t)
+-int fstat(int fd, void* buf); // x86Sim: x86_64 struct stat, only st_ino is read
++long pread(int fd, void* buf, size_t count, off_t offset); // x86Sim: x86sim_read_bytes (ssize_t)
+ 
+ // x86Sim: all shared descriptors, to look them up by inode
+ // x86Sim: hashed by inode (see dtape_map_shared_descriptor_find_inode)
+@@ -69,10 +69,22 @@ static dtape_map_shared_descriptor_t* all_descriptors[DTAPE_DESC_BUCKETS];
+ static dtape_mutex_t all_descriptors_lock;
+ // x86Sim: frozen snapshots for copy=TRUE vm_maps of large memory entries (see mach_vm_map_external)
+ static dtape_mutex_t frozen_lock;
+-static struct { int fd; uint64_t size, fp, used; } x86sim_frozen[8];
+-static uint64_t x86sim_frozen_clock;
+-static int x86sim_frozen_fd(const uint8_t* src, uint64_t size);
++static struct {
++	int fd;
++	uint64_t size;
++	uint64_t device, inode;
++	uint64_t used_ns; // when it was made or found last; 0: a free slot
++	bool found; // since it was made
++} x86sim_frozen[8];
++// agent-sim: bytes to copy or to compare, from `at` on: a task's memory, or without a `map` those of a memfd
++struct x86sim_bytes {
++	vm_map_t map;
++	int fd;
++	uint64_t at;
++};
++static int x86sim_frozen_fd(const struct x86sim_bytes* from, uint64_t size);
+ static bool x86sim_frozen_enabled(void);
++static void x86sim_frozen_expire(uint64_t now);
+ 
+ #define MAP_ANONYMOUS 0x20
+ #define MAP_SHARED 0x01
+@@ -176,7 +188,7 @@ vm_map_t dtape_vm_map_create(struct dtape_task* task) {
+ 	return map;
+ };
+ 
+-static dtape_map_shared_descriptor_t* dtape_map_shared_descriptor_create(int memfd, uint64_t size) {
++static dtape_map_shared_descriptor_t* dtape_map_shared_descriptor_create(int memfd, uint64_t size, bool frozen) {
+ 	dtape_map_shared_descriptor_t* desc = malloc(sizeof(dtape_map_shared_descriptor_t));
+ 	if (!desc) {
+ 		return NULL;
+@@ -188,10 +200,13 @@ static dtape_map_shared_descriptor_t* dtape_map_shared_descriptor_create(int mem
+ 	desc->size = size;
+ 	desc->pieces = NULL;
+ 	desc->piece_count = 0;
++	desc->frozen = frozen;
++	desc->writable = NULL;
+ 
+-	// x86Sim: register by inode (x86_64 glibc struct stat: st_ino at offset 8)
+-	uint64_t st[18];
+-	desc->inode = fstat(memfd, st) == 0 ? st[1] : 0;
++	// x86Sim: register by inode. A frozen copy is not looked up: no process maps it shared
++	if (frozen || !dtape_hooks->fd_identity(memfd, &desc->device, &desc->inode)) {
++		desc->device = desc->inode = 0;
++	}
+ 	dtape_mutex_lock(&all_descriptors_lock);
+ 	dtape_map_shared_descriptor_t** bucket = DTAPE_DESC_BUCKET(desc->inode);
+ 	desc->all_next = *bucket;
+@@ -205,15 +220,16 @@ static dtape_map_shared_descriptor_t* dtape_map_shared_descriptor_create(int mem
+ 	return desc;
+ };
+ 
+-// x86Sim: the descriptor whose memfd has this inode (retained), if any
+-static dtape_map_shared_descriptor_t* dtape_map_shared_descriptor_find_inode(uint64_t inode) {
++// x86Sim: the descriptor whose memfd is the file with this inode (retained), if any. The device counts, too: a file on a
++// disk can have the number of a memfd, and its mapping would be taken for the memfd's
++static dtape_map_shared_descriptor_t* dtape_map_shared_descriptor_find_inode(uint64_t device, uint64_t inode) {
+ 	dtape_map_shared_descriptor_t* found = NULL;
+ 	if (inode == 0) {
+ 		return NULL;
+ 	}
+ 	dtape_mutex_lock(&all_descriptors_lock);
+ 	for (dtape_map_shared_descriptor_t* desc = *DTAPE_DESC_BUCKET(inode); desc; desc = desc->all_next) {
+-		if (desc->inode == inode && os_ref_get_count(&desc->refcount) > 0) {
++		if (desc->inode == inode && desc->device == device && os_ref_get_count(&desc->refcount) > 0) {
+ 			os_ref_retain(&desc->refcount);
+ 			found = desc;
+ 			break;
+@@ -243,6 +259,9 @@ static void dtape_map_shared_descriptor_release(dtape_map_shared_descriptor_t* d
+ 	for (uint32_t i = 0; i < desc->piece_count; ++i) {
+ 		dtape_map_shared_descriptor_release(desc->pieces[i].desc);
+ 	}
++	if (desc->writable) {
++		dtape_map_shared_descriptor_release(desc->writable);
++	}
+ 	free(desc->pieces);
+ 	free(desc);
+ };
+@@ -391,6 +410,7 @@ void dtape_memory_sweep_tick(void) {
+ 	if (now - last < DTAPE_SWEEP_TICK_NS || !__atomic_compare_exchange_n(&last_tick, &last, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+ 		return;
+ 	}
++	x86sim_frozen_expire(now);
+ 	// x86Sim (#207): the prune can suspend this microthread (on a kernel without PROCMAP_QUERY, the region lookup
+ 	// reads /proc/<pid>/maps off the call loop), so the list lock is not held across it: dtape_vm_map_create takes it
+ 	// on the server's main thread, which has no microthread and spins until the lock is free, and the call loop that
+@@ -654,29 +674,23 @@ kern_return_t vm_map_copyin_common(vm_map_t src_map, vm_map_address_t src_addr,
+ 	// x86Sim: a large copy from a task (lsd sends its 8 MB LaunchServices store to every client this way) goes into a
+ 	// frozen memfd, deduplicated by contents, that the receiver maps MAP_PRIVATE (copy-on-write): receivers share pages.
+ 	if (len >= 0x100000 && src_map != kernel_map && x86sim_frozen_enabled()) {
+-		void* buf = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+-		if (buf != MAP_FAILED) {
+-			int fd = -1;
+-			if (copyinmap(src_map, src_addr, buf, (vm_size_t)len) == KERN_SUCCESS) {
+-				fd = x86sim_frozen_fd(buf, len);
+-			}
+-			munmap(buf, len);
+-			vm_map_copy_t copy = (fd >= 0) ? malloc(sizeof(struct vm_map_copy)) : NULL;
+-			if (copy) {
+-				copy->type = VM_MAP_COPY_KERNEL_BUFFER;
+-				copy->size = len;
+-				copy->offset = 0;
+-				copy->cpy_kdata = NULL;
+-				copy->dtape_frozen_fd = fd;
+-				if (src_destroy) {
+-					vm_map_remove(src_map, vm_map_trunc_page(src_addr, VM_MAP_PAGE_MASK(src_map)), vm_map_round_page(src_addr + len, VM_MAP_PAGE_MASK(src_map)), 0);
+-				}
+-				*copy_result = copy;
+-				return KERN_SUCCESS;
+-			}
+-			if (fd >= 0) {
+-				close(fd);
++		struct x86sim_bytes from = { .map = src_map, .fd = -1, .at = src_addr };
++		int fd = x86sim_frozen_fd(&from, len);
++		vm_map_copy_t copy = (fd >= 0) ? malloc(sizeof(struct vm_map_copy)) : NULL;
++		if (copy) {
++			copy->type = VM_MAP_COPY_KERNEL_BUFFER;
++			copy->size = len;
++			copy->offset = 0;
++			copy->cpy_kdata = NULL;
++			copy->dtape_frozen_fd = fd;
++			if (src_destroy) {
++				vm_map_remove(src_map, vm_map_trunc_page(src_addr, VM_MAP_PAGE_MASK(src_map)), vm_map_round_page(src_addr + len, VM_MAP_PAGE_MASK(src_map)), 0);
+ 			}
++			*copy_result = copy;
++			return KERN_SUCCESS;
++		}
++		if (fd >= 0) {
++			close(fd);
+ 		}
+ 	}
+ 
+@@ -885,33 +899,56 @@ extern void x86sim_rpcstat_add(unsigned slot, unsigned long n);
+ #define X86SIM_MSTAT(n) x86sim_rpcstat_slot(400 + (n))
+ #define DT_MAP_MEM_NAMED_CREATE  0x020000
+ #define DT_MAP_MEM_USE_DATA_ADDR 0x100000
++#define DT_MAP_MEM_VM_COPY       0x200000
++// x86Sim: from this size on, a copy of a memory entry is a private mapping of a frozen memfd
++#define X86SIM_FROZEN_SIZE 0x40000
+ 
+-// x86Sim: whether [start, start + size) of the task holds the same bytes as the descriptor's memfd at byte_offset
+-static bool dtape_region_matches_descriptor(vm_map_t map, uintptr_t start, size_t size, dtape_map_shared_descriptor_t* descriptor, uint64_t byte_offset) {
+-	static __thread char* buf;
+-	const size_t chunk = 256 * 1024;
+-	if (!buf && !(buf = malloc(chunk))) {
+-		return false;
++// agent-sim: copies and comparisons of large memory go through this buffer, a piece at a time. It stays in the processor's
++// cache, and its pages are there: a mapping of a memfd, or a new buffer as large as the memory, costs a page fault for each
++// page or few, which took several times as long as the copy itself. It is the thread's: no microthread may wait while
++// it uses the buffer.
++#define X86SIM_BUFFER_SIZE (256 << 10)
++static uint8_t* x86sim_buffer(void) {
++	static __thread uint8_t* buffer;
++	if (!buffer) {
++		buffer = malloc(X86SIM_BUFFER_SIZE);
+ 	}
+-	uint64_t map_start = byte_offset & ~4095ULL;
+-	size_t lead = byte_offset - map_start;
+-	char* src = mmap(NULL, size + lead, PROT_READ, MAP_SHARED, descriptor->memfd, map_start);
+-	if (src == MAP_FAILED) {
++	return buffer;
++};
++
++static bool x86sim_read_bytes(const struct x86sim_bytes* from, uint64_t offset, void* to, size_t size) {
++	if (from->map) {
++		return copyinmap(from->map, from->at + offset, to, size) == KERN_SUCCESS;
++	}
++	return pread(from->fd, to, size, (off_t)(from->at + offset)) == (long)size;
++};
++
++// whether both hold the same `size` bytes; false as well if either cannot be read
++static bool x86sim_same_bytes(const struct x86sim_bytes* one, const struct x86sim_bytes* other, uint64_t size) {
++	enum { piece = X86SIM_BUFFER_SIZE / 2 };
++	uint8_t* buf = x86sim_buffer();
++	if (!buf) {
+ 		return false;
+ 	}
+-	bool same = true;
+-	X86SIM_MSTAT(13);
+-	for (size_t done = 0; done < size && same; done += chunk) {
+-		size_t n = size - done < chunk ? size - done : chunk;
+-		if (copyinmap(map, start + done, buf, n) != KERN_SUCCESS || memcmp(buf, src + lead + done, n) != 0) {
+-			same = false;
++	for (uint64_t done = 0; done < size; done += piece) {
++		size_t n = size - done < piece ? size - done : piece;
++		if (!x86sim_read_bytes(one, done, buf, n) || !x86sim_read_bytes(other, done, buf + piece, n) || memcmp(buf, buf + piece, n) != 0) {
++			return false;
+ 		}
+ 	}
+-	munmap(src, size + lead);
+-	return same;
++	return true;
++};
++
++// x86Sim: whether [start, start + size) of the task holds the same bytes as the descriptor's memfd at byte_offset
++static bool dtape_region_matches_descriptor(vm_map_t map, uintptr_t start, size_t size, dtape_map_shared_descriptor_t* descriptor, uint64_t byte_offset) {
++	X86SIM_MSTAT(13);
++	return x86sim_same_bytes(&(struct x86sim_bytes){ .map = map, .fd = -1, .at = start },
++		&(struct x86sim_bytes){ .map = NULL, .fd = descriptor->memfd, .at = byte_offset }, size);
+ };
+ 
+ static kern_return_t dtape_share_region(vm_map_t map, uintptr_t start, size_t size, dtape_map_shared_descriptor_t** out_descriptor, uint64_t* out_byte_offset, vm_prot_t* out_prot);
++static dtape_map_shared_descriptor_t* x86sim_snapshot_region(vm_map_t map, uintptr_t start, size_t size, vm_prot_t* out_prot);
++static dtape_map_shared_descriptor_t* x86sim_entry_descriptor(vm_named_entry_t entry, bool share);
+ 
+ static vm_named_entry_t dtape_named_entry_for_port(ipc_port_t port) {
+ 	if (!IP_VALID(port) || ip_kotype(port) != IKOT_NAMED_ENTRY) {
+@@ -985,7 +1022,7 @@ static kern_return_t x86sim_make_memory_entry(vm_map_t target_map, memory_object
+ 		if (memfd < 0) {
+ 			return KERN_RESOURCE_SHORTAGE;
+ 		}
+-		descriptor = dtape_map_shared_descriptor_create(memfd, entry_size);
++		descriptor = dtape_map_shared_descriptor_create(memfd, entry_size, false);
+ 		if (!descriptor) {
+ 			close(memfd);
+ 			return KERN_RESOURCE_SHORTAGE;
+@@ -997,9 +1034,14 @@ static kern_return_t x86sim_make_memory_entry(vm_map_t target_map, memory_object
+ 		uint64_t byte_offset = 0;
+ 		vm_prot_t region_prot = VM_PROT_NONE;
+ 
+-		kr = dtape_share_region(target_map, start, end - start, &descriptor, &byte_offset, &region_prot);
+-		if (kr != KERN_SUCCESS) {
+-			return kr;
++		if ((permission & DT_MAP_MEM_VM_COPY) && end - start >= X86SIM_FROZEN_SIZE) {
++			descriptor = x86sim_snapshot_region(target_map, start, end - start, &region_prot);
++		}
++		if (!descriptor) {
++			kr = dtape_share_region(target_map, start, end - start, &descriptor, &byte_offset, &region_prot);
++			if (kr != KERN_SUCCESS) {
++				return kr;
++			}
+ 		}
+ 		entry_offset = byte_offset;
+ 		entry_size = end - start;
+@@ -1271,16 +1313,64 @@ static bool x86sim_zero_page(const uint8_t* p, size_t len) {
+ 	}
+ 	return true;
+ };
+-static kern_return_t x86sim_fill_memfd(vm_map_t map, uintptr_t start, int fd, uint64_t fd_offset, size_t size) {
+-	enum { chunk = 256 << 10, page = 4096 };
+-	uint8_t* buf = malloc(chunk);
++
++// agent-sim: which pages of its private anonymous memory a process has ever used, from /proc/<pid>/pagemap: a page that is
++// neither present nor swapped out was never written (or was given back with madvise()), so it reads as zeros. Without a
++// descriptor (`fd` is -1) every page counts as used.
++struct x86sim_pagemap {
++	int fd;
++	uint64_t first; // the pages that `entries` describes
++	uint64_t count;
++	uint64_t entries[512];
++};
++
++static bool x86sim_page_used(struct x86sim_pagemap* pagemap, uintptr_t address) {
++	uint64_t page = address / 4096;
++	if (pagemap->fd < 0) {
++		return true;
++	}
++	if (page - pagemap->first >= pagemap->count) {
++		long r = pread(pagemap->fd, pagemap->entries, sizeof(pagemap->entries), (off_t)(page * sizeof(pagemap->entries[0])));
++		if (r < (long)sizeof(pagemap->entries[0])) {
++			close(pagemap->fd);
++			pagemap->fd = -1;
++			return true;
++		}
++		pagemap->first = page;
++		pagemap->count = r / sizeof(pagemap->entries[0]);
++	}
++	return (pagemap->entries[page - pagemap->first] >> 62) != 0; // bit 63: present, bit 62: swapped out
++};
++
++// `anonymous`: the bytes are private anonymous memory, of which the pages the process never used need not be read. That
++// is most of it: apps hand over buffers as soon as they have allocated them. Launching five apps read 660 MB here, of
++// which 10 MB held anything, and no other call of the phone was served meanwhile (up to 64 ms for the largest buffer).
++static kern_return_t x86sim_fill_memfd(const struct x86sim_bytes* from, int fd, uint64_t fd_offset, uint64_t size, bool anonymous) {
++	enum { page = 4096 };
++	uint8_t* buf = x86sim_buffer();
+ 	if (!buf) {
+ 		return KERN_RESOURCE_SHORTAGE;
+ 	}
++	struct x86sim_pagemap pagemap = { .fd = -1 };
++	if (anonymous && size >= 16 * page && !(from->at & (page - 1))) {
++		pagemap.fd = dtape_hooks->task_open_pagemap(from->map->dtape_task->context);
++	}
+ 	kern_return_t kr = KERN_SUCCESS;
+-	for (size_t done = 0; done < size && kr == KERN_SUCCESS; done += chunk) {
+-		size_t n = size - done < chunk ? size - done : chunk;
+-		kr = copyinmap(map, start + done, buf, n);
++	for (uint64_t done = 0; done < size && kr == KERN_SUCCESS;) {
++		if (!x86sim_page_used(&pagemap, from->at + done)) { // left a hole
++			done += page;
++			continue;
++		}
++		size_t n = page;
++		while (n < X86SIM_BUFFER_SIZE && done + n < size && x86sim_page_used(&pagemap, from->at + done + n)) {
++			n += page;
++		}
++		if (n > size - done) {
++			n = size - done;
++		}
++		if (!x86sim_read_bytes(from, done, buf, n)) {
++			kr = KERN_FAILURE;
++		}
+ 		size_t i = 0;
+ 		while (i < n && kr == KERN_SUCCESS) {
+ 			size_t len = n - i < page ? n - i : page;
+@@ -1305,8 +1395,11 @@ static kern_return_t x86sim_fill_memfd(vm_map_t map, uintptr_t start, int fd, ui
+ 				i += (size_t)r;
+ 			}
+ 		}
++		done += n;
++	}
++	if (pagemap.fd >= 0) {
++		close(pagemap.fd);
+ 	}
+-	free(buf);
+ 	return kr;
+ };
+ 
+@@ -1351,12 +1444,13 @@ static kern_return_t x86sim_share_pieces(vm_map_t map, uintptr_t start, size_t s
+ 			at = piece_end;   // a guard (PROT_NONE): nothing to copy, and it stays as it is
+ 			continue;
+ 		}
+-		kern_return_t kr = x86sim_fill_memfd(map, at, memfd, at - start, piece_end - at);
++		kern_return_t kr = x86sim_fill_memfd(&(struct x86sim_bytes){ .map = map, .fd = -1, .at = at }, memfd, at - start, piece_end - at,
++			!ri.shared && ri.inode == 0);
+ 		if (kr != KERN_SUCCESS) {
+ 			return kr;
+ 		}
+ 		X86SIM_MSTAT(16);
+-		dtape_map_shared_descriptor_t* other = ri.shared ? dtape_map_shared_descriptor_find_inode(ri.inode) : NULL;
++		dtape_map_shared_descriptor_t* other = ri.shared ? dtape_map_shared_descriptor_find_inode(ri.device, ri.inode) : NULL;
+ 		if (other) {
+ 			struct x86sim_entry_piece* p = realloc(desc->pieces, (desc->piece_count + 1) * sizeof(*p));
+ 			if (!p) {
+@@ -1417,7 +1511,7 @@ static kern_return_t dtape_share_region(vm_map_t map, uintptr_t start, size_t si
+ 	uint64_t forget_end = region_end < start + size ? region_end : start + size;
+ 	bool snapshot = false;
+ 	if (region_info.shared && region_end >= start + size) {
+-		dtape_map_shared_descriptor_t* found = dtape_map_shared_descriptor_find_inode(region_info.inode);
++		dtape_map_shared_descriptor_t* found = dtape_map_shared_descriptor_find_inode(region_info.device, region_info.inode);
+ 		if (found) {
+ 			uint64_t byte_offset = region_info.map_offset + (start - region_info.start_address);
+ 			dtape_map_shared_entry_t* entry;
+@@ -1507,7 +1601,7 @@ static kern_return_t dtape_share_region(vm_map_t map, uintptr_t start, size_t si
+ 	if (memfd < 0) {
+ 		return KERN_RESOURCE_SHORTAGE;
+ 	}
+-	dtape_map_shared_descriptor_t* descriptor = dtape_map_shared_descriptor_create(memfd, size);
++	dtape_map_shared_descriptor_t* descriptor = dtape_map_shared_descriptor_create(memfd, size, false);
+ 	if (!descriptor) {
+ 		close(memfd);
+ 		return KERN_RESOURCE_SHORTAGE;
+@@ -1532,7 +1626,8 @@ static kern_return_t dtape_share_region(vm_map_t map, uintptr_t start, size_t si
+ 	}
+ 
+ 	// same race as in mach_vm_remap_external_shared: writes between the copy and the remap are lost
+-	kern_return_t kr = x86sim_fill_memfd(map, start, memfd, 0, size);
++	kern_return_t kr = x86sim_fill_memfd(&(struct x86sim_bytes){ .map = map, .fd = -1, .at = start }, memfd, 0, size,
++		!region_info.shared && region_info.inode == 0);
+ 	X86SIM_MSTAT(snapshot ? 6 : 5);
+ 	x86sim_rpcstat_add(411, size >> 10);
+ 	if (kr == KERN_SUCCESS && snapshot) {
+@@ -1588,8 +1683,7 @@ int dtape_memfd_for_region(uint64_t address, uint64_t size, int* out_fd, uint64_
+ // x86Sim: a copy=TRUE vm_map of a large memory entry (lsd's 8 MB LaunchServices store, mapped by every LS client, a new
+ // entry per send) used to write a private copy into each receiver. Instead the bytes go into a frozen memfd that nobody
+ // ever maps shared or writes, and the receiver maps it MAP_PRIVATE: same snapshot semantics (its own writes stay
+-// private), but receivers of the same contents share the pages. Snapshots are found by size + a sampled fingerprint and
+-// verified with a full memcmp; the last 8 are kept. Returns a dup'd fd of the snapshot, or -1 (then: copy as before).
++// private), but receivers of the same contents share the pages.
+ static bool x86sim_frozen_enabled(void) {
+ 	static int enabled = -1;
+ 	if (enabled < 0) {
+@@ -1598,51 +1692,105 @@ static bool x86sim_frozen_enabled(void) {
+ 	}
+ 	return enabled;
+ };
+-// A dup'd fd of a frozen memfd holding these `size` bytes (an existing one with the same contents, or a new one), or -1.
+-static int x86sim_frozen_fd(const uint8_t* src, uint64_t size) {
+-	uint64_t fp = size * 0x9e3779b97f4a7c15ull;
+-	for (uint64_t k = 0; k < 256; k++) {
+-		uint64_t w;
+-		memcpy(&w, src + ((size - 8) / 255) * k, 8);
+-		fp = (fp ^ w) * 0x100000001b3ull;
++
++// agent-sim: whether the task has written none of the pages of [at, at + size), a private mapping of a file: then none is
++// anonymous memory. A page that was written is, present (bit 63) or swapped out (bit 62), and never one of the file's (bit 61).
++static bool x86sim_unwritten(vm_map_t map, uint64_t at, uint64_t size) {
++	uint64_t entries[512];
++	int fd = dtape_hooks->task_open_pagemap(map->dtape_task->context);
++	if (fd < 0) {
++		return false;
+ 	}
+-	int result = -1;
+-	dtape_mutex_lock(&frozen_lock);
+-	int victim = 0;
+-	for (int i = 0; i < 8 && result < 0; i++) {
+-		if (x86sim_frozen[i].used < x86sim_frozen[victim].used) {
+-			victim = i;
++	bool unwritten = true;
++	for (uint64_t page = at / 4096, end = (at + size + 4095) / 4096; page < end && unwritten;) {
++		uint64_t n = end - page < 512 ? end - page : 512;
++		if (pread(fd, entries, n * sizeof(entries[0]), (off_t)(page * sizeof(entries[0]))) != (long)(n * sizeof(entries[0]))) {
++			unwritten = false;
++			break;
+ 		}
+-		if (!x86sim_frozen[i].used || x86sim_frozen[i].size != size || x86sim_frozen[i].fp != fp) {
+-			continue;
++		for (uint64_t i = 0; i < n; i++) {
++			if ((entries[i] >> 62) != 0 && !(entries[i] & (1ull << 61))) {
++				unwritten = false;
++				break;
++			}
+ 		}
+-		const void* snap = mmap(NULL, size, PROT_READ, MAP_SHARED, x86sim_frozen[i].fd, 0);
+-		if (snap != MAP_FAILED) {
+-			if (memcmp(snap, src, size) == 0) {
+-				x86sim_frozen[i].used = ++x86sim_frozen_clock;
+-				result = dup(x86sim_frozen[i].fd);
++		page += n;
++	}
++	close(fd);
++	return unwritten;
++};
++
++// agent-sim: the kept copy that holds the same `size` bytes, or -1. A process that got a copy often passes it on as it is
++// (lsd does so with its store, and so do the processes that ask for it): its mapping of the copy answers without reading the
++// bytes. Otherwise they are compared with every copy of that size, until none is left that has the same. `region`: the
++// mapping of the task that holds all of the bytes, if one does.
++static int x86sim_frozen_find(const struct x86sim_bytes* from, uint64_t size, const dtape_memory_region_info_t* region) {
++	uint32_t same = 0;
++	for (int i = 0; i < 8; i++) {
++		if (x86sim_frozen[i].used_ns && x86sim_frozen[i].size == size) {
++			same |= 1u << i;
++		}
++	}
++	if (same && region && !region->shared && region->inode != 0 && region->map_offset + (from->at - region->start_address) == 0) {
++		for (int i = 0; i < 8; i++) {
++			if ((same & (1u << i)) && x86sim_frozen[i].inode == region->inode && x86sim_frozen[i].device == region->device &&
++				x86sim_unwritten(from->map, from->at, size)) {
++				return i;
+ 			}
+-			munmap((void*)snap, size);
+ 		}
+ 	}
+-	if (result < 0) {
+-		uint64_t rounded = (size + 0xfff) & ~0xfffull;
+-		int fd = x86sim_memfd("darling-frozen-copy", rounded);
+-		void* dst = MAP_FAILED;
+-		if (fd >= 0) {
+-			dst = mmap(NULL, rounded, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++	enum { piece = X86SIM_BUFFER_SIZE / 2 };
++	uint8_t* buf = x86sim_buffer();
++	if (!buf) {
++		return -1;
++	}
++	for (uint64_t done = 0; done < size && same; done += piece) {
++		size_t n = size - done < piece ? size - done : piece;
++		if (!x86sim_read_bytes(from, done, buf, n)) {
++			return -1;
+ 		}
+-		if (dst != MAP_FAILED) {
+-			memcpy(dst, src, size);
+-			munmap(dst, rounded);
+-			if (x86sim_frozen[victim].used) {
++		for (int i = 0; i < 8; i++) {
++			if ((same & (1u << i)) && (pread(x86sim_frozen[i].fd, buf + piece, n, (off_t)done) != (long)n || memcmp(buf, buf + piece, n) != 0)) {
++				same &= ~(1u << i);
++			}
++		}
++	}
++	return same ? __builtin_ctz(same) : -1;
++};
++
++// A dup'd fd of a frozen memfd holding these `size` bytes (an existing one with the same contents, or a new one), or -1.
++// The last 8 are kept to be found again.
++static int x86sim_frozen_fd(const struct x86sim_bytes* from, uint64_t size) {
++	int result = -1;
++	dtape_memory_region_info_t region;
++	bool whole = from->map && dtape_hooks->task_get_memory_region_info(from->map->dtape_task->context, from->at, &region) &&
++		region.start_address + (region.page_count << from->map->dtape_page_shift) >= from->at + size;
++	dtape_mutex_lock(&frozen_lock);
++	int i = x86sim_frozen_find(from, size, whole ? &region : NULL);
++	if (i >= 0) {
++		result = dup(x86sim_frozen[i].fd);
++		x86sim_frozen[i].used_ns = mach_absolute_time();
++		x86sim_frozen[i].found = true;
++	} else {
++		int fd = x86sim_memfd("darling-frozen-copy", (size + 0xfff) & ~0xfffull);
++		if (fd >= 0 && x86sim_fill_memfd(from, fd, 0, size, whole && !region.shared && region.inode == 0) == KERN_SUCCESS) {
++			result = dup(fd);
++			int victim = 0;
++			for (int k = 1; k < 8; k++) {
++				if (x86sim_frozen[k].used_ns < x86sim_frozen[victim].used_ns) {
++					victim = k;
++				}
++			}
++			if (x86sim_frozen[victim].used_ns) {
+ 				close(x86sim_frozen[victim].fd);
+ 			}
+ 			x86sim_frozen[victim].fd = fd;
+ 			x86sim_frozen[victim].size = size;
+-			x86sim_frozen[victim].fp = fp;
+-			x86sim_frozen[victim].used = ++x86sim_frozen_clock;
+-			result = dup(fd);
++			x86sim_frozen[victim].used_ns = mach_absolute_time();
++			x86sim_frozen[victim].found = false;
++			if (!dtape_hooks->fd_identity(fd, &x86sim_frozen[victim].device, &x86sim_frozen[victim].inode)) {
++				x86sim_frozen[victim].device = x86sim_frozen[victim].inode = 0;
++			}
+ 		} else if (fd >= 0) {
+ 			close(fd);
+ 		}
+@@ -1650,17 +1798,82 @@ static int x86sim_frozen_fd(const uint8_t* src, uint64_t size) {
+ 	dtape_mutex_unlock(&frozen_lock);
+ 	return result;
+ };
++
++// agent-sim: lets go of the copies that nobody will ask for again, so that their memory goes with the last mapping: most
++// (a texture, an icon) are asked for once, and a new version of lsd's store leaves the old one behind. A copy that was
++// found before is kept for longer.
++static void x86sim_frozen_expire(uint64_t now) {
++	const uint64_t second = 1000ull * 1000 * 1000;
++	dtape_mutex_lock(&frozen_lock);
++	for (int i = 0; i < 8; i++) {
++		if (x86sim_frozen[i].used_ns && now > x86sim_frozen[i].used_ns + (x86sim_frozen[i].found ? 600 : 10) * second) {
++			close(x86sim_frozen[i].fd);
++			x86sim_frozen[i].used_ns = 0;
++		}
++	}
++	dtape_mutex_unlock(&frozen_lock);
++};
++
++// agent-sim: a MAP_MEM_VM_COPY entry is a snapshot: on XNU, making one shares nothing with the process whose memory it is.
++// A large one stands on a frozen copy, so making it takes one copy at most, and mapping a copy of it takes none. Handled
++// like any other entry, the process's memory was first copied into a memfd that was mapped over it, and then compared with
++// the frozen copies, or copied once more, for each mapping. (A small one still shares the memory: most are the 64 KB pieces
++// of the display's Metal commands, some 2,000 a second of the same few, and copying each here would cost more.)
++static dtape_map_shared_descriptor_t* x86sim_snapshot_region(vm_map_t map, uintptr_t start, size_t size, vm_prot_t* out_prot) {
++	dtape_memory_region_info_t region;
++	if (!x86sim_frozen_enabled() || !dtape_hooks->task_get_memory_region_info(map->dtape_task->context, start, &region)) {
++		return NULL;
++	}
++	int fd = x86sim_frozen_fd(&(struct x86sim_bytes){ .map = map, .fd = -1, .at = start }, size);
++	if (fd < 0) {
++		return NULL;
++	}
++	dtape_map_shared_descriptor_t* descriptor = dtape_map_shared_descriptor_create(fd, size, true);
++	if (!descriptor) {
++		close(fd);
++		return NULL;
++	}
++	*out_prot = VM_PROT_NONE;
++	if (region.protection & dtape_memory_protection_read) *out_prot |= VM_PROT_READ;
++	if (region.protection & dtape_memory_protection_write) *out_prot |= VM_PROT_WRITE;
++	if (region.protection & dtape_memory_protection_execute) *out_prot |= VM_PROT_EXECUTE;
++	X86SIM_MSTAT(6);
++	return descriptor;
++};
++
++// agent-sim: the descriptor with the entry's memory. With `share`, for a mapping that shares it: whoever shares the memory of
++// a snapshot entry shares it with the others who do, so the first one gets a copy that can be written.
++static dtape_map_shared_descriptor_t* x86sim_entry_descriptor(vm_named_entry_t entry, bool share) {
++	dtape_map_shared_descriptor_t* descriptor = entry->dtape_descriptor;
++	if (!descriptor->frozen) {
++		return descriptor;
++	}
++	dtape_map_shared_descriptor_t* writable = __atomic_load_n(&descriptor->writable, __ATOMIC_ACQUIRE);
++	if (writable || !share) {
++		return writable ? writable : descriptor;
++	}
++	int fd = x86sim_memfd("darling-memory-entry", (off_t)descriptor->size);
++	if (fd < 0) {
++		return NULL;
++	}
++	if (x86sim_fill_memfd(&(struct x86sim_bytes){ .map = NULL, .fd = descriptor->memfd, .at = 0 }, fd, 0, descriptor->size, false) != KERN_SUCCESS ||
++		!(writable = dtape_map_shared_descriptor_create(fd, descriptor->size, false))) {
++		close(fd);
++		return NULL;
++	}
++	dtape_map_shared_descriptor_t* other = NULL;
++	if (!__atomic_compare_exchange_n(&descriptor->writable, &other, writable, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++		dtape_map_shared_descriptor_release(writable);
++		writable = other;
++	}
++	return writable;
++};
++
+ static int x86sim_frozen_snapshot(int memfd, uint64_t offset, uint64_t size) {
+ 	if (!x86sim_frozen_enabled()) {
+ 		return -1;
+ 	}
+-	const uint8_t* src = mmap(NULL, size, PROT_READ, MAP_SHARED, memfd, offset);
+-	if (src == MAP_FAILED) {
+-		return -1;
+-	}
+-	int result = x86sim_frozen_fd(src, size);
+-	munmap((void*)src, size);
+-	return result;
++	return x86sim_frozen_fd(&(struct x86sim_bytes){ .map = NULL, .fd = memfd, .at = offset }, size);
+ };
+ 
+ extern int x86sim_rpcstats_on;
+@@ -1726,9 +1939,10 @@ int dtape_entry_copy_fd(uint32_t entry_name, uint64_t offset, uint64_t size, int
+ 		if (page_offset + map_size > entry->size && page_offset < entry->size) {
+ 			map_size = mach_vm_round_page(entry->size - page_offset);
+ 		}
+-		if (page_offset + map_size <= entry->size && !(map_size >= 0x40000 && x86sim_frozen_enabled()) &&
+-			x86sim_map_pieces(NULL, entry->dtape_descriptor, entry->offset + page_offset, map_size, 0, 0)) {
+-			int fd = dup(((dtape_map_shared_descriptor_t*)entry->dtape_descriptor)->memfd);
++		dtape_map_shared_descriptor_t* descriptor = x86sim_entry_descriptor(entry, false);
++		if (page_offset + map_size <= entry->size && !(map_size >= X86SIM_FROZEN_SIZE && x86sim_frozen_enabled()) &&
++			x86sim_map_pieces(NULL, descriptor, entry->offset + page_offset, map_size, 0, 0)) {
++			int fd = dup(descriptor->memfd);
+ 			if (fd >= 0) {
+ 				*out_fd = fd;
+ 				*out_file_offset = entry->offset + page_offset;
+@@ -1777,7 +1991,10 @@ static kern_return_t x86sim_vm_map_external(vm_map_t target_map, mach_vm_offset_
+ 		dtape_log_error("mach_vm_map with an unsupported memory object");
+ 		return KERN_INVALID_OBJECT;
+ 	}
+-	dtape_map_shared_descriptor_t* descriptor = entry->dtape_descriptor;
++	dtape_map_shared_descriptor_t* descriptor = x86sim_entry_descriptor(entry, !copy);
++	if (!descriptor) {
++		return KERN_RESOURCE_SHORTAGE;
++	}
+ 	// x86Sim: the mapping covers the data's offset in its first page too. With VM_FLAGS_RETURN_DATA_ADDR, `offset` is
+ 	// relative to the entry's data address (entry->data_offset into its first page), as in XNU's vm_map_enter_mem_object;
+ 	// the size was round_page(initial_size) alone, so data that starts mid-page and crosses a page boundary lost its
+@@ -1796,11 +2013,14 @@ static kern_return_t x86sim_vm_map_external(vm_map_t target_map, mach_vm_offset_
+ 	if (copy && !x86sim_map_pieces(NULL, descriptor, file_offset, size, 0, 0)) {
+ 		return KERN_FAILURE;
+ 	}
+-	int frozen_fd = (copy && size >= 0x40000) ? x86sim_frozen_snapshot(descriptor->memfd, file_offset, size) : -1;
++	int frozen_fd = descriptor->frozen ? descriptor->memfd : (copy && size >= X86SIM_FROZEN_SIZE) ? x86sim_frozen_snapshot(descriptor->memfd, file_offset, size) : -1;
+ 	X86SIM_MSTAT(frozen_fd >= 0 ? 7 : copy ? 8 : 9);
+ 	if (frozen_fd >= 0) {
+-		addr = dtape_hooks->task_map_file(target_map->dtape_task->context, frozen_fd, dtape_byte_count_to_page_count_round_up(size), prot, hint, 0, memflags | dtape_memory_flag_private);
+-		close(frozen_fd);
++		addr = dtape_hooks->task_map_file(target_map->dtape_task->context, frozen_fd, dtape_byte_count_to_page_count_round_up(size), prot, hint,
++			descriptor->frozen ? file_offset >> target_map->dtape_page_shift : 0, memflags | dtape_memory_flag_private);
++		if (!descriptor->frozen) {
++			close(frozen_fd);
++		}
+ 		if (!addr) {
+ 			return KERN_NO_SPACE;
+ 		}
+diff --git a/internal-include/darlingserver/process.hpp b/internal-include/darlingserver/process.hpp
+index 54174d8..2aa89a5 100644
+--- a/internal-include/darlingserver/process.hpp
++++ b/internal-include/darlingserver/process.hpp
+@@ -321,10 +321,15 @@ namespace DarlingServer {
+ 		bool eventCounts(EventCounts& counts) const;
+ 
+ 		MemoryInfo memoryInfo() const;
++		// the mapping that covers `address`; none if nothing does, or if the process is dead
++		std::optional<MemoryRegionInfo> findMemoryRegion(uintptr_t address) const;
++		// as findMemoryRegion(), with an exception for none
+ 		MemoryRegionInfo memoryRegionInfo(uintptr_t address) const;
+ 		// counts the resident pages of the mapping that starts at `startAddress`, split into pages only this process
+ 		// maps and pages shared with other mappings (from `/proc/<pid>/smaps`); false if there is no such mapping
+ 		bool regionResidency(uintptr_t startAddress, uint64_t& privatePages, uint64_t& sharedPages) const;
++		// a new descriptor of `/proc/<pid>/pagemap` (for the caller to close), or -1
++		int openPagemap() const;
+ 
+ 		std::shared_ptr<Process> tracerProcess() const;
+ 		bool setTracerProcess(std::shared_ptr<Process> tracerProcess);
+diff --git a/src/process.cpp b/src/process.cpp
+index 8392132..382a7fc 100644
+--- a/src/process.cpp
++++ b/src/process.cpp
+@@ -1090,6 +1090,12 @@ bool DarlingServer::Process::_scanSmaps(uintptr_t startAddress, uint64_t& privat
+ 	}
+ };
+ 
++int DarlingServer::Process::openPagemap() const {
++	char path[32];
++	snprintf(path, sizeof(path), "/proc/%d/pagemap", static_cast<int>(_pid));
++	return open(path, O_RDONLY | O_CLOEXEC);
++};
++
+ bool DarlingServer::Process::regionResidency(uintptr_t startAddress, uint64_t& privatePages, uint64_t& sharedPages) const {
+ 	if (isDead()) {
+ 		return false;
+@@ -1243,6 +1249,16 @@ DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInf
+ 	if (isDead()) {
+ 		throw std::system_error(ESRCH, std::generic_category(), "dead process; can't call memoryRegionInfo");
+ 	}
++	if (auto info = findMemoryRegion(address)) {
++		return *info;
++	}
++	throw std::system_error(EFAULT, std::generic_category());
++};
++
++std::optional<DarlingServer::Process::MemoryRegionInfo> DarlingServer::Process::findMemoryRegion(uintptr_t address) const {
++	if (isDead()) {
++		return std::nullopt;
++	}
+ 
+ 	MemoryRegionInfo info = {};
+ 	uintptr_t endAddress;
+@@ -1259,7 +1275,7 @@ DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInf
+ 			// mappings, with the server's call loop waiting for it. Only the gate area, which sits in the top half of
+ 			// the address space and which PROCMAP_QUERY does not report, can still be found in the text.
+ 			if (address < procmapGateAreaLowest) {
+-				throw std::system_error(EFAULT, std::generic_category());
++				return std::nullopt;
+ 			}
+ 			break;
+ 
+@@ -1280,11 +1296,7 @@ DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInf
+ 		processLog.warning() << *this << ": Address 0x" << std::hex << address << " not found in \"/proc/" << std::dec << _pid << "/maps\"" << processLog.endLog;
+ 	});
+ 
+-	if (*listed) {
+-		return **listed;
+-	}
+-
+-	throw std::system_error(EFAULT, std::generic_category());
++	return *listed;
+ };
+ 
+ #if DSERVER_EXTENDED_DEBUG
+diff --git a/src/server.cpp b/src/server.cpp
+index 49410dc..187d92e 100644
+--- a/src/server.cpp
++++ b/src/server.cpp
+@@ -396,15 +396,19 @@ struct DTapeHooks {
+ 	static bool dtape_hook_task_get_memory_region_info(void* task_context, uintptr_t address, dtape_memory_region_info_t* memory_region_info) {
+ 		int protection;
+ 		try {
+-			auto info = static_cast<DarlingServer::Process*>(task_context)->memoryRegionInfo(address);
+-			memory_region_info->start_address = info.startAddress;
+-			memory_region_info->page_count = info.pageCount;
+-			memory_region_info->map_offset = info.mapOffset;
+-			memory_region_info->device = info.device;
+-			memory_region_info->inode = info.inode;
+-			protection = info.protection;
+-			memory_region_info->shared = info.shared;
+-			memory_region_info->anon_shared = info.anonShared; // x86Sim
++			// the sweep of the shared entries asks for the ones that are gone, so none is an ordinary answer: no exception
++			auto info = static_cast<DarlingServer::Process*>(task_context)->findMemoryRegion(address);
++			if (!info) {
++				return false;
++			}
++			memory_region_info->start_address = info->startAddress;
++			memory_region_info->page_count = info->pageCount;
++			memory_region_info->map_offset = info->mapOffset;
++			memory_region_info->device = info->device;
++			memory_region_info->inode = info->inode;
++			protection = info->protection;
++			memory_region_info->shared = info->shared;
++			memory_region_info->anon_shared = info->anonShared; // x86Sim
+ 		} catch (...) {
+ 			return false;
+ 		}
+@@ -477,6 +481,10 @@ struct DTapeHooks {
+ 		}
+ 	};
+ 
++	static int dtape_hook_task_open_pagemap(void* task_context) {
++		return static_cast<DarlingServer::Process*>(task_context)->openPagemap();
++	};
++
+ 	static int dtape_hook_task_change_protection(void* task_context, uintptr_t address, size_t page_count, int protection) {
+ 		try {
+ 			static_cast<DarlingServer::Process*>(task_context)->changeProtection(address, page_count, protection);
+@@ -621,6 +629,7 @@ struct DTapeHooks {
+ 		.fd_identity = dtape_hook_fd_identity,
+ 		.task_get_next_region = dtape_hook_task_get_next_region,
+ 		.task_get_region_residency = dtape_hook_task_get_region_residency,
++		.task_open_pagemap = dtape_hook_task_open_pagemap,
+ 		.task_change_protection = dtape_hook_task_change_protection,
+ 		.task_sync_memory = dtape_hook_task_sync_memory,
+ 		.task_context_dispose = dtape_hook_task_context_dispose,

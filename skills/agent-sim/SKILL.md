@@ -17,10 +17,11 @@ Every command takes `--device NAME` (default `p`, or `$AGENT_SIM_DEVICE`).
    `agent-sim apps` lists installed apps and their bundle ids.
 3. `agent-sim snapshot`: read the screen. One element per line:
    `@e4 button "Sign in" id="login.submit" (201,640)`: reference, role, label, value/id, and the point a tap
-   activates it at (its middle, or its switch in a row that has one). While a sheet or alert is up, only it is listed.
+   activates it at (its middle, or its switch in a row that has one). `focused` marks the text field that has the
+   cursor. While a sheet or alert is up, only it is listed.
 4. Act:
-   - `agent-sim tap @e4` (reference from the last snapshot), `agent-sim tap "Sign in"` (text), `agent-sim tap 201 640`
-     (screen points)
+   - `agent-sim tap @e4` (reference from the last snapshot; the tap goes to where that element is by now, and fails when
+     it is gone), `agent-sim tap "Sign in"` (text), `agent-sim tap 201 640` (screen points)
    - `agent-sim type "me@example.com" --into "Email"`: into that field (its label, placeholder or `@e3`), the way
      the app's own input does it, which is quicker and does not depend on the keyboard; `--replace` replaces what it
      holds. Without `--into`, tap the field first; `\n` presses Return
@@ -32,9 +33,11 @@ Every command takes `--device NAME` (default `p`, or `$AGENT_SIM_DEVICE`).
    `agent-sim wait` with no text waits until the screen stops moving (an animation, a page loading). A phone nobody
    uses is paused after a minute and wakes with the next command, so an app's own timers stand still during a long
    `sleep` but not during a `wait`.
-6. Snapshot again after every action: references change when the screen does. A command that reads or touches the
-   screen first waits until what the one before it set off is over, so do both in one call:
-   `agent-sim tap "Sign in" && agent-sim snapshot` shows the screen the tap led to. (A response from a server may take
+6. Snapshot again after every action. `agent-sim snapshot --diff` prints only what changed since the last snapshot it
+   printed (`+` new, `~` changed, `moved by`, `gone`), and an element keeps its reference: `@e4` is the same button as
+   before. Without `--diff` references begin at `@e1` again. A command that reads or touches the screen first waits
+   until what the one before it set off is over, so do both in one call:
+   `agent-sim tap "Sign in" && agent-sim snapshot --diff` shows what the tap did. (A response from a server may take
    longer: `agent-sim wait TEXT`.)
 
 ## Tips
@@ -55,7 +58,8 @@ Every command takes `--device NAME` (default `p`, or `$AGENT_SIM_DEVICE`).
   `agent-sim env --appearance light --status-bar-time 9:41` first makes the screen repeatable.
 - `agent-sim artifacts collect DIR --bundle-id ID` saves the screen, its text, the app's logs and the phone's state
   when reporting a bug.
-- As an MCP server (`agent-sim mcp`) the same commands are tools, and actions return the next snapshot.
+- As an MCP server (`agent-sim mcp`) the same commands are tools, and actions return the next snapshot (when it lists
+  the same elements, only those that changed).
 
 ## A real Mac (when Xcode or Apple's own Simulator is needed)
 

@@ -7,7 +7,9 @@
 //! leaves the screen it began with and the time it was over, and the next command that reads the screen or acts on
 //! what is there waits until the phone has settled since then; one that comes later waits for nothing.
 
+use crate::ax;
 use crate::device::Device;
+use crate::hook::Answers;
 use crate::phone;
 use crate::ring::{Ring, Settle, Settled};
 use anyhow::Result;
@@ -17,36 +19,44 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// How long the focus takes to reach a text field that was tapped (a web field above all): what is typed before that
 /// lands elsewhere.
 const FOCUS: Duration = Duration::from_millis(1200);
+/// The same while another field still has it: a busy page can take longer, and what is typed would go there.
+const ELSEWHERE: Duration = Duration::from_secs(5);
 /// How long a key takes at most until the app has it. Text goes to the app by a shorter way and could overtake it.
 const KEY: Duration = Duration::from_millis(100);
+/// How long an app does nothing once it is done with the text it got: longer than from one step to the next of what it
+/// animates itself (the page moving up for the keyboard).
+const DONE: Duration = Duration::from_millis(150);
 
 /// What was done, for how the phone answers it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// A touch, a turn, a change of appearance
     Touch,
-    /// Text or keys
+    /// Keys, and text with a Return in it
     Typing,
     /// A hardware button
     Button,
     /// An app started, or a URL opened
     Load,
+    /// Text for a field, which stays where it is
+    Text,
     /// An app that runs already brought to the front
     Return,
 }
 
 impl Kind {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Touch,
         Self::Typing,
         Self::Button,
         Self::Load,
+        Self::Text,
         Self::Return,
     ];
 
     fn settle(self) -> Settle {
         match self {
-            Self::Touch | Self::Typing => Settle::ACTION,
+            Self::Touch | Self::Typing | Self::Text => Settle::ACTION,
             Self::Button => Settle::BUTTON,
             Self::Load => Settle::LOAD,
             Self::Return => Settle::RETURN,
@@ -141,6 +151,38 @@ fn last(dev: &Device) -> Option<Last> {
 /// Waits until the phone has settled since the last action. None when there was none in the last seconds, or another
 /// command has waited for it: what it did is over then.
 pub fn settle(dev: &Device) -> Option<Settled> {
+    settle_by(dev, |ring, before, start, how, works| {
+        ring.settle_since(before, start, how, works)
+    })
+}
+
+/// The same, with the screen it led to, as `read` gives it: read in the last moments of the wait where it can be, so
+/// that nobody waits for it after that.
+pub fn settle_reading(
+    dev: &Device,
+    read: impl Fn() -> Result<ax::Snapshot>,
+) -> (Option<Settled>, Result<ax::Snapshot>) {
+    let answers = Answers::open(dev).ok();
+    let holds = |s: &Result<ax::Snapshot>| matches!((s, &answers), (Ok(s), Some(answers)) if s.holds(answers));
+    let mut snap = None;
+    let settled = settle_by(dev, |ring, before, start, how, works| {
+        let (settled, s) = ring.settle_reading(before, start, how, works, &read, holds);
+        snap = Some(s);
+        settled
+    });
+    (settled, snap.unwrap_or_else(read))
+}
+
+fn settle_by(
+    dev: &Device,
+    wait: impl FnOnce(
+        &mut Ring,
+        Option<&[u32]>,
+        Instant,
+        Settle,
+        &mut dyn FnMut(Duration) -> bool,
+    ) -> Settled,
+) -> Option<Settled> {
     let last = last(dev)?;
     let _ = std::fs::remove_file(file(dev, "last-action").ok()?);
     // an Err is a time ahead of the clock, which was set back meanwhile
@@ -155,20 +197,125 @@ pub fn settle(dev: &Device) -> Option<Settled> {
         how.react = Duration::from_secs(3);
     }
     let before = (!last.before.is_empty()).then_some(&last.before[..]);
-    let settled = Ring::new(&dev.ring_path().ok()?).settle_since(
-        before,
-        Instant::now().checked_sub(ago)?,
-        how,
-    );
+    let mut ring = Ring::new(&dev.ring_path().ok()?);
+    let start = Instant::now().checked_sub(ago)?;
+    let settled = wait(&mut ring, before, start, how, &mut works(dev, last.kind));
     if debug {
         eprintln!("settle: {settled:?} after {:?}", last.kind);
     }
     Some(settled)
 }
 
-/// A text field was tapped: `before_typing` waits until it has the focus.
-pub fn field_tapped(dev: &Device) {
-    let _ = file(dev, "field-tapped").and_then(|f| Ok(std::fs::write(f, "")?));
+/// Whether the app in front works on one thing all through a time (`Answers::works`). It is not asked after a button,
+/// which leads out of the app, and after a start: SpringBoard has not named the new one yet.
+fn works(dev: &Device, after: Kind) -> impl FnMut(Duration) -> bool {
+    let answers = (!matches!(after, Kind::Button | Kind::Load)).then(|| Answers::open(dev).ok());
+    let app = answers.flatten().and_then(|a| Some((a.front().ok()??, a)));
+    // its number in Linux, which takes a look at every process
+    let mut linux = None;
+    move |time| {
+        let Some((pid, answers)) = app.as_ref().filter(|(pid, a)| a.busy(*pid)) else {
+            return false;
+        };
+        let find = || Some(phone::process_ids(dev, |p, _| p == *pid).ok()?.first()?.0);
+        linux
+            .get_or_insert_with(find)
+            .is_some_and(|linux| answers.works(*pid, linux, time))
+    }
+}
+
+/// Waits until a text field can be looked for: until the phone has settled since the last action. Text for another field
+/// leads to no other screen, so then it is enough that the app is done with it.
+pub fn before_field(dev: &Device) {
+    let left = last(dev)
+        .filter(|l| l.kind == Kind::Text)
+        .and_then(|l| Settle::ACTION.react.checked_sub(l.ended.elapsed().ok()?));
+    if left.is_some_and(|left| app_done(dev, left)) {
+        // waited for: whoever looks for the field need not
+        let _ = file(dev, "last-action").and_then(|f| Ok(std::fs::remove_file(f)?));
+    }
+    settle(dev);
+}
+
+/// Waits until the main thread of the app in front has done nothing for a moment, but no longer than `timeout`. False
+/// when it does not say what it does (an older hook).
+fn app_done(dev: &Device, timeout: Duration) -> bool {
+    let Ok(answers) = Answers::open(dev) else {
+        return false;
+    };
+    matches!(answers.front(), Ok(Some(pid)) if answers.rests(&[pid], DONE, timeout))
+}
+
+/// The text field at this point was tapped: `focus` waits until it has the cursor.
+pub fn field_tapped(dev: &Device, at: (f64, f64)) {
+    // by its reference, which it keeps when the page makes room for the keyboard
+    let field = ax::field_at(dev, at).unwrap_or_default();
+    let _ = file(dev, "field-tapped").and_then(|f| Ok(std::fs::write(f, field)?));
+}
+
+/// The processes that a text field's page is in, to know when they are done with something. (None of them where the field
+/// does not say that it has the cursor.)
+pub struct Page {
+    answers: Option<Answers>,
+    pids: Vec<u32>,
+}
+
+impl Page {
+    /// Presses keys and waits until the page has done what they do: text goes to it by a shorter way, and would come
+    /// before them on a busy phone.
+    pub fn press(&self, keys: impl FnOnce() -> Result<()>) -> Result<()> {
+        let before = self.answers.as_ref().and_then(|a| a.counts(&self.pids));
+        keys()?;
+        match (&self.answers, before) {
+            (Some(answers), Some(before)) if !before.is_empty() => {
+                answers.changed(&before, FOCUS);
+                answers.rests(&self.pids, DONE, FOCUS);
+            }
+            _ => std::thread::sleep(DONE),
+        }
+        Ok(())
+    }
+}
+
+/// Waits until the text field that was tapped has the cursor, and its page is done with giving it to it, for up to FOCUS
+/// from the tap on (a field that is neither UIKit's nor a web page's does not say so). None when another field still
+/// has it after ELSEWHERE.
+pub fn focus(dev: &Device) -> Option<Page> {
+    let mut page = Page {
+        answers: Answers::open(dev).ok(),
+        pids: Vec::new(),
+    };
+    let tapped = file(dev, "field-tapped").ok().and_then(|f| {
+        let at = std::fs::metadata(&f).ok()?.modified().ok()?;
+        Some((std::fs::read_to_string(&f).ok()?, at))
+    });
+    let Some((field, at)) = tapped else {
+        return Some(page);
+    };
+    let left = |most: Duration| most.checked_sub(at.elapsed().ok()?);
+    let known = left(FOCUS).filter(|_| !field.is_empty());
+    let mut watch = known.and_then(|_| ax::Watch::new(dev).ok());
+    let mut most = FOCUS;
+    while let Some(time) = left(most) {
+        let Some(watch) = &mut watch else {
+            std::thread::sleep(time);
+            break;
+        };
+        most = match watch.look().ok().and_then(|s| s.has_focus(&field)) {
+            Some(true) => {
+                page.pids = watch.who();
+                if let Some(answers) = &page.answers {
+                    let time = left(FOCUS).unwrap_or_default().max(2 * DONE);
+                    answers.rests(&page.pids, DONE, time);
+                }
+                return Some(page);
+            }
+            Some(false) => ELSEWHERE,
+            None => FOCUS,
+        };
+        watch.sleep(left(most).unwrap_or_default());
+    }
+    (most == FOCUS).then_some(page)
 }
 
 /// Waits until what is typed next goes where the last action led: into the page that came up, and there into the
@@ -180,17 +327,12 @@ pub fn before_typing(dev: &Device) {
         }
     };
     match last(dev) {
-        Some(l) if l.kind == Kind::Typing => rest(KEY, l.ended),
+        Some(l) if matches!(l.kind, Kind::Typing | Kind::Text) => rest(KEY, l.ended),
         _ => {
             settle(dev);
         }
     }
-    let tapped = file(dev, "field-tapped")
-        .ok()
-        .and_then(|f| std::fs::metadata(f).ok()?.modified().ok());
-    if let Some(at) = tapped {
-        rest(FOCUS, at);
-    }
+    focus(dev);
 }
 
 #[cfg(test)]

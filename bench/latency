@@ -58,7 +58,7 @@ class Agent:
     def __init__(self, label, path, device, tmp):
         self.label, self.path, self.tmp = label, path, tmp
         self.env = dict(os.environ, AGENT_SIM_DEVICE=device)
-        self.proc, self.next_id, self.list_bytes = None, 0, None
+        self.proc, self.next_id, self.list_bytes, self.shown = None, 0, None, ""
 
     def cli(self, *args, timeout=120):
         """Runs `agent-sim ARGS`; returns (ms, stdout)."""
@@ -98,6 +98,11 @@ class Agent:
         text = "\n".join(c.get("text", "") for c in result.get("content", []))
         if "error" in answer or result.get("isError"):
             raise Failed(f"{tool} {args}: {(text or str(answer.get('error')))[:300]}")
+        # a screen the client has already is named, not sent again
+        if "ame elements as the last snapshot" in text:
+            text += "\n" + self.shown
+        if elements(text):
+            self.shown = text
         return ms, text, len(line)
 
     def close(self):
@@ -444,7 +449,8 @@ def flow_messages(a, pages, n):
     rest()
     f = Flow(a)
     f.step("launch", in_app(MESSAGES, "Messages"), bundle_id=MESSAGES)
-    f.step("tap", in_app(MESSAGES, "Message"), target="555-1212")
+    f.step("tap", lambda s: in_app(MESSAGES)(s) and any(e[1:3] == ("textfield", "Message") for e in elements(s)),
+           target="555-1212")
     f.step("type", field(text), text=text, into="Message", replace=True)
     f.step("tap", lambda s: f"Draft: {text}" in s, target="BackButton")
     f.step("press", at_home, button="home")

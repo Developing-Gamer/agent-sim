@@ -103,6 +103,59 @@ impl Answers {
         }
     }
 
+    /// Whether the main thread of `pid` is in the middle of something.
+    pub fn busy(&self, pid: u32) -> bool {
+        self.count(pid).is_some_and(|n| n % 2 == 1)
+    }
+
+    /// Whether the main thread of `pid` (`linux` to Linux) works on one and the same thing all through `time`. One that
+    /// waits for another process, hangs or was stopped does not work: it runs on no processor and waits for none.
+    pub fn works(&self, pid: u32, linux: u32, time: Duration) -> bool {
+        let Some(n) = self.count(pid).filter(|n| n % 2 == 1) else {
+            return false;
+        };
+        let before = work_so_far(linux);
+        !self.changed(&[(pid, n)], time)
+            && self.count(pid) == Some(n)
+            && matches!((before, work_so_far(linux)), (Some(a), Some(b)) if b.saturating_sub(a) > time / 4)
+    }
+
+    /// The counts of `pids`; None when one of them has none.
+    pub fn counts(&self, pids: &[u32]) -> Option<Vec<(u32, u32)>> {
+        pids.iter().map(|&p| Some((p, self.count(p)?))).collect()
+    }
+
+    /// Waits until the main threads of `pids` have done nothing for `quiet`, but no longer than `timeout`. False when one
+    /// does not say what it does.
+    pub fn rests(&self, pids: &[u32], quiet: Duration, timeout: Duration) -> bool {
+        let end = Instant::now() + timeout;
+        loop {
+            let Some(now) = self.counts(pids) else {
+                return false;
+            };
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            let idle = now.iter().all(|(_, n)| n % 2 == 0);
+            let did = self.changed(&now, if idle { quiet.min(left) } else { left });
+            if idle && !did && self.counts(pids).as_ref() == Some(&now) {
+                return true;
+            }
+        }
+    }
+
+    /// The app in front, or what draws over it for another process (a picker), as SpringBoard last told it.
+    pub fn front(&self) -> Result<Option<u32>> {
+        let front: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(self.dir.join("front.json"))?)?;
+        if front["locked"].as_bool().unwrap_or(false) {
+            return Ok(None);
+        }
+        let pid = |k: &str| front[k].as_u64().filter(|p| *p > 0);
+        Ok(pid("hosted_pid").or_else(|| pid("pid")).map(|p| p as u32))
+    }
+
     /// Has the phone's processes wake those who wait for `PASSES`, for a while.
     fn watch(&self) {
         let until = SystemTime::now()
@@ -137,6 +190,34 @@ impl Answers {
         }
     }
 
+    /// The answer in the file `answer` to the request in the file `req`, which the hook removes as it takes it. None when
+    /// that has not happened after `take`: the request is withdrawn. One that was taken is at work, however long that
+    /// takes (up to `work`), and is not to be made again.
+    pub fn reply(
+        &self,
+        req: &str,
+        answer: &str,
+        (take, work): (Duration, Duration),
+        alive: impl Fn() -> bool,
+    ) -> Result<Option<String>> {
+        let (req, answer) = (self.dir.join(req), self.dir.join(answer));
+        let read = || std::fs::read_to_string(&answer).ok();
+        let text = self.until(take, read);
+        if text.is_some() || std::fs::remove_file(req).is_ok() {
+            return Ok(text);
+        }
+        // the app ended (Some(None)), or answered just before it did
+        self.until(work, || {
+            let ended = !alive();
+            read().map(Some).or_else(|| ended.then_some(None))
+        })
+        .flatten()
+        .map(Some)
+        .context(
+            "the app has taken what was sent to it but does not answer: it has ended, or it hangs",
+        )
+    }
+
     /// The content of `name`, as soon as it is there.
     pub fn read(&self, name: &str, timeout: Duration) -> Result<String> {
         let path = self.dir.join(name);
@@ -148,6 +229,13 @@ impl Answers {
                 )
             })
     }
+}
+
+/// How long the main thread of this process of Linux has run, or was ready to and waited for a processor.
+fn work_so_far(linux: u32) -> Option<Duration> {
+    let stat = std::fs::read_to_string(format!("/proc/{linux}/task/{linux}/schedstat")).ok()?;
+    let mut ns = stat.split_whitespace().map_while(|n| n.parse().ok());
+    Some(Duration::from_nanos(ns.next()?) + Duration::from_nanos(ns.next()?))
 }
 
 /// Maps the bell, making it when neither side has yet. None when it cannot be: waits then look every 25 ms.
@@ -207,6 +295,43 @@ mod tests {
         assert!(e.to_string().contains("y.json did not appear"), "{e}");
         let took = start.elapsed();
         assert!(took >= Duration::from_millis(60) && took < Duration::from_secs(2));
+        let _ = std::fs::remove_dir_all(a.dir());
+    }
+
+    #[test]
+    fn a_request_that_was_taken_is_waited_for() {
+        let a = answers("reply");
+        let ask = |taken: Option<u64>, answered: Option<u64>, alive: bool| {
+            let (dir, ms) = (a.dir().to_path_buf(), Duration::from_millis);
+            std::fs::write(dir.join("cmd"), "insert").unwrap();
+            let _ = std::fs::remove_file(dir.join("said"));
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    if let Some(t) = taken {
+                        std::thread::sleep(ms(t));
+                        std::fs::remove_file(dir.join("cmd")).unwrap();
+                    }
+                    if let Some(t) = answered {
+                        std::thread::sleep(ms(t));
+                        std::fs::write(dir.join("said.tmp"), "ok").unwrap();
+                        std::fs::rename(dir.join("said.tmp"), dir.join("said")).unwrap();
+                    }
+                });
+                a.reply("cmd", "said", (ms(60), ms(400)), || alive)
+            })
+        };
+        assert_eq!(ask(Some(0), Some(5), true).unwrap().as_deref(), Some("ok"));
+        // long after it was taken
+        assert_eq!(
+            ask(Some(5), Some(150), true).unwrap().as_deref(),
+            Some("ok")
+        );
+        // never taken: nobody will act on it later
+        assert_eq!(ask(None, None, true).unwrap(), None);
+        assert!(!a.dir().join("cmd").exists());
+        // taken, and then nothing
+        assert!(ask(Some(5), None, false).is_err());
+        assert!(ask(Some(5), None, true).is_err());
         let _ = std::fs::remove_dir_all(a.dir());
     }
 
@@ -280,6 +405,116 @@ mod tests {
         let until = std::fs::read(a.dir().join("bell")).unwrap()[8..16].to_vec();
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
         assert!(u64::from_le_bytes(until.try_into().unwrap()) > now.as_millis() as u64);
+        let _ = std::fs::remove_dir_all(a.dir());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_rests_once_it_is_done() {
+        let a = answers("rests");
+        let count = MAINS + 7 * 8 + 4;
+        // on a busy machine the thread below can be late by more than a moment
+        let (quiet, long) = (Duration::from_millis(400), Duration::from_secs(20));
+        assert!(!a.rests(&[7], quiet, long)); // an older hook
+        put(&a, count - 4, 7);
+        put(&a, count, 2);
+        let start = Instant::now();
+        assert!(a.rests(&[7], quiet, long));
+        assert!(start.elapsed() >= quiet && start.elapsed() < long / 2);
+        // it is still at work, is done, and soon does something more
+        put(&a, count, 3);
+        let start = Instant::now();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for (n, ms) in [(4, 100), (5, 30), (6, 30)] {
+                    std::thread::sleep(Duration::from_millis(ms));
+                    put(&a, count, n);
+                    put(&a, PASSES, n);
+                }
+            });
+            assert!(a.rests(&[7], quiet, long));
+            assert_eq!(a.count(7), Some(6));
+            assert!(start.elapsed() >= Duration::from_millis(160) + quiet);
+        });
+        // of two, both have to rest
+        put(&a, count + 4, 8);
+        put(&a, count + 8, 5);
+        let start = Instant::now();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                put(&a, count + 8, 6);
+                put(&a, PASSES, 9);
+            });
+            assert!(a.rests(&[7, 8], quiet, long));
+            assert_eq!(a.counts(&[7, 8]), Some(vec![(7, 6), (8, 6)]));
+            assert!(start.elapsed() >= Duration::from_millis(100) + quiet);
+        });
+        assert!(!a.rests(&[7, 9], quiet, long));
+        // one that never rests is waited for until the time is over
+        put(&a, count, 7);
+        let start = Instant::now();
+        assert!(a.rests(&[7], quiet, Duration::from_millis(100)));
+        assert!(start.elapsed() >= Duration::from_millis(100));
+        let _ = std::fs::remove_dir_all(a.dir());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_works_while_it_is_at_one_thing_and_not_waiting() {
+        let a = answers("works");
+        let count = MAINS + 7 * 8 + 4;
+        put(&a, count - 4, 7);
+        let run = |what| {
+            let mut sh = std::process::Command::new("sh");
+            sh.args(["-c", what]).spawn().unwrap()
+        };
+        let mut busy = run("while :; do :; done");
+        let mut waiting = run("exec sleep 60");
+        let time = Duration::from_millis(80);
+        for _ in 0..1000 {
+            if work_so_far(busy.id()) > Some(time) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        put(&a, count, 2);
+        let at_rest = a.works(7, busy.id(), time);
+        put(&a, count, 3);
+        let works = a.works(7, busy.id(), time);
+        let waits = a.works(7, waiting.id(), time);
+        // it goes on to something else meanwhile
+        let goes_on = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(time / 4);
+                put(&a, count, 5);
+            });
+            a.works(7, busy.id(), time * 5)
+        });
+        for child in [&mut busy, &mut waiting] {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        assert_eq!(
+            (at_rest, works, waits, goes_on),
+            (false, true, false, false)
+        );
+        let _ = std::fs::remove_dir_all(a.dir());
+    }
+
+    #[test]
+    fn the_app_in_front_is_read_from_springboards_answer() {
+        let a = answers("front");
+        assert!(a.front().is_err()); // not asked yet
+        for (says, pid) in [
+            (r#"{"pid": 12, "hosted_pid": 0, "locked": false}"#, Some(12)),
+            (r#"{"pid": 12, "hosted_pid": 34}"#, Some(34)),
+            (r#"{"pid": 12, "locked": true}"#, None),
+            (r#"{"pid": 0}"#, None),
+        ] {
+            std::fs::write(a.dir().join("front.json"), says).unwrap();
+            assert_eq!(a.front().unwrap(), pid, "{says}");
+        }
         let _ = std::fs::remove_dir_all(a.dir());
     }
 }

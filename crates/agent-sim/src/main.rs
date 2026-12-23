@@ -16,6 +16,7 @@ mod mac;
 mod mcp;
 mod mp4;
 mod phone;
+mod refs;
 mod reinstall;
 mod ring;
 mod rpc;
@@ -91,6 +92,10 @@ enum Command {
         /// Include elements occluded by opaque sibling views (disables opaque-sibling pruning).
         #[arg(long)]
         no_occlusion: bool,
+        /// Only what changed since the last snapshot this command printed (all of it when that is another screen). An
+        /// element keeps its reference from one to the next; without --diff they begin at @e1 each time.
+        #[arg(long, conflicts_with = "json")]
+        diff: bool,
     },
     /// Save the screen as a PNG (a JPEG when the file ends in .jpg), or compare it with a baseline (--compare): exit 1
     /// when more than --tolerance percent of the pixels differ.
@@ -427,7 +432,12 @@ enum Command {
         args: Vec<String>,
     },
     /// Serve agent-sim's tools over MCP (stdio), for Claude Code, Cursor and other MCP clients.
-    Mcp,
+    Mcp {
+        /// Actions (tap, type, scroll...) answer with what changed on the screen since the last snapshot the client was
+        /// shown, not with all of it: fewer tokens. The snapshot tool still gives the whole screen.
+        #[arg(long)]
+        diff: bool,
+    },
     /// A real macOS 26 VM on this host, for Xcode and Apple's iOS Simulator (docs/MAC.md): doctor, build, install,
     /// create, up, down, status, ssh, screenshot, snapshot, click, type, key, checkpoint, provision, xcode, sims.
     Mac {
@@ -584,7 +594,7 @@ fn main() -> Result<()> {
         && !matches!(
             cli.command,
             Command::Mac { .. }
-                | Command::Mcp
+                | Command::Mcp { .. }
                 | Command::Setup { .. }
                 | Command::Doctor
                 | Command::Serve { .. }
@@ -669,7 +679,7 @@ fn main() -> Result<()> {
             let a: Vec<&str> = args.iter().map(String::as_str).collect();
             phone::script("pool.sh", &a, &[])
         }
-        Command::Mcp => mcp::run(&name),
+        Command::Mcp { diff } => mcp::run(&name, diff),
         Command::Mac { mac: m, command } => mac::run(&mac::vm::pick(m.as_deref()), command),
         Command::Up { snapshot } => match snapshot {
             Some(s) => say(testenv::restore(&name, &s, true)),
@@ -772,7 +782,11 @@ fn main() -> Result<()> {
         Command::Down => cmd::down(&name),
         Command::Watch => watch::run(&name),
         Command::Status => cmd::status(),
-        Command::Snapshot { json, no_occlusion } => say(cmd::snapshot(&dev()?, json, no_occlusion)),
+        Command::Snapshot {
+            json,
+            no_occlusion,
+            diff,
+        } => say(cmd::snapshot(&dev()?, json, no_occlusion, diff)),
         Command::Screenshot {
             out,
             compare: None,

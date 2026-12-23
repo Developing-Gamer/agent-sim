@@ -103,6 +103,7 @@ static const struct { unsigned long bit; const char *name; } kTraits[] = {
 	{1ul << 9, "updates-frequently"}, {1ul << 10, "search-field"}, {1ul << 12, "adjustable"},
 	{1ul << 13, "allows-direct-interaction"}, {1ul << 14, "causes-page-turn"}, {1ul << 16, "header"},
 	{1ul << 18, "text-field"},  // UIKit's private text entry trait: native and web text fields, search fields
+	{1ul << 21, "editing"},     // another private one: a text field that has the cursor
 };
 
 // From one coordinate system into another: where its corner lies, and how large its points are.
@@ -1074,7 +1075,7 @@ static bool app_request(void) {
 	static char req[65536];
 	size_t n = fread(req, 1, sizeof req - 1, f);
 	fclose(f);
-	unlink(path);
+	if (unlink(path)) return false; // agent-sim took it back, and types the text another way
 	req[n] = 0;
 	snprintf(name, sizeof name, "answer-%d.txt", getpid());
 	if (!strncmp(req, "fill\n", 5)) {

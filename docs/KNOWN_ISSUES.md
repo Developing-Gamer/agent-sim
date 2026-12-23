@@ -19,10 +19,10 @@ x86Sim are reported there with the evidence below.
 | The first boot after a VM restart stalls on the Apple logo, or Darling never starts | three causes, all found: x86Sim's user-namespace mode (used when unprivileged namespaces are allowed) stalls its first boot after its holder process is recreated; a Darling prefix made in that mode is refused by system mode; and the first boot of a phone can wait for good on a service | `setup-vm.sh` installs Darling for x86Sim's system mode (sudo); `phone.sh` replaces a prefix from the other mode, and restarts a boot that shows no frame for 3 minutes or uses no CPU for 30 s |
 | Cold boots take minutes | x86Sim runs the phone through a desktop throttle (disk reads and writes at 40 MB/s, low CPU weight) | `phone.sh` turns it off (`X86SIM_IO_MAX=0`) |
 | News stays black; any app with a crash reporter runs very slowly | An app's `SIGSEGV` handler made Darling replace x86Sim's fault handler, so every routine translator fault (Swift's tagged pointers are non-canonical addresses on x86-64) cost a darlingserver round trip; News' startup spun in Swift string code at a few hundred iterations a second | x86Sim itself since 0.8.1, the version setup installs |
-| A permission prompt stays on screen after the app that asked quits or crashes | Darling delivers a Mach dead-name notification within a process but loses it when the port's owner is another process that died. SpringBoard watches the prompt's reply port for that notification and tccd watches the asking app's connection the same way, so neither noticed | `hooks/springboard.c`, loaded into SpringBoard by `phone.sh`, checks each alert once a second and cancels it when the process that posted it, or the app a permission prompt names, is gone. tccd records the canceled prompt as "denied, prompt canceled" (reason 13); reset with `x86sim privacy reset` |
+| A permission prompt stays on screen after the app that asked quits or crashes | iOS keeps it: x86Sim's tests found the same on Apple's own simulator (iOS 27.2), where the app's next start shows the question again. Here it would lie over every app an agent opens next | `hooks/springboard.c`, loaded into SpringBoard by `phone.sh`, checks each alert once a second and cancels it when the process that posted it, or the app a permission prompt names, is gone. tccd records the canceled prompt as "denied, prompt canceled" (reason 13); reset with `x86sim privacy reset`. While the app still runs, its prompt stays over other apps as on iOS: SpringBoard ignores Home as long as one is up ("an alert item or sheet is showing and can't be dismissed") |
 | Sign in with Apple fails at once with ASAuthorizationError 1000 (the log has `com.apple.ak.authorizationservices.xpc was invalidated: Connection init failed at lookup with error 3 - No such process`) | Apple's account daemon, akd, serves that connection; it starts only when asked for and is in neither x86Sim's service lists nor agent-sim's | `phone.sh` adds `com.apple.akd` to the `apps` set. Continue with Apple then shows Apple's "Sign in to your Apple Account" alert on a phone with no account, as iOS does. At rest akd does not run, so the boot and idle cost did not change (docs/BENCHMARKS.md method, before and after) |
 | Built-in apps' permission prompts get in the way of other apps | a prompt stays up over every app until answered, as on iOS | `setup-vm.sh` grants the built-in apps their permissions up front, as on a phone that has been set up; apps you install still ask |
-| Web pages stayed blank (or froze) for good; `agent-sim open` after Safari had quit left the home screen; an app read right after it launched sometimes died | `snapshot` (and `wait`, `type` and the other commands that read the screen) asked processes for their elements with SIGUSR2, whose default action ends a process. A process that was still starting, before the hook had installed its handler, was killed: Safari when `wait` polled right after `open` started it, and the WebContent process Safari starts for each new site while the page loaded. Safari does not notice a dead WebContent process (the lost dead-name notifications below), so its page stayed blank. Measured: 0 of 5 `open`s after quitting Safari came up; 11 WebContent processes piled up over a session and pages took 10-24 s | the hook writes `hooked-<pid>` once its handler is in place, and the CLI signals only processes that have it (a process still starting reads as "not answering yet"). After: 10 of 10 `open`s after a quit, 60 of 60 page loads in 2-14 s with up to 5 WebContent processes. A page whose WebContent process dies some other way stays frozen until a reload, which brings it back |
+| Web pages stayed blank (or froze) for good; `agent-sim open` after Safari had quit left the home screen; an app read right after it launched sometimes died | `snapshot` (and `wait`, `type` and the other commands that read the screen) asked processes for their elements with SIGUSR2, whose default action ends a process. A process that was still starting, before the hook had installed its handler, was killed: Safari when `wait` polled right after `open` started it, and the WebContent process Safari starts for each new site while the page loaded; its page stayed blank. Measured: 0 of 5 `open`s after quitting Safari came up; 11 WebContent processes piled up over a session and pages took 10-24 s | the hook writes `hooked-<pid>` once its handler is in place, and the CLI signals only processes that have it (a process still starting reads as "not answering yet"). After: 10 of 10 `open`s after a quit, 60 of 60 page loads in 2-14 s with up to 5 WebContent processes. When a WebContent process dies some other way, Safari starts another and loads the page again (6 of 6 after a `kill -9`, within 2 to 3 s) |
 | `snapshot` is empty after a fresh setup: `home screen` with no elements, Settings shows only `app com.apple.Preferences`, `wait` times out (issue #8) | UIKit describes controls only while `ApplicationAccessibilityEnabled` and `AccessibilityEnabled` are 1. Setup writes them after the first boot; on one machine both read 0 afterwards, with `AXSDidResetD22Preferences` set, which points to a first-boot preferences migration that ran after the write (not seen on the VMs agent-sim is tested on) | every boot sets both keys before the phone's first program starts (`patches/x86sim/0021`; x86Sim's boot script turned them off), and `phone.sh wait` asks SpringBoard for its icons before it returns: when it describes none, both keys are read and written back (about 1 s), and a running phone takes the change at once. Reproduced by setting both to 0 while the phone starts: before, every snapshot was empty; after, `wait` turns them on again |
 | After `agent-sim test` ran UI tests, `snapshot` is as empty as in the row above and stays so until the phone is restarted | XCTest turns both keys on for a UI test's session and off when that ends, up to two seconds after the run has returned | `agent-sim test` waits for the end of the session, 5 s at most, and turns them on again (`phone.sh accessibility`) |
 | Stopping an app and starting it again at once: the new process dies during startup, and after a few in a row SpringBoard stops answering while `status` says running (issue #6) | Probably RunningBoard and FrontBoard still tearing the old process down when the launch arrives (the reporter's logs show the new process dying before `dyld_sim` finishes), with `x86sim launch --terminate-running-process` stopping and starting inside one command; not confirmed. `status` only looked for the SpringBoard and Darling processes, which a hung phone still has | `terminate` (and `launch --logs`, which stops a running app itself) returns when the phone has cleared the app away: RunningBoard has dropped its process, FrontBoard has answered that it let go of it, and the process is gone. Without the 1.5 s pause that stood in for this before, 64 of 64 starts right after a stop lived and came to the front (Settings, Messages, Contacts, Safari and Maps on an 8 vCPU EPYC, 32 of them next to two or four cargo builds). An app that still dies during its start is started once more 1.5 s later, and `launch` fails when that one dies too. `status` asks SpringBoard and prints `hung` when it stays silent for 8 s, and `snapshot` and any x86Sim command that times out say the phone is hung and that `agent-sim up` restarts it. The startup deaths themselves were never reproduced on the test VMs; a hung SpringBoard was simulated by stopping its process |
@@ -63,28 +63,22 @@ ran last, so two versions must not share one data directory (`X86SIM_DATA`, `X86
 system mode is setting up its overlay can leave a root-owned `fuse-overlayfs` in the phone's systemd unit, and the next
 start then fails with "already loaded"; `sudo pkill fuse-overlayfs` and `systemctl --user reset-failed` clear it.
 
-### Lost dead-name notifications (root cause, in Darling)
+### Safari can stay frozen with its main thread suspended (probably fixed)
 
-When a process dies, Darling turns the send rights other processes hold to its ports into dead names, but the
-dead-name notifications they asked for never arrive (a test inside one process gets both the raw notification and
-libdispatch's `DISPATCH_MACH_SEND_DEAD` event). Anything that relies on noticing a peer's death across processes, such
-as an XPC connection's interruption, is affected. The SpringBoard hook covers permission prompts; the fix belongs in
-Darling's darlingserver.
+Seen once in about 150 navigations and Safari launches, on an earlier version: Safari stopped answering (`snapshot` said
+"not answering yet", `launch` got no reply), with no CPU use. Its main thread was parked in x86Sim's thread-suspend
+handler (signal 34 blocked on that thread alone, waiting on darlingserver) while every other thread ran, so a suspend's
+matching resume was lost. Safari's JavaScriptCore stops and resumes the main thread for garbage collection
+(`thread_suspend`, `thread_get_state`, `thread_resume`, microseconds apart).
 
-Note that a permission prompt staying over other apps while its app is still running is iOS behavior, not this
-bug: SpringBoard ignores Home while such an alert is up ("an alert item or sheet is showing and can't be dismissed").
-
-### Safari can stay frozen with its main thread suspended (x86Sim / Darling)
-
-Seen once in about 150 navigations and Safari launches: Safari stops answering (`snapshot` says "not answering yet",
-`launch` gets no reply), with no CPU use. Its main thread is parked in x86Sim's thread-suspend handler (signal 34
-blocked on that thread alone, waiting on darlingserver) while every other thread runs, and bringing Safari back to the
-front does not release it, so iOS is not holding it suspended on purpose: a suspend's matching resume is lost. Safari's
-JavaScriptCore thread suspends and resumes the main thread for garbage collection (`thread_suspend`,
-`thread_get_state`, `thread_resume`, microseconds apart), and x86Sim parks a thread that is running translated code
-only at its next safe point, after the suspend returned; x86Sim already fixed one race of this kind in darlingserver
-(a resume that arrived before the thread slept). Not reproduced on demand yet. Reloading does not help, because Safari
-itself is stuck; `agent-sim terminate com.apple.mobilesafari`, then `agent-sim open <url>` again, does.
+One cause of exactly this is found and fixed (x86Sim's fe0cf6a, in
+`patches/x86sim/0024-darlingserver-fixes-from-x86sim-2026-12-21.patch`): `thread_suspend` waited until the call the
+stopped thread was in returned. When that call had just been woken and went on to wait for something else, such as the
+reply of a thread that was already stopped, the suspender waited with it, for good, and the resume never came. A test
+that keeps stopping and resuming the threads of processes full of Mach calls got through 0 to 3,000 calls in 10 s before
+and gets through 32,000 to 40,000 now. Whether that is what froze Safari is not proven, since it was never reproduced on
+demand. If it happens again: reloading does not help, because Safari itself is stuck;
+`agent-sim terminate com.apple.mobilesafari`, then `agent-sim open <url>`, does.
 
 ### The phone can stop all at once (Darling's server exits)
 
@@ -95,7 +89,9 @@ cores it happened in most sessions, and two cores showed darlingserver freeing t
 interrupt was still being handled on, then running on another thread's frames
 (`patches/x86sim/0004-darlingserver-keep-the-interrupt-handlers-stack.patch`; docs/BENCHMARKS.md). Before that it had
 been seen twice in about six hours of heavy use of one phone, with nothing in the server's log; whether that was the
-same cause is not known. When it happens anyway, the phone's watchdog (`agent-sim watch`) restarts the phone in about
+same cause is not known. More ways for the server to end or to stop answering are fixed by
+`patches/x86sim/0024-darlingserver-fixes-from-x86sim-2026-12-21.patch`, among them the memory that each app's exit left
+behind. When it happens anyway, the phone's watchdog (`agent-sim watch`) restarts the phone in about
 45 s, `agent-sim status` says it is recovering, and touches wait for it; with `AGENT_SIM_WATCH=0`, `agent-sim status`
 reports the phone as crashed and `agent-sim up` brings it back.
 
@@ -113,8 +109,9 @@ Once the phone has settled, a snapshot takes 30 to 50 ms on the home screen, in 
 about 80 ms on a long web page (Zen 5). An app reads its elements on its main thread, so one that is still starting, or a
 page that loads, answers when that thread gets to it: right after a boot the phone keeps every core busy (load 10-12 on
 8 vCPUs), and that takes seconds. The first snapshot of an app also translates its accessibility code (0.2-0.4 s).
-`snapshot` waits up to 3 s for an app, 5 s for SpringBoard and 8 s for web content; the first line then says that the app
-is "not answering yet".
+`snapshot` waits up to 3 s for an app, 5 s for SpringBoard and 8 s for web content, and up to 10 s for an app or
+SpringBoard that is at work on something else (it answers when that is done); the first line then says that the app is
+"not answering yet".
 
 ### A pre-translation pass can fail
 
