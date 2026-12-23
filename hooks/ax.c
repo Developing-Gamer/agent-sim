@@ -1238,6 +1238,69 @@ static void answer(void) {
 	else if (dump()) g_wake(atomic_load(&g_main_loop));
 }
 
+// With accessibility on, and here it always is, WebKit does not leave a page alone that nobody sees: that of a tab behind
+// another one, or of an app in the background. After every commit of a page's layers the app asks the page where it lies
+// on the screen. WebKit puts the processes of pages like that to sleep, and the question wakes one; it draws what it had
+// put off, commits its layers, and is asked again. With three tabs in Safari this took 2.3 to 2.9 cores for as long as
+// the phone ran. Nobody reads where a page is that nobody sees, so it is not asked. (It is when it shows again: that
+// starts with a commit.)
+//
+// Such a page often owes a commit when it goes to sleep, too, and the app then waits for it at 60 frames a second. Its
+// display link stops after a few of them; the commit, when it comes, starts it again as every commit does.
+id objc_storeWeak(id *, id), objc_loadWeakRetained(id *);
+void objc_release(id);
+static bool is_unseen(id view) {  // a web view whose page nobody sees: its process is not in the foreground
+	if (!get(view, "window")) return true;
+	return responds(view, "_webProcessState") && getl(view, "_webProcessState") != 1;
+}
+static id g_committed;  // the web view whose page has committed its layers in this pass; its display link is next
+static struct Link { id link, view; int fired; } g_links[32];  // `view` is a weak reference
+static struct Link *link_of(id link, bool add) {
+	static unsigned next;
+	for (size_t i = 0; i < sizeof g_links / sizeof *g_links; i++)
+		if (g_links[i].link == link) return &g_links[i];
+	if (!add) return NULL;
+	struct Link *l = &g_links[next++ % (sizeof g_links / sizeof *g_links)];
+	l->link = link;
+	return l;
+}
+static void (*g_commit_complete)(id, SEL), (*g_link_schedule)(id, SEL), (*g_link_fired)(id, SEL, id);
+static void commit_complete(id view, SEL s) {
+	g_committed = view;
+	if (!is_unseen(view)) g_commit_complete(view, s);
+}
+static void link_schedule(id link, SEL s) {
+	struct Link *l = link_of(link, g_committed != nil);
+	if (l) l->fired = 0;
+	if (g_committed) objc_storeWeak(&l->view, g_committed);
+	g_committed = nil;
+	g_link_schedule(link, s);
+}
+static void link_fired(id link, SEL s, id sender) {
+	g_link_fired(link, s, sender);
+	struct Link *l = link_of(link, false);
+	if (!l || ++l->fired < 4) return;  // the first one after a commit lets the page draw, the second marks it as late
+	id view = objc_loadWeakRetained(&l->view);
+	if (!view) return;
+	if (is_unseen(view)) SEND(void, link, "pause")(link, SEL_("pause"));
+	objc_release(view);
+}
+static bool take_over(Class c, SEL s, void *with, void *was) {
+	Method m = c ? class_getInstanceMethod(c, s) : NULL;
+	if (m) *(IMP *)was = method_setImplementation(m, (IMP)with);
+	return m != NULL;
+}
+static void leave_unseen_pages_alone(void) {  // once WebKit is loaded
+	static bool on;
+	if (on || !CLS_("WKWebView")) return;
+	on = true;
+	take_over(CLS_("WKWebView"), SEL_("_layerTreeCommitComplete"), commit_complete, &g_commit_complete);
+	Class link = CLS_("WKDisplayLinkHandler");
+	if (link && class_getInstanceMethod(link, SEL_("pause")) &&
+		take_over(link, SEL_("schedule"), link_schedule, &g_link_schedule))
+		take_over(link, SEL_("displayLinkFired:"), link_fired, &g_link_fired);
+}
+
 // The main thread's run loop calls this at the end of each pass, after all else it does there (Core Animation's commit
 // too), and as it wakes for the next one. Answers are written at the end of a pass, so they hold all it changed.
 #define BEFORE_WAITING (1ul << 5)
@@ -1248,6 +1311,7 @@ static void main_thread(void *observer, unsigned long activity, void *info) {
 		return;
 	}
 	if (g_main) atomic_store(&g_main->count, (atomic_load(&g_main->count) + 2) & ~1u);
+	g_committed = nil;
 	answer();
 	if (g_main && atomic_load(&g_bell->watched) > (uint64_t)unix_ms()) count_up(&g_bell->passes);
 }
@@ -1310,8 +1374,10 @@ static void start(void) {
 	dispatch_async_f(dispatch_get_main_queue(), NULL, main_loop_runs);
 }
 
+static bool g_all_added;  // the libraries the process started with
 static void added(const struct mach_header *mh, intptr_t slide) {
 	static bool on;
+	if (g_all_added) leave_unseen_pages_alone();
 	if (on) return;
 	if (is_webcontent()) {
 		Class c = objc_getClass("WKAccessibilityWebPageObject");
@@ -1332,4 +1398,6 @@ __attribute__((constructor)) static void init(void) {
 	// a process that is not an app or WebContent never answers; one that is answers once start() has run
 	signal(SIGUSR2, SIG_IGN);
 	_dyld_register_func_for_add_image(added);
+	g_all_added = true;
+	leave_unseen_pages_alone();
 }
