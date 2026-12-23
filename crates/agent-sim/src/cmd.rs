@@ -920,7 +920,9 @@ fn field_named(dev: &Device, text: &str) -> Result<(f64, f64, String, String, Op
 }
 
 /// Sends `req` to the hook in the app in front and returns its answer; None when no app is in front (the home screen,
-/// the lock screen) or it does not answer within 3 s.
+/// the lock screen) or it does not take the request within 3 s. One it took is waited for: the first field of an app
+/// that gets the focus brings up the keyboard, which can take longer, and what is typed after giving up on it would be
+/// typed twice.
 fn ask_front_app(dev: &Device, req: &str) -> Result<Option<String>> {
     springboard(dev, "front")?;
     let answers = Answers::open(dev)?;
@@ -946,20 +948,15 @@ fn ask_front_app(dev: &Device, req: &str) -> Result<Option<String>> {
     let Some(&linux) = phone::processes(dev, |inner, _| inner == pid)?.first() else {
         return Ok(None);
     };
-    let answer = dir.join(format!("answer-{pid}.txt"));
-    let _ = std::fs::remove_file(&answer);
-    let cmd = dir.join(format!("cmd-{pid}.txt"));
-    std::fs::write(&cmd, req)?;
+    let (cmd, answer) = (format!("cmd-{pid}.txt"), format!("answer-{pid}.txt"));
+    let _ = std::fs::remove_file(dir.join(&answer));
+    std::fs::write(dir.join(&cmd), req)?;
     if phone::ask_hook(dir, linux, pid).is_err() {
         return Ok(None);
     }
-    let text = answers.until(Duration::from_secs(3), || {
-        std::fs::read_to_string(&answer).ok()
-    });
-    if text.is_none() {
-        let _ = std::fs::remove_file(cmd);
-    }
-    Ok(text)
+    let times = (Duration::from_secs(3), Duration::from_secs(20));
+    let alive = || Path::new(&format!("/proc/{linux}")).exists();
+    answers.reply(&cmd, &answer, times, alive)
 }
 
 pub fn press(dev: &Device, button: &str, ms: u64) -> Result<String> {

@@ -137,6 +137,34 @@ impl Answers {
         }
     }
 
+    /// The answer in the file `answer` to the request in the file `req`, which the hook removes as it takes it. None when
+    /// that has not happened after `take`: the request is withdrawn. One that was taken is at work, however long that
+    /// takes (up to `work`), and is not to be made again.
+    pub fn reply(
+        &self,
+        req: &str,
+        answer: &str,
+        (take, work): (Duration, Duration),
+        alive: impl Fn() -> bool,
+    ) -> Result<Option<String>> {
+        let (req, answer) = (self.dir.join(req), self.dir.join(answer));
+        let read = || std::fs::read_to_string(&answer).ok();
+        let text = self.until(take, read);
+        if text.is_some() || std::fs::remove_file(req).is_ok() {
+            return Ok(text);
+        }
+        // the app ended (Some(None)), or answered just before it did
+        self.until(work, || {
+            let ended = !alive();
+            read().map(Some).or_else(|| ended.then_some(None))
+        })
+        .flatten()
+        .map(Some)
+        .context(
+            "the app has taken what was sent to it but does not answer: it has ended, or it hangs",
+        )
+    }
+
     /// The content of `name`, as soon as it is there.
     pub fn read(&self, name: &str, timeout: Duration) -> Result<String> {
         let path = self.dir.join(name);
@@ -207,6 +235,43 @@ mod tests {
         assert!(e.to_string().contains("y.json did not appear"), "{e}");
         let took = start.elapsed();
         assert!(took >= Duration::from_millis(60) && took < Duration::from_secs(2));
+        let _ = std::fs::remove_dir_all(a.dir());
+    }
+
+    #[test]
+    fn a_request_that_was_taken_is_waited_for() {
+        let a = answers("reply");
+        let ask = |taken: Option<u64>, answered: Option<u64>, alive: bool| {
+            let (dir, ms) = (a.dir().to_path_buf(), Duration::from_millis);
+            std::fs::write(dir.join("cmd"), "insert").unwrap();
+            let _ = std::fs::remove_file(dir.join("said"));
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    if let Some(t) = taken {
+                        std::thread::sleep(ms(t));
+                        std::fs::remove_file(dir.join("cmd")).unwrap();
+                    }
+                    if let Some(t) = answered {
+                        std::thread::sleep(ms(t));
+                        std::fs::write(dir.join("said.tmp"), "ok").unwrap();
+                        std::fs::rename(dir.join("said.tmp"), dir.join("said")).unwrap();
+                    }
+                });
+                a.reply("cmd", "said", (ms(60), ms(400)), || alive)
+            })
+        };
+        assert_eq!(ask(Some(0), Some(5), true).unwrap().as_deref(), Some("ok"));
+        // long after it was taken
+        assert_eq!(
+            ask(Some(5), Some(150), true).unwrap().as_deref(),
+            Some("ok")
+        );
+        // never taken: nobody will act on it later
+        assert_eq!(ask(None, None, true).unwrap(), None);
+        assert!(!a.dir().join("cmd").exists());
+        // taken, and then nothing
+        assert!(ask(Some(5), None, false).is_err());
+        assert!(ask(Some(5), None, true).is_err());
         let _ = std::fs::remove_dir_all(a.dir());
     }
 
