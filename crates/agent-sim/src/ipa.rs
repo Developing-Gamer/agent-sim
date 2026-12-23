@@ -169,7 +169,7 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-fn bundle_id(app: &Path) -> Result<String> {
+pub(crate) fn bundle_id(app: &Path) -> Result<String> {
     let v = plist::Value::from_file(app.join("Info.plist"))
         .with_context(|| format!("reading {}/Info.plist", app.display()))?;
     v.as_dictionary()
@@ -203,7 +203,7 @@ fn retag_plist(path: &Path) -> Result<()> {
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
-enum Archive {
+pub(crate) enum Archive {
     Zip,
     Gzip,
     Tar,
@@ -244,7 +244,7 @@ fn url_file_name(url: &str) -> String {
 }
 
 /// What a file is by its first bytes, since a download's name need not say.
-fn archive_kind(path: &Path) -> Result<Archive> {
+pub(crate) fn archive_kind(path: &Path) -> Result<Archive> {
     let mut head = [0u8; 262];
     let n = {
         use std::io::Read;
@@ -280,7 +280,7 @@ fn archive_stem(path: &Path) -> String {
     name.into_owned()
 }
 
-fn unpack(path: &Path, kind: Archive, work: &Path) -> Result<()> {
+pub(crate) fn unpack(path: &Path, kind: Archive, work: &Path) -> Result<()> {
     let ok = match kind {
         Archive::Zip => Command::new("python3")
             .args(["-I", "-m", "zipfile", "-e"])
@@ -303,7 +303,7 @@ fn unpack(path: &Path, kind: Archive, work: &Path) -> Result<()> {
 }
 
 /// The one .app in an unpacked archive: at its top, in an .ipa's Payload, or a folder or two down.
-fn find_app(dir: &Path) -> Result<PathBuf> {
+pub(crate) fn find_app(dir: &Path) -> Result<PathBuf> {
     fn look(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
         let Ok(rd) = std::fs::read_dir(dir) else {
             return;

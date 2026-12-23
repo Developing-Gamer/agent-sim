@@ -16,6 +16,7 @@ mod mcp;
 mod mp4;
 mod phone;
 mod ring;
+mod rpc;
 mod runtime;
 mod serve;
 mod shard;
@@ -449,6 +450,16 @@ enum Command {
         #[arg(long, default_value_t = 4000)]
         bitrate: u32,
     },
+    /// Answer agent-device clients over HTTP: a script or an agent written for agent-device drives the phones here
+    /// (docs/AGENT_DEVICE.md).
+    ServeRpc {
+        /// Address to listen on.
+        #[arg(long, default_value = "127.0.0.1:7980")]
+        listen: SocketAddr,
+        /// Access token a client has to send; random, and printed, when not given.
+        #[arg(long, env = "AGENT_SIM_TOKEN", hide_env_values = true)]
+        token: Option<String>,
+    },
     /// The watchdog beside a phone (scripts/phone.sh starts it).
     #[command(hide = true)]
     Watch,
@@ -542,6 +553,15 @@ fn random_token() -> Result<String> {
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
+/// The token `serve` and `serve-rpc` let callers in with: the given one, else a random one.
+fn access_token(given: Option<String>) -> Result<String> {
+    match given {
+        Some(t) if t.len() >= 16 && t.chars().all(|c| c.is_ascii_alphanumeric()) => Ok(t),
+        Some(_) => anyhow::bail!("--token must be at least 16 letters or digits"),
+        None => random_token(),
+    }
+}
+
 fn say(r: Result<String>) -> Result<()> {
     println!("{}", r?);
     Ok(())
@@ -565,6 +585,7 @@ fn main() -> Result<()> {
                 | Command::Setup { .. }
                 | Command::Doctor
                 | Command::Serve { .. }
+                | Command::ServeRpc { .. }
         )
     {
         return say(mac::sim::phone_command(&name, &cli.command));
@@ -878,15 +899,10 @@ fn main() -> Result<()> {
             scale,
             bitrate,
         } => {
-            let token = match token {
-                Some(t) if t.len() >= 16 && t.chars().all(|c| c.is_ascii_alphanumeric()) => t,
-                Some(_) => anyhow::bail!("--token must be at least 16 letters or digits"),
-                None => random_token()?,
-            };
             let opts = serve::Options {
                 device: dev()?,
                 listen,
-                token,
+                token: access_token(token)?,
                 scale: scale as usize,
                 bitrate_bps: bitrate.saturating_mul(1000),
             };
@@ -895,17 +911,47 @@ fn main() -> Result<()> {
                 .build()?
                 .block_on(serve::run(opts))
         }
+        Command::ServeRpc { listen, token } => {
+            let opts = rpc::Options {
+                listen,
+                show_token: token.is_none(),
+                token: access_token(token)?,
+                device: name,
+            };
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?
+                .block_on(rpc::run(opts))
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Cli, Command};
+    use super::{Cli, Command, access_token};
     use clap::{CommandFactory, Parser};
 
     #[test]
     fn cli_is_well_formed() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn serve_rpc_stays_on_this_machine_and_has_a_token() {
+        let cli = Cli::parse_from(["agent-sim", "serve-rpc"]);
+        let Command::ServeRpc { listen, .. } = cli.command else {
+            panic!("expected ServeRpc");
+        };
+        assert!(listen.ip().is_loopback());
+        for weak in ["", "short", "with spaces in it", "sixteen-letters!"] {
+            assert!(access_token(Some(weak.into())).is_err(), "{weak}");
+        }
+        assert_eq!(
+            access_token(Some("0123456789abcdef".into())).unwrap(),
+            "0123456789abcdef"
+        );
+        let made = [access_token(None).unwrap(), access_token(None).unwrap()];
+        assert!(made[0].len() >= 32 && made[0] != made[1]);
     }
 
     #[test]

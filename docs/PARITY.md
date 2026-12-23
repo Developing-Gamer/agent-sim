@@ -88,6 +88,7 @@ Status: **same** as on a Mac, **close** (works, with a noted difference), **gap*
 | Read the screen as text | Accessibility Inspector (by hand); XCUITest queries (in tests) | `agent-sim snapshot`: app, web content, alerts, home screen, status bar, with references | better |
 | Act by element or text | XCUITest | `tap @e3`, `tap "Sign in"`, `wait "Welcome"` | better |
 | MCP server | no | `agent-sim mcp` | better |
+| [agent-device](https://github.com/callstack/agent-device) scripts | yes, through its daemon | `agent-sim serve-rpc` ([AGENT_DEVICE.md](AGENT_DEVICE.md)), without `replay`, `test` and recording | close |
 | Watch live in a browser | no (a window on the Mac) | `agent-sim serve` | better |
 | Several phones per machine | yes | yes, with shared memory (KSM) and a pool of booted phones | same |
 | Saved running phones | no | VM memory snapshots (19 s to a running phone on Freestyle) | better |
