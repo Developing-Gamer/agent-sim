@@ -79,11 +79,23 @@ function askKeyframe() {
   if (ws && ws.readyState === 1) ws.send(JSON.stringify({ t: "keyframe" }));
 }
 
+// A page nobody sees (another tab in front, a minimized window) hangs up until it is shown again: while there is no
+// viewer, the phone's frames are neither copied nor encoded.
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) ws?.close();
+  else connect();
+});
+
 function connect() {
-  ws = new WebSocket(wsUrl);
+  if (document.hidden || ws?.readyState <= 1) return;
+  const s = ws = new WebSocket(wsUrl);
   ws.binaryType = "arraybuffer";
   ws.onopen = () => { note.textContent = ""; waitingKey = true; };
-  ws.onclose = () => { stats.textContent = "reconnecting…"; setTimeout(connect, 1000); };
+  ws.onclose = () => {
+    if (s !== ws) return;   // shown again before this one had closed
+    stats.textContent = document.hidden ? "paused" : "reconnecting…";
+    setTimeout(connect, 1000);
+  };
   ws.onmessage = (ev) => {
     if (typeof ev.data === "string") return;
     const view = new DataView(ev.data);
@@ -108,13 +120,13 @@ function connect() {
 connect();
 
 setInterval(() => {
-  if (ws.readyState !== 1) return;
+  if (ws?.readyState !== 1) return;
   stats.textContent = `${frames} fps · ${Math.round(bytes * 8 / 1000)} kbps · encode ${lastEncode} ms · ` +
     `screen→here ≈${lastLatency} ms`;
   frames = 0; bytes = 0;
 }, 1000);
 
-function send(msg) { if (ws.readyState === 1) ws.send(JSON.stringify(msg)); }
+function send(msg) { if (ws?.readyState === 1) ws.send(JSON.stringify(msg)); }
 function pos(e) {
   const r = canvas.getBoundingClientRect();
   return { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height };
