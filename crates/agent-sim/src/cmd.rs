@@ -2,6 +2,7 @@
 
 use crate::ax;
 use crate::device::Device;
+use crate::hook::Answers;
 use crate::input::{BUTTONS, Hid};
 use crate::job;
 use crate::last::{self, Kind};
@@ -840,7 +841,8 @@ fn field_named(dev: &Device, text: &str) -> Result<(f64, f64, String, String, Op
 /// the lock screen) or it does not answer within 3 s.
 fn ask_front_app(dev: &Device, req: &str) -> Result<Option<String>> {
     springboard(dev, "front")?;
-    let dir = phone::data_dir(dev).join("tmp/agent-sim");
+    let answers = Answers::open(dev)?;
+    let dir = answers.dir();
     let front: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(dir.join("front.json"))?)?;
     if front
@@ -864,19 +866,18 @@ fn ask_front_app(dev: &Device, req: &str) -> Result<Option<String>> {
     };
     let answer = dir.join(format!("answer-{pid}.txt"));
     let _ = std::fs::remove_file(&answer);
-    std::fs::write(dir.join(format!("cmd-{pid}.txt")), req)?;
-    if phone::ask_hook(&dir, linux, pid).is_err() {
+    let cmd = dir.join(format!("cmd-{pid}.txt"));
+    std::fs::write(&cmd, req)?;
+    if phone::ask_hook(dir, linux, pid).is_err() {
         return Ok(None);
     }
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(3) {
-        if let Ok(a) = std::fs::read_to_string(&answer) {
-            return Ok(Some(a));
-        }
-        std::thread::sleep(Duration::from_millis(20));
+    let text = answers.until(Duration::from_secs(3), || {
+        std::fs::read_to_string(&answer).ok()
+    });
+    if text.is_none() {
+        let _ = std::fs::remove_file(cmd);
     }
-    let _ = std::fs::remove_file(dir.join(format!("cmd-{pid}.txt")));
-    Ok(None)
+    Ok(text)
 }
 
 pub fn press(dev: &Device, button: &str, ms: u64) -> Result<String> {
@@ -1530,8 +1531,8 @@ pub fn appearance(dev: &Device, mode: &str) -> Result<String> {
 
 /// A request to agent-sim's hook in SpringBoard (hooks/ax.c), and its answer.
 fn springboard(dev: &Device, req: &str) -> Result<String> {
-    let dir = phone::data_dir(dev).join("tmp/agent-sim");
-    std::fs::create_dir_all(&dir)?;
+    let answers = Answers::open(dev)?;
+    let dir = answers.dir();
     let cmd_path = dir.join("cmd.txt");
     let answer = dir.join("answer.txt");
     let _ = std::fs::remove_file(&answer);
@@ -1540,26 +1541,27 @@ fn springboard(dev: &Device, req: &str) -> Result<String> {
     let Some(&(linux, inner)) = sb.first() else {
         return Err(phone::not_running(dev));
     };
-    phone::ask_hook(&dir, linux, inner).context("SpringBoard is still starting")?;
+    phone::ask_hook(dir, linux, inner).context("SpringBoard is still starting")?;
     let start = Instant::now();
-    let mut last_signal = start;
     loop {
-        if let Ok(t) = std::fs::read_to_string(&answer) {
+        // the first pasteboard read after a boot waits for the pasteboard service to start
+        let left = Duration::from_secs(15).saturating_sub(start.elapsed());
+        let text = answers.until(left.min(Duration::from_millis(500)), || {
+            std::fs::read_to_string(&answer).ok()
+        });
+        if let Some(t) = text {
             return Ok(t);
         }
-        // the first pasteboard read after a boot waits for the pasteboard service to start
-        if start.elapsed() > Duration::from_secs(15) {
+        if left.is_zero() {
             // not left for the next signal to act on
             let _ = std::fs::remove_file(&cmd_path);
             bail!("no answer from SpringBoard (are agent-sim's hooks loaded?)");
         }
         // If SIGUSR2 landed while a previous dump() was still finishing on SpringBoard's main queue,
         // cmd.txt remains unconsumed; re-signal until the hook unlinks it.
-        if last_signal.elapsed() >= Duration::from_millis(500) && cmd_path.exists() {
-            let _ = phone::ask_hook(&dir, linux, inner);
-            last_signal = Instant::now();
+        if cmd_path.exists() {
+            let _ = phone::ask_hook(dir, linux, inner);
         }
-        std::thread::sleep(Duration::from_millis(25));
     }
 }
 

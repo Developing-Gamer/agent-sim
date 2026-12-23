@@ -38,6 +38,34 @@ const CHANNEL: i32 = 24;
 /// a smaller animation (a page settling into place) are not waited for, as nothing they change can be read.
 const FADE: f64 = 0.25;
 
+/// Sleeps until a process wakes the waiters on `word` (which lies in a file both map), or `timeout` passes; returns at
+/// once when it no longer holds `seen`.
+pub fn futex_wait(word: &AtomicU32, seen: u32, timeout: Duration) {
+    let ts = libc::timespec {
+        tv_sec: timeout.as_secs() as libc::time_t,
+        tv_nsec: timeout.subsec_nanos() as libc::c_long,
+    };
+    #[cfg(target_os = "linux")]
+    // SAFETY: FUTEX_WAIT only reads the word, which `word` keeps mapped, and `ts` outlives the call.
+    #[allow(unsafe_code)]
+    unsafe {
+        libc::syscall(
+            libc::SYS_futex,
+            word.as_ptr(),
+            libc::FUTEX_WAIT,
+            seen,
+            &ts as *const libc::timespec,
+            std::ptr::null::<u32>(),
+            0,
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (word, seen, ts);
+        std::thread::sleep(Duration::from_millis(4));
+    }
+}
+
 /// How `Ring::settle` waits.
 #[derive(Clone, Copy, Debug)]
 pub struct Settle {
@@ -262,31 +290,10 @@ impl Ring {
             };
         }
         let map = self.map.as_ref().unwrap();
-        let word = map.as_ptr().wrapping_add(32) as *const AtomicU32;
-        let ts = libc::timespec {
-            tv_sec: timeout.as_secs() as libc::time_t,
-            tv_nsec: timeout.subsec_nanos() as libc::c_long,
-        };
-        #[cfg(target_os = "linux")]
-        // SAFETY: FUTEX_WAIT only reads the word, which lies inside the live map; it returns at once if the word no
-        // longer equals the low 32 bits of `seen`.
+        // SAFETY: offset 32 of a page-aligned map is 4-byte aligned and inside the header.
         #[allow(unsafe_code)]
-        unsafe {
-            libc::syscall(
-                libc::SYS_futex,
-                word,
-                libc::FUTEX_WAIT,
-                seen as u32,
-                &ts as *const libc::timespec,
-                std::ptr::null::<u32>(),
-                0,
-            );
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (word, ts);
-            std::thread::sleep(Duration::from_millis(4));
-        }
+        let word = unsafe { &*(map.as_ptr().add(32) as *const AtomicU32) };
+        futex_wait(word, seen as u32, timeout);
         self.seq()
     }
 
