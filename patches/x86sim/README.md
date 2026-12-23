@@ -27,7 +27,7 @@ That is a 70 MB fetch and a build of under a minute on 8 cores (Zen 5), with the
 | `0002-keep-the-fault-handler-after-guest-sigaction.patch` | fixed in x86Sim ([6433b48](https://github.com/x86sim/x86sim/commit/6433b48)); no longer applies to v0.8.1 |
 | `0003-release-unused-reservation-tails.patch` | in x86Sim since v0.7.0; no longer applies to v0.8.1 |
 | `0004-darlingserver-keep-the-interrupt-handlers-stack.patch` | applies |
-| `0007` to `0011`, `0014` | fixes x86Sim made after v0.8.1, taken back to it (below) |
+| `0007` to `0011`, `0014`, `0016` | fixes x86Sim made after v0.8.1, taken back to it (below) |
 
 | Patch | What it fixes |
 |---|---|
@@ -41,6 +41,7 @@ That is a 70 MB fetch and a build of under a minute on 8 cores (Zen 5), with the
 | `0010-cli-boot-inner-reads-a-vanished-process.patch` | A boot stopped when a darlingserver process ended between being listed and its command line being read (`set -e`, x86Sim [#124](https://github.com/x86sim/x86sim/issues/124)). |
 | `0011-cli-image-builders-wait-for-the-container.patch` | Most of the pre-translated image was missing on a fresh machine (1506 of 1721 chunks on 8 vCPUs), so phones translated that code as they ran: all builders but the first joined their Darling container before it could start programs, and ended ("Error connecting to shellspawn"). |
 | `0014-cli-a-kept-phone-has-no-time-limit.patch` | A phone ended a day after its start: x86Sim ran its container under `timeout 86400` (x86Sim [#763](https://github.com/x86sim/x86sim/issues/763)). |
+| `0016-cli-keep-an-app-that-is-still-launching.patch` | An app that needed more than about 110 s to show its first screen (a long `App.init`, a slow machine) was killed by x86Sim's memory watcher, `jetsam.py`, as one in the background ("no visible scene"). FrontBoard's bootstrapping assertion, which a launching app has until its first scene connects, now counts as in front, for the first 900 s of the process: an app that hangs there is still reclaimed. The watcher also waits for the answer to its own question before a kill; it took the one to the question before, which does not say whether the app is launching. From x86Sim e0e07208 ([#315](https://github.com/x86sim/x86sim/pull/315)) and 58d8b222. |
 
 After the translator changes, the pre-translated runtime image no longer matches it and is rebuilt
 (`x86sim aot update`, which `setup-vm.sh` runs after patching). A new darlingserver needs no rebuild; running phones
