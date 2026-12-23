@@ -1,0 +1,137 @@
+An app that is slow to show its first screen is no longer killed as one in the background
+
+x86Sim's jetsam.py (GPL-3.0-or-later) reclaims an app that has been in the background for 90 s. It takes "no visible
+scene" for the background once a process is 20 s old, and an app has no scene until its App.init (or
+didFinishLaunching) returns, so one that needed longer than that was killed about 110 s into its launch, while it was
+in front and still starting ("app in the background 91 s (no visible scene)", x86sim/x86sim#313).
+
+Right before a kill the watcher asks openurl for the app's full RunningBoard state. FrontBoard holds an assertion named
+SuspendableBootstrapping there until a launching app's first scene connects; with it, the app now counts as in front
+and is judged again 90 s later. That holds for the first 900 s of the process's life: an app that hangs before its first
+scene is not kept for good. An app that had a scene and went to the background is reclaimed as before. This part is
+from x86Sim's e0e07208 (pull request 315) and 58d8b222, there in Rust.
+
+The watcher also took any answer newer than its question. Its routine question (every 10 s) often goes out in the same
+sweep, just before, and the answer to that one has no state in it, so the assertion was missed ("state: -" in
+jetsam.log) and the app killed all the same. It now waits for an answer that has what it asked for, and asks again when
+openurl removed the question with the one before. x86Sim's Rust version still has this gap.
+
+The new cases are in x86Sim's own test of the watcher, which needs no phone: python3 tests/cli/jetsam-guards.py, in the
+folder the patch is applied to.
+
+--- a/cli/libexec/jetsam.py
++++ b/cli/libexec/jetsam.py
+@@ -444,13 +444,18 @@
+     t = ask_front(pids, time.time(), dumps)
+     while time.time() < t + timeout:
+         fs = front_state(newer_than=t)
+-        if fs is not None:
++        if fs is not None and all(p in fs["dumps"] for p, _ in dumps):
+             return fs
++        # openurl was still at the question before this one: that answer has no dumps, and it may have taken this
++        # question away with that one (it reads the file, then removes it)
++        if fs is not None and not os.path.exists(FRONT_REQ):
++            ask_front(pids, time.time(), dumps)
+         time.sleep(0.2)
+     return None
+ 
+ 
+ SCENE_SETTLE = 20.0   # a launching app has no scene yet: the scene signal counts once the process is this old
++LAUNCH_MAX = 900.0    # ... and FrontBoard's bootstrapping assertion counts as foreground for this long
+ 
+ 
+ def app_view(exe, dpid, sm, jm, fs, age=1e9):
+@@ -479,6 +484,11 @@
+             fore.append("visible")
+         elif vis == 0:
+             back.append("not visible")
++        # FrontBoard holds its bootstrapping assertion until a launching app's first scene connects: an app still
++        # starting (a long App.init) is not one left at the home screen. Only the dumps asked for right before a kill
++        # carry it. Not past LAUNCH_MAX: an app hung before its first scene is not kept for good.
++        if age < LAUNCH_MAX and any("com.apple.frontboard:SuspendableBootstrapping" in l for l in fs["dumps"].get(dpid, ())):
++            fore.append("bootstrapping")
+         if task == RB_SUSPENDED:
+             back.append("rb suspended")
+         if fs["layout"] is not None and bid:
+--- a/tests/cli/jetsam-guards.py
++++ b/tests/cli/jetsam-guards.py
+@@ -7,8 +7,10 @@
+   - an app with the audio background mode is not reclaimed while it streams output (simaudio-out/<pid>)
+   - without a fresh openurl answer right before the kill, RunningBoard's old view alone kills nothing
+   - openurl's "dump" lines are parsed per pid
++  - an app FrontBoard still bootstraps (a slow App.init) is not reclaimed for its first 900 s, then it is
++  - the answer to the question before is not taken for the one asked right before a kill
+     tests/cli/jetsam-guards.py"""
+-import os, plistlib, shutil, sys, tempfile, time
++import os, plistlib, shutil, sys, tempfile, threading, time
+ 
+ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+ T = tempfile.mkdtemp(prefix="jetsam-guards.", dir=os.path.expanduser("~/scratch") if os.path.isdir(os.path.expanduser("~/scratch")) else None)
+@@ -40,12 +42,13 @@
+ START = time.time() - 600
+ procs = {}         # dpid -> (lpid, exe, start, cpu)
+ answers = {}       # dpid -> (visible, task, scenes)
++dumps = {}         # dpid -> the lines of its full state
+ fresh_ok = [True]
+ killed = []
+ j.darling_pids = lambda: dict(procs)
+ j.marks = lambda d: {}
+ j.ask_front = lambda pids, now, dumps=(): now
+-j.front_state = lambda newer_than=0.0: {"front": None, "layout": None, "pids": dict(answers), "dumps": {}}
++j.front_state = lambda newer_than=0.0: {"front": None, "layout": None, "pids": dict(answers), "dumps": dict(dumps)}
+ j.wait_front = lambda pids, timeout=4.0, dumps=(): j.front_state() if fresh_ok[0] else None
+ j._start_of = lambda lpid: START
+ j.os.kill = lambda pid, sig: killed.append(pid)
+@@ -75,7 +78,7 @@
+ 
+ 
+ def reset():
+-    procs.clear(); answers.clear(); j._seen.clear(); j._kills.clear(); j._killed_at.clear(); fresh_ok[0] = True
++    procs.clear(); answers.clear(); dumps.clear(); j._seen.clear(); j._kills.clear(); j._killed_at.clear(); fresh_ok[0] = True
+     for d in (DBG, STATE + "/simaudio-out"):
+         for x in os.listdir(d):
+             os.unlink(os.path.join(d, x))
+@@ -109,12 +112,42 @@
+ # 5. no fresh answer right before the kill: the old view alone kills nothing
+ reset(); procs[101] = (5101, UNDER_TEST, START, 0.0); answers[101] = BG; fresh_ok[0] = False
+ check("no fresh openurl answer: not killed on the old view", sweeps() == set())
+-# 6. openurl's dump lines
++# 6. a slow launch: no scene yet either, but FrontBoard still holds its bootstrapping assertion; not kept for good
++reset(); procs[101] = (5101, UNDER_TEST, START, 0.0); answers[101] = BG
++dumps[101] = ["dump 101 state <RBSProcessState| task:running-active",
++              "<RBSAssertionDescriptor| com.apple.frontboard:SuspendableBootstrapping>"]
++check("app still launching kept", sweeps() == set())
++dumps[101] = dumps[101][:1]
++check("app whose launch ended reclaimed", sweeps() == {5101})
++reset(); procs[101] = (5101, UNDER_TEST, START - 600, 0.0); answers[101] = BG
++dumps[101] = ["dump 101 state <RBSProcessState| com.apple.frontboard:SuspendableBootstrapping>"]
++j._start_of = lambda lpid: START - 600
++check("app that never finishes launching reclaimed", sweeps() == {5101})
++j._start_of = lambda lpid: START
++# 7. openurl's dump lines
+ open(j.FRONT, "w").write("\npid 7 1 4 0\ndump 7 state <RBSProcessState| task:running\n  endowments: x>\ndump 7 bks 8 (null)\npid 8 0 3 0\n")
+ import importlib  # noqa: E402  (the real front_state again)
+ fresh = importlib.reload(j).front_state()
+ check("dump lines parsed per pid", fresh is not None and fresh["dumps"].get(7, [""])[0].startswith("dump 7 state")
+       and len(fresh["dumps"][7]) == 3 and fresh["pids"].get(8) == (0, 3, 0))
++# 8. openurl was at the routine question when the one before a kill came: its answer has no dumps, and it took both away
++
++
++def openurl():
++    time.sleep(0.3)
++    os.unlink(j.FRONT_REQ)
++    open(j.FRONT, "w").write("\npid 7 1 4 0\n")
++    for _ in range(30):
++        time.sleep(0.1)
++        if os.path.exists(j.FRONT_REQ) and "dump 7 " in open(j.FRONT_REQ).read():
++            open(j.FRONT, "w").write("\npid 7 1 4 0\ndump 7 state <RBSProcessState| task:running>\n")
++            return
++
++
++t = threading.Thread(target=openurl); t.start()
++fresh = j.wait_front([7], dumps=[(7, "com.example.demo")])
++t.join()
++check("asked again when the answer was to the question before", fresh is not None and 7 in fresh["dumps"])
+ shutil.rmtree(T, ignore_errors=True)
+ print("jetsam guards: %s" % ("all passed" if not fail else "%d failed" % fail))
+ sys.exit(1 if fail else 0)
