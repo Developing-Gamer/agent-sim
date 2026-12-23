@@ -35,22 +35,29 @@
 
 typedef struct { double x, y, w, h; } Rect;
 typedef struct { double x, y; } Pt;
-#define SEL_(s) sel_registerName(s)
+// A selector and a class are looked up once per place that names them: in the phone, where code is translated, each
+// lookup by name costs more than the message itself. (A class that is not loaded yet is looked up again.)
+#define SEL_(s) ({ static SEL sel_; if (__builtin_expect(!sel_, 0)) sel_ = sel_registerName(s); sel_; })
+#define CLS_(s) ({ static Class cls_; if (__builtin_expect(!cls_, 0)) cls_ = objc_getClass(s); cls_; })
 #define SEND(r, o, s, ...) ((r (*)(id, SEL, ##__VA_ARGS__))objc_msgSend)
 
-static bool responds(id o, const char *s) { return o && SEND(bool, o, "respondsToSelector:", SEL)(o, SEL_("respondsToSelector:"), SEL_(s)); }
-static id get(id o, const char *s) { return responds(o, s) ? SEND(id, o, s)(o, SEL_(s)) : nil; }
-static bool getb(id o, const char *s) { return responds(o, s) ? SEND(bool, o, s)(o, SEL_(s)) : false; }
-static int geti(id o, const char *s) { return responds(o, s) ? SEND(int, o, s)(o, SEL_(s)) : 0; }
-static long getl(id o, const char *s) { return responds(o, s) ? SEND(long, o, s)(o, SEL_(s)) : 0; }
-static double getd(id o, const char *s) { return responds(o, s) ? SEND(double, o, s)(o, SEL_(s)) : 0; }
+static bool responds_(id o, SEL s) { return o && SEND(bool, o, "respondsToSelector:", SEL)(o, SEL_("respondsToSelector:"), s); }
+static id get_(id o, SEL s) { return responds_(o, s) ? SEND(id, o, s)(o, s) : nil; }
+static bool getb_(id o, SEL s) { return responds_(o, s) ? SEND(bool, o, s)(o, s) : false; }
+static int geti_(id o, SEL s) { return responds_(o, s) ? SEND(int, o, s)(o, s) : 0; }
+static long getl_(id o, SEL s) { return responds_(o, s) ? SEND(long, o, s)(o, s) : 0; }
+static double getd_(id o, SEL s) { return responds_(o, s) ? SEND(double, o, s)(o, s) : 0; }
+static bool kind_(id o, Class c) { return o && c && SEND(bool, o, "isKindOfClass:", Class)(o, SEL_("isKindOfClass:"), c); }
+#define responds(o, s) responds_(o, SEL_(s))
+#define get(o, s) get_(o, SEL_(s))
+#define getb(o, s) getb_(o, SEL_(s))
+#define geti(o, s) geti_(o, SEL_(s))
+#define getl(o, s) getl_(o, SEL_(s))
+#define getd(o, s) getd_(o, SEL_(s))
+#define kind(o, s) kind_(o, CLS_(s))
 static const char *utf8(id s) {
 	if (!s || !responds(s, "UTF8String")) return NULL;
 	return SEND(const char *, s, "UTF8String")(s, SEL_("UTF8String"));
-}
-static bool kind(id o, const char *cls) {
-	Class c = objc_getClass(cls);
-	return o && c && SEND(bool, o, "isKindOfClass:", Class)(o, SEL_("isKindOfClass:"), c);
 }
 static unsigned long count(id a) { return a ? SEND(unsigned long, a, "count")(a, SEL_("count")) : 0; }
 static id at(id a, unsigned long i) { return SEND(id, a, "objectAtIndex:", unsigned long)(a, SEL_("objectAtIndex:"), i); }
@@ -156,16 +163,19 @@ static void switches(id v, int depth) {
 
 // The view VoiceOver keeps its focus in (accessibilityViewIsModal: a sheet, an alert, a menu), the topmost visible
 // one: what is behind it cannot be reached, so it is not listed.
+static bool g_modal_views;  // the window being read has a view that says it is modal
 static id find_modal(id v, int depth) {
 	if (!v || depth > 60) return nil;
-	if (getb(v, "isHidden") || getd(v, "alpha") < 0.01 || getb(v, "accessibilityElementsHidden")) return nil;
-	id found = getb(v, "accessibilityViewIsModal") && depth > 0 ? v : nil;
+	if (getb(v, "isHidden") || getd(v, "alpha") < 0.01) return nil;
+	id found = depth > 0 && getb(v, "accessibilityViewIsModal") ? v : nil;
+	if (found) g_modal_views = true;
 	id subs = get(v, "subviews");
 	for (unsigned long i = 0, m = count(subs); i < m; i++) {  // later subviews are drawn over earlier ones
 		id inner = find_modal(at(subs, i), depth + 1);
 		if (inner) found = inner;
 	}
-	return found;
+	// asked last, and only of the views a modal one is in: of a window it is the slowest question of a snapshot (1-6 ms)
+	return found && !getb(v, "accessibilityElementsHidden") ? found : nil;
 }
 
 // Per-window painter-order buffers: solid opaque UIViews painted in a later UIView.subviews sibling
@@ -296,9 +306,24 @@ static double ms_now(void) {
 
 static bool is_visible(id o) {
 	if (!o) return false;
-	if (getb(o, "accessibilityElementsHidden")) return false;
 	if (kind(o, "UIView") && (getb(o, "isHidden") || getd(o, "alpha") < 0.01)) return false;
-	return true;
+	return !getb(o, "accessibilityElementsHidden");
+}
+
+// Where elements are read: the screen and one more screen above and to the left of it. The CLI lists what is on the
+// screen; a sheet's points start at the sheet, so some of those that are lie before its origin. A long page or list
+// has a hundred times as many elements beyond, whose text took most of the time.
+static Rect g_area;
+static bool in_area(Rect f) {
+	double cx = f.x + f.w / 2, cy = f.y + f.h / 2;
+	return cx >= g_area.x && cx <= g_area.x + g_area.w && cy >= g_area.y && cy <= g_area.y + g_area.h;
+}
+static Rect screen_area(void) {
+	id cls = (id)CLS_("UIScreen"), scr = nil;
+	if (responds(cls, "mainScreen")) scr = SEND(id, cls, "mainScreen")(cls, SEL_("mainScreen"));
+	Rect b = responds(scr, "bounds") ? SEND(Rect, scr, "bounds")(scr, SEL_("bounds")) : (Rect){0};
+	double m = b.w > b.h ? b.w : b.h;  // whichever way the interface is turned
+	return m > 0 ? (Rect){-m, -m, 2 * m, 2 * m} : (Rect){-1e5, -1e5, 2e5, 2e5};
 }
 
 // VoiceOver's accessibilityViewIsModal hides sibling elements behind the modal container while keeping
@@ -307,7 +332,8 @@ static unsigned long modal_start(id arr, unsigned long n) {
 	unsigned long start = 0;
 	for (unsigned long i = 0; i < n; i++) {
 		id c = at(arr, i);
-		if (!is_visible(c) || !getb(c, "accessibilityViewIsModal")) continue;
+		if (!g_modal_views && kind(c, "UIView")) continue;  // find_modal has asked it
+		if (!getb(c, "accessibilityViewIsModal") || !is_visible(c)) continue;
 		Rect f = frame_of(c);
 		if (f.w > 0 && f.h > 0) start = i;
 	}
@@ -383,7 +409,7 @@ static void walk(id o, int depth, double eff_alpha, Rect clip, bool has_zpos, Re
 	}
 	if (getb(o, "isAccessibilityElement")) {
 		Rect f = frame_of(o);
-		if (f.w > 0 && f.h > 0)
+		if (f.w > 0 && f.h > 0 && in_area(f))
 			g_elems[g_nelems++] = (Elem){ o, f, next_zpos, false };
 		return;
 	}
@@ -426,6 +452,41 @@ static void walk_above(id modal, id win, Rect wf) {
 		for (i++; i < m; i++) walk(at(subs, i), 1, 1.0, wf, false, wf);
 		v = sup;
 	}
+}
+
+// The elements of a window, into g_elems. Returns the modal view they are in, if there is one.
+static id read_window(id win) {
+	g_nelems = 0;
+	g_noccs = 0;
+	g_prune_occluded = !g_is_springboard && !g_no_occlusion;
+	Rect wf = frame_of(win);
+	if (wf.w <= 0 || wf.h <= 0) wf = (Rect){0, 0, 10000, 10000};
+	g_win_ox = wf.x;
+	g_win_oy = wf.y;
+	g_modal_views = false;
+	id modal = find_modal(win, 0);
+	walk(modal ? modal : win, 0, 1.0, wf, false, wf);
+	if (modal) walk_above(modal, win, wf);
+	return modal;
+}
+
+// With an app in front the CLI lists only what SpringBoard draws over it: alerts, the Cover Sheet, the status bar. The
+// home screen and the rest count only while the App Switcher is open, which its window tells by the apps' cards in it.
+static bool over_app(id win) {
+	const char *cls = object_getClassName(win);
+	return getd(win, "windowLevel") > 1000 || strstr(cls, "StatusBar") || strstr(cls, "CoverSheet");
+}
+static bool switcher_open(id wins) {
+	for (unsigned long i = 0, n = count(wins); i < n; i++) {
+		id win = at(wins, i);
+		if (strcmp(object_getClassName(win), "SBMainSwitcherWindow") || getb(win, "isHidden")) continue;
+		read_window(win);
+		for (int e = 0; e < g_nelems; e++) {
+			const char *ident = utf8(get(g_elems[e].obj, "accessibilityIdentifier"));
+			if (ident && !strncmp(ident, "card:", 5)) return true;
+		}
+	}
+	return false;
 }
 
 static char dir[1024];
@@ -491,14 +552,14 @@ static bool pick_front_app(id app, const char **bundle_out, long *pid_out) {
 // for the states of all the phone's UIKit processes: one or two requests for each took 100-300 ms with 50 of them.
 static bool find_hosted_modal(long host_pid, long *out_pid, char *out_scene, size_t scenesz) {
 	if (host_pid <= 0) return false;
-	Class idc = objc_getClass("RBSProcessIdentifier"), pc = objc_getClass("RBSProcessPredicate"), sc = objc_getClass("RBSProcessState");
+	Class idc = CLS_("RBSProcessIdentifier"), pc = CLS_("RBSProcessPredicate"), sc = CLS_("RBSProcessState");
 	if (!responds((id)idc, "identifierWithPid:") || !responds((id)pc, "predicateMatchingIdentifiers:")
 	    || !responds((id)sc, "statesForPredicate:withDescriptor:error:"))
 		return false;
 	DIR *d = opendir(dir);
 	if (!d) return false;
 	long self_pid = (long)getpid();
-	id ids = SEND(id, (id)objc_getClass("NSMutableArray"), "array")((id)objc_getClass("NSMutableArray"), SEL_("array"));
+	id ids = SEND(id, (id)CLS_("NSMutableArray"), "array")((id)CLS_("NSMutableArray"), SEL_("array"));
 	struct dirent *ent;
 	while ((ent = readdir(d)) != NULL) {
 		if (strncmp(ent->d_name, "hooked-", 7) != 0) continue;
@@ -563,11 +624,12 @@ static bool is_ui_locked(void) {
 }
 
 // Writes front.json, before SpringBoard reads its own windows: the CLI asks the app it names while they are read.
-static void write_front(void) {
+// Returns whether an app is in front.
+static bool write_front(void) {
 	bool locked = is_ui_locked();
-	id ctl = SEND(id, (id)objc_getClass("SBApplicationController"), "sharedInstanceIfExists")(
-		(id)objc_getClass("SBApplicationController"), SEL_("sharedInstanceIfExists"));
-	id sb = SEND(id, (id)objc_getClass("UIApplication"), "sharedApplication")((id)objc_getClass("UIApplication"), SEL_("sharedApplication"));
+	id ctl = SEND(id, (id)CLS_("SBApplicationController"), "sharedInstanceIfExists")(
+		(id)CLS_("SBApplicationController"), SEL_("sharedInstanceIfExists"));
+	id sb = SEND(id, (id)CLS_("UIApplication"), "sharedApplication")((id)CLS_("UIApplication"), SEL_("sharedApplication"));
 	id front = get(sb, "_accessibilityFrontMostApplication");
 	id apps = get(ctl, "runningApplications");
 	const char *bundle = NULL;
@@ -595,6 +657,7 @@ static void write_front(void) {
 	puts_("}\n");
 	write_file("front.json", buf, len);
 	len = 0;
+	return pid > 0 && bundle;
 }
 
 // SpringBoard: requests agent-sim leaves in cmd.txt before the signal; the answer goes to answer.txt.
@@ -732,6 +795,7 @@ static void dump_web(void) {
 		g_noccs = 0;
 		g_prune_occluded = false;
 		Rect inf = (Rect){0, 0, 100000, 100000};
+		g_area = screen_area();
 		walk(get(page, "accessibilityRootObjectWrapper"), 0, 1.0, inf, false, inf);
 		for (int k = 0; k < MAXPAGES; k++)
 			if (!g_warm[k]) { g_warm[k] = page; break; }
@@ -761,6 +825,7 @@ static void dump_web_now(void *ctx) {
 		g_noccs = 0;
 		g_prune_occluded = false;
 		Rect inf = (Rect){0, 0, 100000, 100000};
+		g_area = screen_area();
 		walk(root, 0, 1.0, inf, false, inf);
 		for (int e = 0; e < g_nelems; e++)
 			emit(g_elems[e].obj, g_elems[e].frame);
@@ -934,7 +999,7 @@ static void dump(void *ctx) {
 	double t0 = ms_now(), waited = g_sent > 0 ? unix_ms() - g_sent : -1;
 	g_sent = 0;
 	g_visits = 0;
-	if (sb) write_front();
+	bool behind_app = sb && write_front();
 	id app = SEND(id, (id)objc_getClass("UIApplication"), "sharedApplication")((id)objc_getClass("UIApplication"), SEL_("sharedApplication"));
 	char head[256];
 	snprintf(head, sizeof head, "{\"pid\":%d,\"process\":\"%s\",\"windows\":[", getpid(), getprogname());
@@ -945,26 +1010,20 @@ static void dump(void *ctx) {
 	g_is_springboard = sb;
 	g_nwebviews = 0;
 	g_nhosted = 0;
+	g_area = screen_area();
+	bool app_only = behind_app && !switcher_open(wins);
 	for (unsigned long i = 0, n = count(wins); i < n; i++) {
 		id win = at(wins, i);
 		if (getb(win, "isHidden") || getd(win, "alpha") < 0.01) continue;
 		double level = getd(win, "windowLevel");
 		const char *wo = window_orientation(win);
 		if (wo && (!orient || (level >= 0 && level < 1000))) orient = wo;
+		if (app_only && !over_app(win)) continue;
 		if (w++) puts_(",");
 		puts_("{\"class\":"); putstr(object_getClassName(win));
 		putf(",\"level\":%.0f,\"elements\":[", level, 0, 0, 0);
 		emitted = 0;
-		g_nelems = 0;
-		g_noccs = 0;
-		g_prune_occluded = !sb && !g_no_occlusion;
-		Rect wf = frame_of(win);
-		if (wf.w <= 0 || wf.h <= 0) wf = (Rect){0, 0, 10000, 10000};
-		g_win_ox = wf.x;
-		g_win_oy = wf.y;
-		id modal = find_modal(win, 0);
-		walk(modal ? modal : win, 0, 1.0, wf, false, wf);
-		if (modal) walk_above(modal, win, wf);
+		id modal = read_window(win);
 		for (int e = 0; e < g_nelems; e++) {
 			if (g_elems[e].occluded) continue;
 			emit(g_elems[e].obj, g_elems[e].frame);
