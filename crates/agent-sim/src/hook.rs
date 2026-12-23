@@ -103,6 +103,37 @@ impl Answers {
         }
     }
 
+    /// Waits until the main thread of `pid` has done nothing for `quiet`, but no longer than `timeout`. False when it
+    /// does not say what it does.
+    pub fn rests(&self, pid: u32, quiet: Duration, timeout: Duration) -> bool {
+        let end = Instant::now() + timeout;
+        loop {
+            let Some(n) = self.count(pid) else {
+                return false;
+            };
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            let idle = n % 2 == 0;
+            let did = self.changed(&[(pid, n)], if idle { quiet.min(left) } else { left });
+            if idle && !did && self.count(pid) == Some(n) {
+                return true;
+            }
+        }
+    }
+
+    /// The app in front, or what draws over it for another process (a picker), as SpringBoard last told it.
+    pub fn front(&self) -> Result<Option<u32>> {
+        let front: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(self.dir.join("front.json"))?)?;
+        if front["locked"].as_bool().unwrap_or(false) {
+            return Ok(None);
+        }
+        let pid = |k: &str| front[k].as_u64().filter(|p| *p > 0);
+        Ok(pid("hosted_pid").or_else(|| pid("pid")).map(|p| p as u32))
+    }
+
     /// Has the phone's processes wake those who wait for `PASSES`, for a while.
     fn watch(&self) {
         let until = SystemTime::now()
@@ -345,6 +376,58 @@ mod tests {
         let until = std::fs::read(a.dir().join("bell")).unwrap()[8..16].to_vec();
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
         assert!(u64::from_le_bytes(until.try_into().unwrap()) > now.as_millis() as u64);
+        let _ = std::fs::remove_dir_all(a.dir());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_rests_once_it_is_done() {
+        let a = answers("rests");
+        let count = MAINS + 7 * 8 + 4;
+        // on a busy machine the thread below can be late by more than a moment
+        let (quiet, long) = (Duration::from_millis(400), Duration::from_secs(20));
+        assert!(!a.rests(7, quiet, long)); // an older hook
+        put(&a, count - 4, 7);
+        put(&a, count, 2);
+        let start = Instant::now();
+        assert!(a.rests(7, quiet, long));
+        assert!(start.elapsed() >= quiet && start.elapsed() < long / 2);
+        // it is still at work, is done, and soon does something more
+        put(&a, count, 3);
+        let start = Instant::now();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for (n, ms) in [(4, 100), (5, 30), (6, 30)] {
+                    std::thread::sleep(Duration::from_millis(ms));
+                    put(&a, count, n);
+                    put(&a, PASSES, n);
+                }
+            });
+            assert!(a.rests(7, quiet, long));
+            assert_eq!(a.count(7), Some(6));
+            assert!(start.elapsed() >= Duration::from_millis(160) + quiet);
+        });
+        // one that never rests is waited for until the time is over
+        put(&a, count, 7);
+        let start = Instant::now();
+        assert!(a.rests(7, quiet, Duration::from_millis(100)));
+        assert!(start.elapsed() >= Duration::from_millis(100));
+        let _ = std::fs::remove_dir_all(a.dir());
+    }
+
+    #[test]
+    fn the_app_in_front_is_read_from_springboards_answer() {
+        let a = answers("front");
+        assert!(a.front().is_err()); // not asked yet
+        for (says, pid) in [
+            (r#"{"pid": 12, "hosted_pid": 0, "locked": false}"#, Some(12)),
+            (r#"{"pid": 12, "hosted_pid": 34}"#, Some(34)),
+            (r#"{"pid": 12, "locked": true}"#, None),
+            (r#"{"pid": 0}"#, None),
+        ] {
+            std::fs::write(a.dir().join("front.json"), says).unwrap();
+            assert_eq!(a.front().unwrap(), pid, "{says}");
+        }
         let _ = std::fs::remove_dir_all(a.dir());
     }
 }

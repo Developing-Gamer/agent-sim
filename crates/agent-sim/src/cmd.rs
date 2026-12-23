@@ -776,8 +776,17 @@ pub fn type_text(dev: &Device, text: &str, keys: bool) -> Result<String> {
     last::before_typing(dev);
     let action = last::begin(dev);
     let typed = type_into_focus(dev, text, keys)?;
-    action.done(Kind::Typing);
+    action.done(typing(text));
     Ok(typed)
+}
+
+/// Text stays in its field; a Return can lead to another page.
+fn typing(text: &str) -> Kind {
+    if text.contains('\n') {
+        Kind::Typing
+    } else {
+        Kind::Text
+    }
 }
 
 fn type_into_focus(dev: &Device, text: &str, keys: bool) -> Result<String> {
@@ -822,6 +831,9 @@ fn insert_text(dev: &Device, text: &str) -> Result<bool> {
 /// for the focus to arrive. `replace` replaces what the field holds. A web page's field, or one the app does not
 /// answer for, is tapped and typed into as before.
 pub fn fill(dev: &Device, target: &[String], text: &str, replace: bool) -> Result<String> {
+    if let [_] = target {
+        last::before_field(dev);
+    }
     let (x, y, what, role, _) = match target {
         [t] if !t.starts_with('@') => field_named(dev, t)?,
         _ => point_role(dev, target)?,
@@ -846,7 +858,7 @@ pub(crate) fn fill_at(
         &format!("fill\n{ax:.1} {ay:.1} {}\n{text}", u8::from(replace)),
     )?;
     if let Some(a) = answer.as_deref().and_then(|a| a.strip_prefix("ok ")) {
-        action.done(Kind::Typing);
+        action.done(typing(text));
         let class = a.split_whitespace().next().unwrap_or("field");
         return Ok(format!("typed {} into {what} ({class})", characters(text)));
     }
@@ -893,7 +905,7 @@ pub(crate) fn fill_at(
         }
         _ => type_into_focus(dev, text, false)?,
     };
-    action.done(Kind::Typing);
+    action.done(typing(text));
     Ok(format!("tapped {what}, {typed}"))
 }
 
@@ -907,7 +919,6 @@ fn last_alone(text: &str) -> (&str, &str) {
 /// The text field `text` names, as point_role answers; any element it names when no field does (a container the app
 /// fills from, a web field read without its role). The screen may still be changing: look again for a moment.
 fn field_named(dev: &Device, text: &str) -> Result<(f64, f64, String, String, Option<String>)> {
-    last::settle(dev);
     let end = Instant::now() + Duration::from_secs(3);
     let mut watch = ax::Watch::new(dev)?;
     loop {
@@ -931,24 +942,9 @@ fn ask_front_app(dev: &Device, req: &str) -> Result<Option<String>> {
     springboard(dev, "front")?;
     let answers = Answers::open(dev)?;
     let dir = answers.dir();
-    let front: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(dir.join("front.json"))?)?;
-    if front
-        .get("locked")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
-        return Ok(None);
-    }
-    let Some(pid) = front
-        .get("hosted_pid")
-        .and_then(|p| p.as_u64())
-        .filter(|p| *p > 0)
-        .or_else(|| front.get("pid").and_then(|p| p.as_u64()).filter(|p| *p > 0))
-    else {
+    let Some(pid) = answers.front()? else {
         return Ok(None);
     };
-    let pid = pid as u32;
     let Some(&linux) = phone::processes(dev, |inner, _| inner == pid)?.first() else {
         return Ok(None);
     };
