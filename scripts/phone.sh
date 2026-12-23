@@ -177,9 +177,20 @@ DEFAULT_EXTRA_JOBS=$(echo $DEFAULT_EXTRA_JOBS)
 # the accessibility reader in every process (inert until UIKit is loaded and `agent-sim snapshot` asks), and in
 # SpringBoard also the one that dismisses a permission prompt whose app has quit (docs/KNOWN_ISSUES.md).
 HOOKS=$(cd "$(dirname "${BASH_SOURCE[0]}")/../hooks/prebuilt" 2>/dev/null && pwd || true)
+# The file that names them is shared by all phones, and every program of every phone reads it as it starts. So it is made
+# aside, by one phone.sh at a time, and renamed into place: a program that started while it was written where it lies (an
+# app on one phone, as another phone booted or got an app) came up without the hooks, and `snapshot` could not read it.
 ensure_penv() {
+	local new=$PENV.new
 	mkdir -p "$(dirname "$PENV")"
-	touch "$PENV"
+	{
+		flock 9
+		cp "$PENV" "$new" 2>/dev/null || : >"$new"
+		PENV=$new write_penv
+		mv -f "$new" "$PENV"
+	} 9>>"$PENV.lock"
+}
+write_penv() {
 	grep -qs '^com.apple.WebKit.WebContent .*GIGACAGE_ENABLED=0' "$PENV" ||
 		echo "com.apple.WebKit.WebContent GIGACAGE_ENABLED=0" >>"$PENV"
 	local keep base h log=""
