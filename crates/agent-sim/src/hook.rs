@@ -230,13 +230,19 @@ impl Answers {
 
     /// The app in front, or what draws over it for another process (a picker), as SpringBoard last told it.
     pub fn front(&self) -> Result<Option<u32>> {
+        let (app, over) = self.front_and_over()?;
+        Ok(over.or(app))
+    }
+
+    /// Both of them.
+    pub fn front_and_over(&self) -> Result<(Option<u32>, Option<u32>)> {
         let front: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(self.dir.join("front.json"))?)?;
         if front["locked"].as_bool().unwrap_or(false) {
-            return Ok(None);
+            return Ok((None, None));
         }
-        let pid = |k: &str| front[k].as_u64().filter(|p| *p > 0);
-        Ok(pid("hosted_pid").or_else(|| pid("pid")).map(|p| p as u32))
+        let pid = |k: &str| front[k].as_u64().filter(|p| *p > 0).map(|p| p as u32);
+        Ok((pid("pid"), pid("hosted_pid")))
     }
 
     /// Has the phone's processes wake those who wait for `PASSES`, for a while.
@@ -695,6 +701,9 @@ mod tests {
             std::fs::write(a.dir().join("front.json"), says).unwrap();
             assert_eq!(a.front().unwrap(), pid, "{says}");
         }
+        let picker = r#"{"pid": 12, "hosted_pid": 34}"#;
+        std::fs::write(a.dir().join("front.json"), picker).unwrap();
+        assert_eq!(a.front_and_over().unwrap(), (Some(12), Some(34)));
         let _ = std::fs::remove_dir_all(a.dir());
     }
 }

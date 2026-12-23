@@ -61,7 +61,7 @@ Status: **same** as on a Mac, **close** (works, with a noted difference), **gap*
 | Rotation | yes | `agent-sim rotate left\|right`, `agent-sim orientation NAME`; screenshots come out upright | same |
 | Hardware keyboard typing | yes | `agent-sim type --keys` | same |
 | Typing text into any field | yes | `agent-sim type` inserts as the software keyboard does (key events lost characters in web fields) | close |
-| Software keyboard on screen | toggled with Cmd-K | hidden (a hardware keyboard is attached, as on a Mac by default) | gap |
+| Software keyboard on screen | toggled with Cmd-K | comes up when a field gets the cursor, as on an iPhone; no switch to keep it away | close |
 | Location (`simctl location`) | yes | yes; apps get prompts and positions | same |
 | Photos (`simctl addmedia`) | yes | yes | same |
 | Documents in the Files app | drag a file onto the window | `agent-sim files push`, `files ls`, `files rm` (On My iPhone) | same |
@@ -105,6 +105,6 @@ Status: **same** as on a Mac, **close** (works, with a noted difference), **gap*
 
 ## Next, in order
 
-1. The software keyboard (show it as Cmd-K does on a Mac), and status bar signal bars.
+1. A switch for the software keyboard (as Cmd-K is on a Mac), and status bar signal bars.
 2. A debugger story (lldb, Web Inspector).
 3. Siri and Maps tiles (x86Sim's `fetch-macos-host.sh` provides the map data from a Mac).

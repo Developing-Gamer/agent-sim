@@ -50,6 +50,11 @@ impl Element {
     pub fn tap_point(&self) -> (f64, f64) {
         self.point.map_or_else(|| self.center(), |[x, y]| (x, y))
     }
+
+    /// Whether it is a web page's, which WebKit draws in a process of its own.
+    pub fn is_web(&self) -> bool {
+        self.owner == WEB_CONTENT_OWNER
+    }
 }
 
 /// Where a tap toggles a row that holds a switch: the one switch inside its frame (not the element itself), else
@@ -582,12 +587,15 @@ fn runs(pid: u32, exe: &str) -> bool {
     })
 }
 
+/// The owner of a web page's elements.
+const WEB_CONTENT_OWNER: &str = "WebContent";
+
 /// The windows of an app and whose they are, in reading order: the web pages it shows, then its own, topmost first.
 fn windows_of(app: &RawDump) -> Vec<(&str, &RawWindow)> {
     let page = |w: &RawWindow| w.class == WEB_PAGE;
     let owner = |w| {
         if page(w) {
-            "WebContent"
+            WEB_CONTENT_OWNER
         } else {
             app.process.as_str()
         }
@@ -672,10 +680,10 @@ fn zoom(seen: Option<[f64; 4]>, screen: phone::Screen) -> Option<(f64, f64)> {
     Some((kx, ky))
 }
 
-/// A screen point (as `snapshot` gives it) in the front app's own points, which its hook hit-tests in: an app built
-/// for an older iOS lays out on an older phone's screen that the phone zooms up (see `zoom`). Read from the front app
-/// and its dump the last snapshot left; the point unchanged when there are none.
-pub fn to_app_points(dev: &Device, x: f64, y: f64) -> (f64, f64) {
+/// How large the front app's own points, which its hook hit-tests in, are on the screen: an app built for an older iOS
+/// lays out on an older phone's screen that the phone zooms up (see `zoom`). Read from the front app and its dump the
+/// last snapshot left; as large as the screen's (as `snapshot` gives them) when there are none.
+pub fn app_points(dev: &Device) -> (f64, f64) {
     let dir = phone::data_dir(dev).join("tmp/agent-sim");
     let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
     let k = (|| {
@@ -683,10 +691,7 @@ pub fn to_app_points(dev: &Device, x: f64, y: f64) -> (f64, f64) {
         let app: RawDump = serde_json::from_str(&read(&format!("ax-{}.json", front.pid))?).ok()?;
         zoom(app.screen, phone::Screen::of(dev).ok()?)
     })();
-    match k {
-        Some((kx, ky)) => (x / kx, y / ky),
-        None => (x, y),
-    }
+    k.unwrap_or((1.0, 1.0))
 }
 
 fn zoom_windows(windows: &mut [RawWindow], k: Option<(f64, f64)>) {

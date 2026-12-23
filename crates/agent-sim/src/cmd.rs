@@ -476,10 +476,11 @@ pub(crate) fn input_orientation(dev: &Device) -> String {
 }
 
 /// Where a tap target is: `@e3`, `x y` in screen points, or text an element's label, value or id contains.
-/// Returns `(x, y, description, role, optional snapshot orientation)`.
+/// Returns `(x, y, description, role, optional snapshot orientation)`. `typing` says that it is to get text.
 fn point_role(
     dev: &Device,
     target: &[String],
+    typing: bool,
 ) -> Result<(f64, f64, String, String, Option<String>)> {
     let point = matches!(target, [x, y] if x.parse::<f64>().is_ok() && y.parse::<f64>().is_ok());
     if !point {
@@ -495,34 +496,137 @@ fn point_role(
             Ok((at.0, at.1, what, String::new(), Some(orient)))
         }
         [r] if r.starts_with('@') => {
-            let (e, orient) = ax::resolve_with_orientation(dev, r)?;
-            let (x, y) = e.tap_point();
-            Ok((x, y, describe(&e), e.role.clone(), orient))
+            uncovered(dev, typing, || ax::resolve_with_orientation(dev, r))
         }
         [] => bail!("tap what? an element (@e3), a point (x y) or text"),
         words => {
             let text = words.join(" ");
-            look_for(dev, &text, |s, _| ax::find(s, &text))
+            let find = || look_for(dev, &text, |s, _| ax::find(s, &text));
+            uncovered(dev, typing, find)
         }
     }
 }
 
-/// Where the element is that `find` takes from the screen, as point_role answers. The screen may still be changing (an
-/// app opening, a page sliding in): it is looked at again for 3 s from the first look on, which an app that is at work
-/// on something long answers when that is done. `find` is told which look is the last.
+/// How long something that lies over an element is given to go away.
+const COVERED: Duration = Duration::from_millis(2500);
+
+/// Where a touch gets to the element that `find` looks for, as point_role answers. A page goes on behind the bars of its
+/// app and behind the keyboard, and what lies there is on the screen like the rest of it, but a touch there is the bar's
+/// or the keyboard's. So the element is touched where it is free or scrolled out from there. The bar of the page before
+/// goes by itself: it stays for up to a second after the next page has come.
+fn uncovered(
+    dev: &Device,
+    typing: bool,
+    find: impl Fn() -> Result<(ax::Element, Option<String>)>,
+) -> Result<(f64, f64, String, String, Option<String>)> {
+    let mut end = None;
+    loop {
+        let (e, orient) = find()?;
+        let end = *end.get_or_insert_with(|| Instant::now() + COVERED);
+        let over = match reach(dev, &e, typing)? {
+            Reach::At(x, y) => return Ok((x, y, describe(&e), e.role, orient)),
+            Reach::Moved if Instant::now() < end => continue,
+            Reach::Moved => "something",
+            Reach::Behind(over) => over,
+        };
+        if Instant::now() >= end {
+            let (what, (x, y)) = (describe(&e), e.tap_point());
+            let not = if typing { "typed" } else { "tapped" };
+            let why = format!(
+                "{what} is behind {over}, which would get the touch: nothing was {not}. Scroll it out from there (or tap {x:.0} {y:.0} to touch what is over it)"
+            );
+            return Err(ax::NotThere(why).into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// What a touch in an element's place does.
+#[derive(Debug, PartialEq)]
+enum Reach {
+    /// Gets to it here.
+    At(f64, f64),
+    /// Does not, so what the element is in was scrolled: it is elsewhere by now.
+    Moved,
+    /// Goes to this, which lies over it.
+    Behind(&'static str),
+}
+
+/// Asks the app in front whether a touch gets to the element, which is the app's or a web page's in it, and where
+/// (hooks/ax.c: reach). `typing`: text gets into a field that is behind the keyboard, unless it is a web page's, which is
+/// tapped for that.
+fn reach(dev: &Device, e: &ax::Element, typing: bool) -> Result<Reach> {
+    let (x, y) = e.tap_point();
+    let at = Reach::At(x, y);
+    // (nothing lies over the keyboard, nor over what SpringBoard draws)
+    if e.role == "key" || e.owner == "SpringBoard" {
+        return Ok(at);
+    }
+    let answers = Answers::open(dev)?;
+    // what draws over the app for another process does so in points of its own
+    let Ok((Some(pid), None)) = answers.front_and_over() else {
+        return Ok(at);
+    };
+    let its = |inner, exe: &str| inner == pid && (e.is_web() || exe == e.owner);
+    let Some(&(linux, _)) = phone::process_ids(dev, its)?.first() else {
+        return Ok(at);
+    };
+    let app = App {
+        answers,
+        pid,
+        linux,
+    };
+    let (kx, ky) = ax::app_points(dev);
+    let [left, top, width, height] = e.frame;
+    let said = app.ask(&format!(
+        "reach\n{:.1} {:.1} {:.1} {:.1} {:.1} {:.1} {} {}",
+        x / kx,
+        y / ky,
+        left / kx,
+        top / ky,
+        width / kx,
+        height / ky,
+        u8::from(e.is_web()),
+        u8::from(e.is_web() || !typing),
+    ))?;
+    // (an older hook answers something else, a busy app nothing)
+    Ok(said
+        .and_then(|s| reached(&s, (kx, ky), (x, y)))
+        .unwrap_or(at))
+}
+
+/// The hook's answer: "ok 201.0 640.5", "moved", "bar" or "keyboard". A point is in the app's points, which are `k` of the
+/// screen's; the one asked about, `at`, comes back as it was.
+fn reached(said: &str, k: (f64, f64), at: (f64, f64)) -> Option<Reach> {
+    match said {
+        "moved" => Some(Reach::Moved),
+        "bar" => Some(Reach::Behind("a bar of the app")),
+        "keyboard" => Some(Reach::Behind("the keyboard")),
+        _ => {
+            let (x, y) = said.strip_prefix("ok ")?.split_once(' ')?;
+            let there = (x.parse::<f64>().ok()? * k.0, y.parse::<f64>().ok()? * k.1);
+            let same = (there.0 - at.0).abs() < 0.2 && (there.1 - at.1).abs() < 0.2;
+            let (x, y) = if same { at } else { there };
+            Some(Reach::At(x, y))
+        }
+    }
+}
+
+/// The element that `find` takes from the screen, and how the screen is turned. It may still be changing (an app opening, a
+/// page sliding in): it is looked at again for 3 s from the first look on, which an app that is at work on something long
+/// answers when that is done. `find` is told which look is the last.
 fn look_for(
     dev: &Device,
     text: &str,
     find: impl Fn(&ax::Snapshot, bool) -> Option<&ax::Element>,
-) -> Result<(f64, f64, String, String, Option<String>)> {
+) -> Result<(ax::Element, Option<String>)> {
     let mut watch = ax::Watch::new(dev)?;
     let mut s = watch.look()?;
     let end = Instant::now() + Duration::from_secs(3);
     loop {
         let left = end.saturating_duration_since(Instant::now());
         if let Some(e) = find(&s, left.is_zero()) {
-            let (x, y) = e.tap_point();
-            return Ok((x, y, describe(e), e.role.clone(), s.orientation));
+            return Ok((e.clone(), s.orientation));
         }
         if left.is_zero() {
             return Err(nothing_matches(text));
@@ -548,7 +652,7 @@ fn hid(dev: &Device) -> Hid {
 }
 
 pub fn tap(dev: &Device, target: &[String], hold_ms: u64) -> Result<String> {
-    let (x, y, what, role, orient) = point_role(dev, target)?;
+    let (x, y, what, role, orient) = point_role(dev, target, false)?;
     tap_at(dev, (x, y), &role, orient, hold_ms)?;
     Ok(format!("tapped {what}"))
 }
@@ -903,8 +1007,8 @@ pub fn fill(dev: &Device, target: &[String], text: &str, replace: bool) -> Resul
         last::before_field(dev);
     }
     let (x, y, what, role, _) = match target {
-        [t] if !t.starts_with('@') => field_named(dev, t)?,
-        _ => point_role(dev, target)?,
+        [t] if !t.starts_with('@') => uncovered(dev, true, || field_named(dev, t))?,
+        _ => point_role(dev, target, true)?,
     };
     fill_at(dev, (x, y), &what, &role, text, replace)
 }
@@ -930,12 +1034,14 @@ pub(crate) fn fill_at(
     replace: bool,
 ) -> Result<String> {
     // the app hit-tests in its own points (a zoomed app's differ from the screen's); the tap below uses the screen's
-    let (ax, ay) = crate::ax::to_app_points(dev, x, y);
+    let (kx, ky) = ax::app_points(dev);
     let action = last::begin(dev);
     let app = App::in_front(dev)?;
     let ask = |req: String| app.as_ref().map_or(Ok(None), |app| app.ask(&req));
     let answer = ask(format!(
-        "fill\n{ax:.1} {ay:.1} {} 1\n{text}",
+        "fill\n{:.1} {:.1} {} 1\n{text}",
+        x / kx,
+        y / ky,
         u8::from(replace)
     ))?;
     if let Some(a) = answer.as_deref().and_then(|a| a.strip_prefix("ok ")) {
@@ -1029,10 +1135,10 @@ fn last_alone(text: &str) -> (&str, &str) {
     text.split_at(last.map_or(0, |(at, _)| at))
 }
 
-/// The text field `text` names, as point_role answers. What else it names while the screen still changes (the heading
-/// of the page before) is not what is meant. Any element it names when no field comes: a container the app fills from,
+/// The text field `text` names, as look_for answers. What else it names while the screen still changes (the heading of
+/// the page before) is not what is meant. Any element it names when no field comes: a container the app fills from,
 /// a web field read without its role.
-fn field_named(dev: &Device, text: &str) -> Result<(f64, f64, String, String, Option<String>)> {
+fn field_named(dev: &Device, text: &str) -> Result<(ax::Element, Option<String>)> {
     look_for(dev, text, |s, last| {
         let any = || last.then(|| ax::find(s, text)).flatten();
         ax::find_field(s, text).or_else(any)
@@ -2442,10 +2548,10 @@ pub fn record(dev: &Device, out: &Path, secs: f64, fps: u32) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        TestRun, TypeStep, drag_progress, filled, is_unknown_command, last_alone, launch_request,
-        on_screen, parse_lat_lon, rotate, scroll_segment, shows_something, test_args, type_steps,
-        upright_bounds, upright_to_panel, validate_key_text, validate_pinch, validate_privacy,
-        validate_push_payload,
+        Reach, TestRun, TypeStep, drag_progress, filled, is_unknown_command, last_alone,
+        launch_request, on_screen, parse_lat_lon, reached, rotate, scroll_segment, shows_something,
+        test_args, type_steps, upright_bounds, upright_to_panel, validate_key_text, validate_pinch,
+        validate_privacy, validate_push_payload,
     };
     use super::{key_usage_named, parse_region, shrink, target_words};
     use crate::ax;
@@ -2467,6 +2573,32 @@ mod tests {
         assert_eq!(target_words("201 320"), vec!["201", "320"]);
         assert_eq!(target_words("@e3"), vec!["@e3"]);
         assert_eq!(target_words("Sign in"), vec!["Sign in"]);
+    }
+
+    #[test]
+    fn an_element_is_touched_where_its_app_says_a_touch_gets_to_it() {
+        let (at, as_is) = ((201.0, 822.25), (1.0, 1.0));
+        let there = |said, k| reached(said, k, at);
+        assert_eq!(
+            there("ok 201.0 822.3", as_is),
+            Some(Reach::At(201.0, 822.25))
+        );
+        assert_eq!(
+            there("ok 201.0 790.0", as_is),
+            Some(Reach::At(201.0, 790.0))
+        );
+        // an app that the phone zooms up
+        assert_eq!(
+            there("ok 100.0 200.0", (2.0, 1.5)),
+            Some(Reach::At(200.0, 300.0))
+        );
+        assert_eq!(there("moved", as_is), Some(Reach::Moved));
+        assert_eq!(
+            there("keyboard", as_is),
+            Some(Reach::Behind("the keyboard"))
+        );
+        // an older hook
+        assert_eq!(there("unknown", as_is), None);
     }
 
     #[test]
