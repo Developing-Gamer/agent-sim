@@ -23,6 +23,9 @@ pub fn down(name: &str) -> Result<()> {
     phone::script("phone.sh", &["stop", name], &[])
 }
 
+/// What `status` says of a phone nobody uses (`agent-sim watch`).
+const PAUSED: &str = "running (paused while nobody uses it; the next command wakes it)";
+
 pub fn status() -> Result<()> {
     let var = crate::device::data_dir()?.join("var");
     let mut found = false;
@@ -34,7 +37,8 @@ pub fn status() -> Result<()> {
         let Some(name) = n.strip_prefix("device-a64-") else {
             continue;
         };
-        let Ok(dev) = Device::find(name) else {
+        // looked at only: a paused phone stays paused
+        let Ok(dev) = Device::peek(name) else {
             continue;
         };
         found = true;
@@ -45,7 +49,11 @@ pub fn status() -> Result<()> {
         let state = match phone::health(&dev) {
             // a phone kept by `agent-sim snapshot-phone save`, never booted itself
             phone::Health::Stopped if name.starts_with("snap-") => "saved (snapshot-phone)",
+            // it would not answer: its processes are stopped
+            phone::Health::Running if dev.paused() => PAUSED,
             phone::Health::Running => match phone::springboard_answers(&dev) {
+                // (paused while it was asked)
+                Some(false) if dev.paused() => PAUSED,
                 Some(false) => "hung (SpringBoard does not answer; `agent-sim up` restarts it)",
                 _ if dev.healing_marker().exists() => {
                     "recovering (its touch input stopped; the watchdog is bringing it back)"
@@ -188,6 +196,7 @@ pub struct Image {
 pub fn screenshot_image(dev: &Device, shot: Shot) -> Result<Image> {
     last::settle(dev);
     let mut ring = Ring::new(&dev.ring_path()?);
+    dev.catch_up();
     let frame = ring
         .latest()
         .context("no frame yet: is the phone running?")?;

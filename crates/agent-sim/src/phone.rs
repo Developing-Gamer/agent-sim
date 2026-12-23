@@ -301,14 +301,18 @@ pub fn springboard_answers(dev: &Device) -> Option<bool> {
     Some(false)
 }
 
-/// The phone's touch and key input, which waits for phone.sh's watchdog when backboardd has stopped serving it.
+/// The phone's touch and key input, which waits for the watchdog when backboardd has stopped serving it.
 pub fn hid(dev: &Device) -> crate::input::Hid {
-    let unit = format!("agent-sim-watch-{}", short_name(dev));
+    let unit = format!("agent-sim-watch-{}", dev.name());
     crate::input::Hid::new(dev.hid_socket()).with_watchdog(dev.healing_marker(), move || {
+        // (with AGENT_SIM_WATCH=0 the unit only pauses the phone and brings nothing back)
         Command::new("systemctl")
-            .args(["--user", "is-active", "--quiet", &unit])
-            .status()
-            .is_ok_and(|s| s.success())
+            .args(["--user", "show", "-p", "ActiveState,Environment", &unit])
+            .output()
+            .is_ok_and(|o| {
+                let s = String::from_utf8_lossy(&o.stdout);
+                s.contains("ActiveState=active") && !s.contains("AGENT_SIM_WATCH=0")
+            })
     })
 }
 
@@ -466,7 +470,7 @@ pub fn after_tests(dev: &Device) {
 fn quietly(action: &str, dev: &Device) {
     if let Ok(dir) = scripts() {
         let _ = Command::new(dir.join("phone.sh"))
-            .args([action, &short_name(dev)])
+            .args([action, &dev.name()])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -509,18 +513,12 @@ pub enum Health {
     Crashed,
 }
 
-/// The device's short name (`p` for `device-a64-p`), as phone.sh and x86Sim's prefix name it.
-fn short_name(dev: &Device) -> String {
-    let n = dev.dir.file_name().unwrap_or_default().to_string_lossy();
-    n.strip_prefix("device-a64-").unwrap_or(&n).to_string()
-}
-
 /// Whether the device's Darling server runs (`darlingserver <prefix> ...`).
 pub fn server_running(dev: &Device) -> bool {
     let Ok(cache) = crate::device::cache_dir() else {
         return false;
     };
-    let prefix = cache.join(format!("a64prefix-{}", short_name(dev)));
+    let prefix = cache.join(format!("a64prefix-{}", dev.name()));
     candidates(dev).unwrap_or_default().into_iter().any(|pid| {
         let Ok(cmd) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
             return false;
@@ -536,7 +534,7 @@ pub fn server_running(dev: &Device) -> bool {
 pub fn unit_runs(dev: &Device) -> bool {
     Command::new("systemctl")
         .args(["--user", "is-active", "--quiet"])
-        .arg(format!("agent-sim-phone-{}", short_name(dev)))
+        .arg(format!("agent-sim-phone-{}", dev.name()))
         .status()
         .is_ok_and(|s| s.success())
 }
@@ -737,7 +735,7 @@ mod tests {
             std::env::temp_dir().join(format!("agent-sim-phone-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("data")).unwrap();
-        Device { dir }
+        Device::unused(dir)
     }
 
     #[test]

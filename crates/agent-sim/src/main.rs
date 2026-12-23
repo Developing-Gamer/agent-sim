@@ -6,6 +6,7 @@ mod doctor;
 mod encode_bench;
 mod files;
 mod hook;
+mod idle;
 mod input;
 mod ipa;
 mod job;
@@ -20,6 +21,7 @@ mod rpc;
 mod runtime;
 mod serve;
 mod shard;
+mod sockets;
 mod testenv;
 mod testrun;
 mod video;
@@ -460,7 +462,7 @@ enum Command {
         #[arg(long, env = "AGENT_SIM_TOKEN", hide_env_values = true)]
         token: Option<String>,
     },
-    /// The watchdog beside a phone (scripts/phone.sh starts it).
+    /// Look after a phone: pause it while nobody uses it, bring it back when it stops (scripts/phone.sh starts this).
     #[command(hide = true)]
     Watch,
     /// Download an iOS simulator runtime from Apple and unpack it (scripts/setup-vm.sh runs this).
@@ -900,7 +902,8 @@ fn main() -> Result<()> {
             bitrate,
         } => {
             let opts = serve::Options {
-                device: dev()?,
+                // the phone is held awake while somebody watches, not for as long as this runs
+                device: device::Device::peek(&name)?,
                 listen,
                 token: access_token(token)?,
                 scale: scale as usize,

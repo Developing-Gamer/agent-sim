@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const HEADER: usize = 4096;
 const MAGIC: &[u8; 4] = b"SFBR";
 /// Offsets of `want_ns` and `held` in the header, and the ring version that has them.
-const WANT_NS: usize = 48;
+pub const WANT_NS: usize = 48;
 const HELD: usize = 56;
 const WANT_VERSION: u32 = 3;
 /// How long one stamp keeps frames wanted, and how often it is renewed.

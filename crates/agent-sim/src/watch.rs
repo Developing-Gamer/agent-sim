@@ -1,31 +1,46 @@
-//! `agent-sim watch`: the watchdog beside a phone, in a unit of its own (agent-sim-watch-DEVICE) that
-//! `scripts/phone.sh start` starts and `stop` ends (AGENT_SIM_WATCH=0: none).
+//! `agent-sim watch`: looks after a phone, in a unit of its own (agent-sim-watch-DEVICE) that `scripts/phone.sh start`
+//! starts and `stop` ends. It pauses the phone while nobody uses it, and brings it back when it stopped.
 //!
-//! It has phone.sh bring the phone back when, after the boot, backboardd stops serving the touch socket: a phone whose
-//! Darling server died (patches/x86sim/0004 fixes the cause measured with eight phones), or whose backboardd died and
-//! was not started again, drew no new frame and took no touch until someone restarted it. It checks every
-//! AGENT_SIM_WATCH_SECS (5) s; three failed checks in a row bring the phone back. It also restarts a phone whose
-//! SpringBoard, seen since the boot, has been gone (or left a zombie) for AGENT_SIM_WATCH_SPRINGBOARD_SECS (60) s:
-//! launchd_sim starts a new one within a second when it exits, unless it missed the exit.
+//! Pausing (AGENT_SIM_PAUSE_AFTER=0: never): once nobody has used the phone for AGENT_SIM_PAUSE_AFTER (60) s
+//! (`idle.rs` says what counts), its processes are stopped by the kernel, cgroup v2's freezer, and use no CPU. Any
+//! agent-sim command wakes it first (`Device::find`), which takes a few milliseconds; for what reaches the phone
+//! another way it is woken from here, within a second.
+//!
+//! The watchdog (AGENT_SIM_WATCH=0: none) has phone.sh bring the phone back when, after the boot, backboardd stops
+//! serving the touch socket: a phone whose Darling server died (patches/x86sim/0004 fixes the cause measured with eight
+//! phones), or whose backboardd died and was not started again, drew no new frame and took no touch until someone
+//! restarted it. It checks every AGENT_SIM_WATCH_SECS (5) s; three failed checks in a row bring the phone back. It also
+//! restarts a phone whose SpringBoard, seen since the boot, has been gone (or left a zombie) for
+//! AGENT_SIM_WATCH_SPRINGBOARD_SECS (60) s: launchd_sim starts a new one within a second when it exits, unless it
+//! missed the exit.
 //!
 //! A check reads a few files of the phone's cgroup and of two of its processes. It starts no process while the phone
 //! is well, and never touches the phone: a probe connection would start and end a client thread in backboardd every
 //! few seconds.
 
-use crate::device::Device;
+use crate::device::{Device, Lease};
+use crate::idle::{Door, Idle};
 use crate::phone;
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Failed checks in a row that count as a phone that stopped.
 const BAD: u32 = 3;
+/// How often a paused phone's sockets are looked at.
+const KNOCKS: Duration = Duration::from_secs(1);
+/// A phone woken by what came for it sooner than this after it was paused stays awake for the whole wait again.
+const OFTEN: Duration = Duration::from_secs(30);
+/// How long a phone that has booted runs before it may be paused: x86Sim does work of its own for about that long (it
+/// notes what the boot read, for the next one, and checks its translated image), which would otherwise be left for
+/// the moment somebody uses the phone.
+const SETTLE: Duration = Duration::from_secs(120);
 
 /// What one check saw.
 #[derive(Debug, Clone, Copy)]
 struct Seen {
-    /// paused (`phone.sh freeze`): its processes are stopped by the kernel, which is not a hang
+    /// its processes are stopped by the kernel, which is not a hang
     paused: bool,
     springboard: bool,
     /// a live backboardd listens on the touch socket
@@ -150,8 +165,13 @@ impl Phone {
     }
 
     fn look(&mut self) -> Seen {
-        let paused = std::fs::read_to_string(self.cgroup.join("cgroup.events"))
-            .is_ok_and(|e| e.lines().any(|l| l == "frozen 1"));
+        if self.dev.paused() {
+            return Seen {
+                paused: true,
+                springboard: true,
+                touch: true,
+            };
+        }
         self.springboard = self.process(self.springboard, "SpringBoard", &['Z', 'X']);
         self.backboardd = self.process(self.backboardd, "backboardd", &['Z', 'X', 'T', 't']);
         // that process's own network namespace
@@ -160,7 +180,7 @@ impl Phone {
                 .is_ok_and(|t| listens(&t, &self.dev.hid_socket().to_string_lossy()))
         });
         Seen {
-            paused,
+            paused: false,
             springboard: self.springboard.is_some(),
             touch,
         }
@@ -172,55 +192,155 @@ fn secs(var: &str, default: u64) -> Duration {
     Duration::from_secs(v.unwrap_or(default))
 }
 
+/// Pauses the phone. None when somebody turned out to use it.
+fn pause(dev: &Device, idle: &Idle) -> Result<Option<Door>> {
+    if idle.host_command().is_some() {
+        return Ok(None);
+    }
+    let door = idle.door()?;
+    // a command that starts from here on waits for the lock, then finds the phone paused and wakes it
+    let Some(alone) = Lease::alone(&dev.lease_file()) else {
+        return Ok(None);
+    };
+    if idle.used_since() {
+        return Ok(None);
+    }
+    dev.freeze(true)?;
+    drop(alone);
+    // the kernel stops them in about 30 ms, unless one waits on a disk
+    let start = Instant::now();
+    while !dev.paused() {
+        if start.elapsed() > Duration::from_secs(2) {
+            dev.freeze(false)?;
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(Some(door))
+}
+
+/// Has phone.sh bring the phone back. Its words go to this unit's log; a phone it could not bring back is tried again
+/// after three more checks.
+fn heal(phone: &Phone, what: &Heal, gone: Duration) -> Result<()> {
+    let (what, why) = match what {
+        Heal::SpringBoard => (
+            "springboard",
+            format!(
+                "SpringBoard exited {} s ago and was not started again",
+                gone.as_secs()
+            ),
+        ),
+        Heal::Touch => (
+            "touch",
+            if !phone::server_running(&phone.dev) {
+                "the phone stopped"
+            } else if phone.backboardd.is_none() {
+                "backboardd exited and was not started again"
+            } else {
+                "backboardd no longer serves the touch socket"
+            }
+            .to_string(),
+        ),
+    };
+    let script = phone::scripts()?.join("phone.sh");
+    Command::new(&script)
+        .args(["heal", &phone.dev.name(), what, &why])
+        .status()
+        .with_context(|| format!("running {}", script.display()))?;
+    Ok(())
+}
+
 pub fn run(name: &str) -> Result<()> {
-    let dev = Device::find(name)?;
+    let dev = Device::peek(name)?;
     let every = secs("AGENT_SIM_WATCH_SECS", 5).max(Duration::from_secs(1));
     let springboard_limit = secs("AGENT_SIM_WATCH_SPRINGBOARD_SECS", 60);
-    let script = phone::scripts()?.join("phone.sh");
+    let heals = std::env::var("AGENT_SIM_WATCH").map_or(true, |v| v != "0");
+    let mut after = secs("AGENT_SIM_PAUSE_AFTER", 60);
+    let mut idle = Idle::new(&dev, after);
     let mut phone = Phone {
         cgroup: dev.cgroup(),
-        dev,
+        dev: dev.clone(),
         springboard: None,
         backboardd: None,
     };
     let mut watchdog = Watchdog::default();
+    let mut nap = None;
     loop {
-        std::thread::sleep(every);
+        std::thread::sleep(if nap.is_some() { KNOCKS } else { every });
         let seen = phone.look();
-        // systemd is asked only when something is missing: a phone that was stopped needs no watchdog
-        if !(seen.springboard && seen.touch) && !phone::unit_runs(&phone.dev) {
+        // systemd is asked only when something is missing: a phone that was stopped needs nobody to look after it
+        if !(seen.springboard && seen.touch) && !phone::unit_runs(&dev) {
             return Ok(());
         }
-        let server = || phone::server_running(&phone.dev);
-        let Some(heal) = watchdog.check(seen, every, springboard_limit, server) else {
+        let server = || phone::server_running(&dev);
+        let booted = watchdog.booted;
+        let ill = watchdog.check(seen, every, springboard_limit, server);
+        if watchdog.booted && !booted && !seen.paused {
+            idle.hold_off(SETTLE);
+        }
+        if let Some(what) = ill.filter(|_| heals) {
+            heal(&phone, &what, springboard_limit)?;
+            idle.hold_off(SETTLE);
             continue;
-        };
-        let (what, why) = match heal {
-            Heal::SpringBoard => (
-                "springboard",
-                format!(
-                    "SpringBoard exited {} s ago and was not started again",
-                    springboard_limit.as_secs()
-                ),
-            ),
-            Heal::Touch => (
-                "touch",
-                if !server() {
-                    "the phone stopped"
-                } else if phone.backboardd.is_none() {
-                    "backboardd exited and was not started again"
-                } else {
-                    "backboardd no longer serves the touch socket"
-                }
-                .to_string(),
-            ),
-        };
-        // its own words go to this unit's log; a phone it could not bring back is tried again after three checks
-        Command::new(&script)
-            .args(["heal", name, what, &why])
-            .status()
-            .with_context(|| format!("running {}", script.display()))?;
+        }
+        if after.is_zero() || !(watchdog.booted || seen.paused) {
+            continue;
+        }
+        if let Err(e) = rest(&dev, seen.paused, &mut idle, &mut nap) {
+            // what cannot be told idle is not paused; a phone that was stopped is noticed by the next check
+            if dev.cgroup().exists() {
+                println!("{name}: no longer paused when idle: {e:#}");
+                after = Duration::ZERO;
+            }
+            if nap.take().is_some() {
+                let _ = dev.freeze(false);
+            }
+        }
     }
+}
+
+/// Pauses the running phone if nobody uses it, or wakes the paused one if something came for it. `nap` is what waited
+/// at its sockets when it was paused, and since when it is.
+fn rest(
+    dev: &Device,
+    paused: bool,
+    idle: &mut Idle,
+    nap: &mut Option<(Door, Instant)>,
+) -> Result<()> {
+    let name = dev.name();
+    if paused {
+        // (paused by the pool: no door yet)
+        let (door, since) = match nap {
+            Some(n) => n,
+            None => nap.insert((idle.door()?, Instant::now())),
+        };
+        if let Some((why, stay)) = idle.knock(door)? {
+            let slept = since.elapsed();
+            println!("{name}: woken after {} s: {why}", slept.as_secs());
+            *nap = None;
+            dev.freeze(false)?;
+            // what comes again and again would have it wake up right after each pause
+            idle.restart(if slept < OFTEN { Duration::MAX } else { stay });
+            // (the wait begins now, not with the next check)
+            idle.check()?;
+        }
+        return Ok(());
+    }
+    if let Some((_, since)) = nap.take() {
+        println!(
+            "{name}: woken after {} s by a command",
+            since.elapsed().as_secs()
+        );
+        idle.restart(Duration::MAX);
+    }
+    if idle.check()? {
+        *nap = pause(dev, idle)?.map(|door| (door, Instant::now()));
+        match nap {
+            Some(_) => println!("{name}: paused, nobody uses it"),
+            None => idle.restart(Duration::MAX),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

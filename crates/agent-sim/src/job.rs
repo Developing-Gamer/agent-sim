@@ -166,7 +166,7 @@ fn request_id() -> String {
 }
 
 /// The file the job takes requests from: it takes the file whole and removes it.
-const PLACE: &str = "x86sim-openurl";
+pub const PLACE: &str = "x86sim-openurl";
 
 /// Puts a request where the job looks for one. Whoever asks (this, or x86Sim's own commands) writes a file of its own,
 /// waits until the request before is gone and moves its file into place, holding a lock from the wait to the move: so
@@ -272,7 +272,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("data/tmp")).unwrap();
         std::fs::create_dir_all(dir.join("data/var/log")).unwrap();
-        Device { dir }
+        Device::unused(dir)
     }
 
     /// Plays the job for `n` requests: takes each, and writes what `answer` makes of it to the log in the pieces given.

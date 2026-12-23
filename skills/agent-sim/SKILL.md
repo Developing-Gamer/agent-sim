@@ -27,7 +27,9 @@ Every command takes `--device NAME` (default `p`, or `$AGENT_SIM_DEVICE`).
    - `agent-sim press home` (`--ms 800` holds it); `agent-sim press unlock` opens a locked phone
    - `agent-sim open https://example.com` or a deep link
 5. `agent-sim wait "Welcome" --timeout 20` instead of sleeping; `--gone` waits for something to disappear, and
-   `agent-sim wait` with no text waits until the screen stops moving (an animation, a page loading).
+   `agent-sim wait` with no text waits until the screen stops moving (an animation, a page loading). A phone nobody
+   uses is paused after a minute and wakes with the next command, so an app's own timers stand still during a long
+   `sleep` but not during a `wait`.
 6. Snapshot again after every action: references change when the screen does. A command that reads or touches the
    screen first waits until what the one before it set off is over, so do both in one call:
    `agent-sim tap "Sign in" && agent-sim snapshot` shows the screen the tap led to. (A response from a server may take

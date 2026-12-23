@@ -44,6 +44,7 @@ struct Packet {
 }
 
 struct Shared {
+    device: Device,
     token: String,
     frames: broadcast::Sender<Arc<Packet>>,
     viewers: AtomicUsize,
@@ -161,6 +162,7 @@ async fn socket(
 }
 
 async fn viewer(mut sock: WebSocket, s: Arc<Shared>) {
+    let _awake = s.device.hold();
     let mut frames = s.frames.subscribe();
     s.viewers.fetch_add(1, Ordering::AcqRel);
     s.want_keyframe.store(true, Ordering::Release);
@@ -227,6 +229,7 @@ pub async fn run(opts: Options) -> Result<()> {
     let (frames, _) = broadcast::channel(8);
     let (input_tx, input_rx) = std::sync::mpsc::channel();
     let shared = Arc::new(Shared {
+        device: opts.device.clone(),
         token: opts.token.clone(),
         frames,
         viewers: AtomicUsize::new(0),

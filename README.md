@@ -131,6 +131,19 @@ WebCodecs, so a recent Chrome, Edge or Safari) and sends touches, keys, scrollin
 back. Touches that start at a screen edge are system gestures: a swipe up from the bottom goes home. Keep the token
 private.
 
+## A phone nobody uses
+
+An agent edits and builds for minutes and looks at the phone for seconds. In between, the phone gives the machine back:
+once nobody has used it for a minute, its processes are paused and use no CPU, and the next command wakes it in a few
+milliseconds. A command at work, a touch, a viewer in the browser, a recording, a test run or a test driver that talks
+to an app keeps it awake, and so does an app that computes, loads something or plays audio. What arrives for the phone
+wakes it too: a connection, a push, a module Metro sends after an edit.
+
+Clocks go on meanwhile, as on a locked phone: a timer that ran out fires when the phone wakes, and the first screenshot
+waits until what that changed is drawn (a second at most). To wait for something the app does by itself, use
+`agent-sim wait "text" --timeout 120` rather than `sleep`: it keeps the phone awake. `AGENT_SIM_PAUSE_AFTER=300
+agent-sim up` waits five minutes instead of one, `0` never pauses the phone.
+
 ## Many phones
 
 ```sh
@@ -144,9 +157,9 @@ agent-sim pool release "$phone"    # put back as it was made, in the background,
 SECS` runs out (`pool renew NAME` extends it), so an agent that crashes does not keep its phone. A released phone is put
 back as it was first made from the pool's base phone (what the last holder installed or changed is gone; `release
 --keep` only restarts it): each phone is kept as it is after its first boot, and a release copies back only the files
-the last run changed and restarts it, so the phone is free again in about 20 s. A phone nobody holds is paused, using no
-CPU (an idle one uses about a tenth of a core), and wakes in milliseconds when taken or when a command names it
-(`AGENT_SIM_POOL_PAUSE=0` keeps them running).
+the last run changed and restarts it, so the phone is free again in about 20 s. A phone nobody holds is paused at
+once, and wakes in milliseconds when taken or when a command names it (`AGENT_SIM_POOL_PAUSE=0` keeps the pool's phones
+running, held or not).
 
 Phones share memory through the kernel's KSM: three take 6.8 GB together instead of 8.7 GB. `pool up` turns KSM on
 with sudo (it asks on a terminal; without one it needs a cached sudo, or skips KSM and says so; `AGENT_SIM_KSM=0`

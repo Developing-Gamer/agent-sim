@@ -1,0 +1,164 @@
+The memory watcher does not count the time a phone was paused
+
+agent-sim pauses a phone nobody uses (`agent-sim watch`, `pool.sh`): the kernel freezes its processes, x86Sim's jetsam.py
+(GPL-3.0-or-later) among them. The watcher goes by the clock, which goes on. In its first sweep after a pause of
+more than ten minutes, what had been idle for seconds before it had been idle for as long as the phone slept, and it
+stopped all of that at once: 45 of 114 processes in one phone, 50 of 125 in another, most of the daemons and the app in
+the background. That is just when somebody uses the phone again, and in the first of the two no app came up any more.
+
+It now notes when it did not run (a sweep comes every 2 s; one more than 15 s late was held up), and leaves that time out
+of what it counts.
+
+New here: x86Sim does not pause its phones. The new cases are in x86Sim's own test of the watcher, which needs no phone:
+python3 tests/cli/jetsam-guards.py, in the folder the patch is applied to.
+
+--- a/cli/libexec/jetsam.py
++++ b/cli/libexec/jetsam.py
+@@ -169,6 +169,10 @@ CLK = os.sysconf("SC_CLK_TCK")
+ BOOT = time.time() - float(open("/proc/uptime").read().split()[0])
+ RELAUNCH = 60.0
+ START = time.time()
++# When this watcher did not run, as (start, end): agent-sim's `watch` freezes a phone nobody uses, and this process with
++# it. Nothing in the phone was idle, in the background or launching during that time.
++NAPS = []
++NAP = 15.0   # a sweep comes every POLL s and takes milliseconds, a few seconds when it asks about an app
+ # system apps and UI services (angels: the keyboard, Siri's UI) RunningBoard may background: never reclaimed here, and
+ # never "the app in the foreground"
+ # Platforms 1: the watch's and the TV's own UI apps too (Carousel and the watch face ClockFace; PineBoard and the
+@@ -627,6 +631,16 @@ def memory_warning(now):
+         pass
+ 
+ 
++def awake(since, now):
++    """Seconds from then to now, without the phone's naps."""
++    t = now - since
++    for start, end in reversed(NAPS):
++        if end <= since:
++            break
++        t -= end - max(start, since)
++    return t
++
++
+ def grace(exe, base):
+     return min(BACKOFF_MAX, base * (2 ** _kills.get(exe, 0)))
+ 
+@@ -694,7 +708,7 @@ def sweep(verbose=False, status=False):
+     fs = front_state()
+     inp = last_input()
+     for dpid, lpid, exe, st, sm, jm, idle in judged:
+-        back, fore = app_view(exe, dpid, sm, jm, fs, now - procs[dpid][2])
++        back, fore = app_view(exe, dpid, sm, jm, fs, awake(procs[dpid][2], now))
+         if debugged(dpid, procs[dpid][2]):
+             fore.append("debugger")
+         if playing(exe, lpid):
+@@ -720,11 +734,12 @@ def sweep(verbose=False, status=False):
+     for i, (since, lpid, dpid, exe, st) in enumerate(apps):
+         g = grace(exe, UISVC_GRACE if st.get("uisvc") else LAST if i < KEEP else APP)
+         # the user touched or typed while this app was in the foreground: not reclaimed for INPUT_KEEP s
+-        used = inp and now - inp < INPUT_KEEP and st.get("fg_seen", 0) >= inp - 2 * POLL
+-        if now - since > g and not used:
+-            due.append((lpid, dpid, exe, st, "app in the background %.0f s (%s)" % (now - since, st.get("why"))))
++        used = inp and awake(inp, now) < INPUT_KEEP and st.get("fg_seen", 0) >= inp - 2 * POLL
++        gone = awake(since, now)
++        if gone > g and not used:
++            due.append((lpid, dpid, exe, st, "app in the background %.0f s (%s)" % (gone, st.get("why"))))
+         elif status:
+-            print("  app    %-40s %5.0f s of %.0f (%s)%s" % (name_of(exe), now - since, g, st.get("why"),
++            print("  app    %-40s %5.0f s of %.0f (%s)%s" % (name_of(exe), gone, g, st.get("why"),
+                                                          ", in use" if used else ""))
+     if due and not status:
+         # right before the kill: RunningBoard's / SpringBoard's state again, fresh; anything foreground now is kept
+@@ -738,7 +753,7 @@ def sweep(verbose=False, status=False):
+             jm2 = jm2 if jm2 is not None and jm2[0] + 1 >= _start_of(lpid) else None
+             # Issue #60: without a fresh answer (openurl busy: a loaded host) only the Linux-side signals count
+             # (suspended, darwin bg / role), not RunningBoard's view from an answer up to 30 s old
+-            back, fore = app_view(exe, dpid, sm2, jm2, fresh, time.time() - _start_of(lpid))
++            back, fore = app_view(exe, dpid, sm2, jm2, fresh, awake(_start_of(lpid), time.time()))
+             if debugged(dpid, _start_of(lpid)):
+                 fore.append("debugger")
+             if playing(exe, lpid):
+@@ -759,7 +774,7 @@ def sweep(verbose=False, status=False):
+     # RAM 9: HOT's long grace is for app opens. At home with no touch or app for IDLE_HOT s (and IDLE_HOT after the
+     # phone came up) it no longer applies: the HOT daemons that background launch waves (passd every few minutes, the
+     # Siri / MobileAsset set) relaunch then exit after IDLE like the rest, not 10 min later (~100 MB at fresh home).
+-    warm = now - max(last_input(), START) < IDLE_HOT
++    warm = awake(max(last_input(), START), now) < IDLE_HOT
+     host_apps = [r for r in app_rows if not any(k in r[2] for k in UISVC)]
+     tests = testing or tests_hold()
+     for dpid, lpid, exe, st, sm, jm, idle in rows:
+@@ -771,8 +786,8 @@ def sweep(verbose=False, status=False):
+                 continue
+             if any(k in exe for k in NEVER_EXT):
+                 continue
+-            if sm and now - sm[0] > grace(exe, EXT) and not debugged(dpid, procs[dpid][2]):
+-                killed.append((lpid, dpid, exe, "extension suspended %.0f s" % (now - sm[0])))
++            if sm and awake(sm[0], now) > grace(exe, EXT) and not debugged(dpid, procs[dpid][2]):
++                killed.append((lpid, dpid, exe, "extension suspended %.0f s" % awake(sm[0], now)))
+             continue
+         if ".app/" in exe or not DAEMONS or not jm or len(jm[1]) < 2:
+             continue
+@@ -787,12 +802,13 @@ def sweep(verbose=False, status=False):
+         if not idle or ((dirty & 4) and name not in DIRTY_OK) or (tests and name in TEST_SVC):
+             st.pop("clean", None)
+             continue
+-        since = max(jm[0], st.setdefault("clean", now))   # clean since its last dirty flip and since we saw it idle
++        # clean since its last dirty flip and since we saw it idle
++        clean = awake(max(jm[0], st.setdefault("clean", now)), now)
+         g = grace(exe, max(DIRTY_IDLE, IDLE_HOT if fg_app else 0) if (dirty & 4) else IDLE_HOT if (fg_app or tests or (name in HOT and warm)) else IDLE)
+-        if now - since > g:
+-            killed.append((lpid, dpid, exe, "daemon %s and idle %.0f s" % ("dirty" if dirty & 4 else "clean", now - since)))
++        if clean > g:
++            killed.append((lpid, dpid, exe, "daemon %s and idle %.0f s" % ("dirty" if dirty & 4 else "clean", clean)))
+         elif status:
+-            print("  daemon %-40s %5.0f s of %.0f" % (name, now - since, g))
++            print("  daemon %-40s %5.0f s of %.0f" % (name, clean, g))
+     if status:
+         print("  foreground app: %s%s" % (fg_app, " (a UI test runs: no app is reclaimed)" if testing else ""))
+         return []
+@@ -822,9 +838,15 @@ def main(a):
+     if "--once" in a:
+         sweep("-v" in a)
+         return
++    last = time.time()
+     while True:
+         sweep("-v" in a)
+         time.sleep(POLL)
++        now = time.time()
++        if now - last > NAP:
++            NAPS.append((last, now))
++            del NAPS[:-100]
++        last = now
+ 
+ 
+ if __name__ == "__main__":
+--- a/tests/cli/jetsam-guards.py
++++ b/tests/cli/jetsam-guards.py
+@@ -172,13 +172,26 @@ check("nor the test services after the long one", sweeps(3, 700) == {5202})
+ os.close(hold)
+ daemons()
+ check("clean daemons reclaimed when no test runs", sweeps(5) == {5201, 5202})
+-# 11. openurl's dump lines
++# 11. a phone that was paused, and this watcher with it: that time counts for nothing. Three sweeps, an hour apart
++def rested():
++    daemons(); procs[101] = (5101, UNDER_TEST, START, 0.0); answers[101] = BG
++
++
++rested()
++check("what was idle for an hour is reclaimed", sweeps(3, 3600) == {5101, 5201, 5202})
++rested()
++now = time.time()
++j.NAPS += [(now + 2, now + 3600), (now + 3602, now + 7200)]
++check("but not when the phone was paused for it", sweeps(3, 3600) == set())
++check("the seconds around the pauses add up", 13 < j.awake(now - 4, now + 7206) < 15)
++del j.NAPS[:]
++# 12. openurl's dump lines
+ open(j.FRONT, "w").write("\npid 7 1 4 0\ndump 7 state <RBSProcessState| task:running\n  endowments: x>\ndump 7 bks 8 (null)\npid 8 0 3 0\n")
+ import importlib  # noqa: E402  (the real front_state again)
+ fresh = importlib.reload(j).front_state()
+ check("dump lines parsed per pid", fresh is not None and fresh["dumps"].get(7, [""])[0].startswith("dump 7 state")
+       and len(fresh["dumps"][7]) == 3 and fresh["pids"].get(8) == (0, 3, 0))
+-# 12. openurl was at the routine question when the one before a kill came: its answer has no dumps, and it took both away
++# 13. openurl was at the routine question when the one before a kill came: its answer has no dumps, and it took both away
+ 
+ 
+ def openurl():

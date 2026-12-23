@@ -15,8 +15,9 @@
 #   scripts/pool.sh status        each phone: running or not, held or free, paused, the hold's lease
 #   scripts/pool.sh down          stop every pool phone
 #
-# A phone nobody holds is paused (phone.sh freeze: no CPU; an idle phone uses about a tenth of a core) and woken by
-# `take`, or by any agent-sim command that names it, in milliseconds. AGENT_SIM_POOL_PAUSE=0 keeps them running.
+# A phone nobody holds is paused at once (phone.sh freeze: no CPU) and woken by `take`, or by any agent-sim command that
+# names it, in milliseconds; one that is held is paused like any phone, while its holder does not use it
+# (AGENT_SIM_PAUSE_AFTER in phone.sh). AGENT_SIM_POOL_PAUSE=0 keeps them all running.
 #
 # The first phone is prepared by scripts/setup-vm.sh (as a phone named base-pool, which never boots again); the others
 # are copies of it (x86sim clone: about 15 s each instead of a minute or more). AGENT_SIM_POOL_CLONE=0 prepares each
@@ -40,6 +41,7 @@ HELD=${XDG_CACHE_HOME:-$HOME/.cache}/agent-sim/pool
 CLEAN=$DATA/pool-clean
 export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 export DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}
+[ "${AGENT_SIM_POOL_PAUSE:-1}" = 1 ] || export AGENT_SIM_PAUSE_AFTER=${AGENT_SIM_PAUSE_AFTER:-0}
 mkdir -p "$HELD"
 
 # the pool's phones, with one being made anew (release) while its directory is gone

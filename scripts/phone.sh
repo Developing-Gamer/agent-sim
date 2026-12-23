@@ -31,6 +31,11 @@
 #   X86SIM_IO_MAX=0           x86Sim's desktop throttle off: by default it runs the phone in a scope with disk reads
 #                             and writes capped at 40 MB/s and low CPU and IO weight, which on a server only slows
 #                             cold boots (and moves the phone out of this unit's accounting)
+#   AGENT_SIM_PAUSE_AFTER=60  pause the phone once nobody has used it for this many seconds: the kernel stops its
+#                             processes (`freeze` below), so it uses no CPU, and any agent-sim command wakes it in a few
+#                             milliseconds. A command at work, a touch, a viewer, a test run, an app that computes, loads
+#                             or plays audio all count as use (crates/agent-sim/src/idle.rs). Clocks go on meanwhile, as
+#                             on a locked phone: timers that ran out fire when it wakes. =0 never pauses it
 #   AGENT_SIM_WATCH=1         a watchdog beside the phone (`agent-sim watch`) restarts backboardd, or the phone, when
 #                             the touch socket stops being served after the boot; =0 leaves a stopped phone as it is
 #   AGENT_SIM_HOST_MEMORY=1   let the phone swap to compressed RAM (zram, which scripts/setup-vm.sh sets up): some cloud
@@ -70,12 +75,12 @@ READY=$(dirname "$SELF")/phone-ready.py
 export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 export DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}
 
-# the watchdog's unit and the file that is there while it brings the phone back (`heal` below); agent-sim's touch and
-# key commands wait while it is there instead of failing
+# the unit that looks after the phone (`watch` below) and the file that is there while it brings the phone back
+# (`heal`); agent-sim's touch and key commands wait while it is there instead of failing
 WATCH_UNIT=agent-sim-watch-$DEVICE
 HEALING=$DIR/.agent-sim-healing
-# The agent-sim program, whose `watch` is the watchdog: the one that runs this script, else the one installed beside
-# it, else a checkout's build
+# The agent-sim program, whose `watch` looks after the phone: the one that runs this script, else the one installed
+# beside it, else a checkout's build
 agent_sim() {
 	local b src
 	src=$(dirname "$(dirname "$SELF")")
@@ -101,6 +106,17 @@ thaw_phone() {
 	local cg
 	cg=$(cgroup_dir) || return 0
 	echo 0 >"$cg/cgroup.freeze" 2>/dev/null || true
+}
+# The phone counts as in use for as long as this script runs: a shared lock on the file that `agent-sim watch` locks for
+# itself before it pauses the phone (crates/agent-sim/src/device.rs). One that is paused is woken.
+use_phone() {
+	local d
+	d=/run/user/$(id -u)/agent-sim
+	if mkdir -p "$d" 2>/dev/null && [ -w "$d" ]; then
+		exec 8>>"$d/$DEVICE.use"
+		flock -s 8
+	fi
+	thaw_phone
 }
 
 stop_phone() {
@@ -532,9 +548,10 @@ start)
 		bash -c 'ulimit -Sn "$(ulimit -Hn)" 2>/dev/null; exec "$@"' phone-nofile \
 		"$X" shell -c "A64_DEVICE=$DIR A64_KEEP=1 SECS=315360000 cli/libexec/arm64/boot-a64.sh ${AGENT_SIM_EXTRA_JOBS-$DEFAULT_EXTRA_JOBS}"
 	echo "phone.sh: starting $DEVICE (journalctl --user -u $UNIT)"
-	# the watchdog (phone.sh watch, below), in a unit of its own; a restart by the watchdog keeps the one running
+	# what looks after the phone (`watch` below), in a unit of its own; a restart by the watchdog keeps the one running.
+	# When it ends, however it ends, a phone it paused goes on.
 	[ -z "${AGENT_SIM_IN_WATCH:-}" ] && rm -f "$HEALING"
-	if [ "${AGENT_SIM_WATCH:-1}" = 1 ] && [ -z "${AGENT_SIM_IN_WATCH:-}" ]; then
+	if { [ "${AGENT_SIM_WATCH:-1}" = 1 ] || [ "${AGENT_SIM_PAUSE_AFTER:-60}" != 0 ]; } && [ -z "${AGENT_SIM_IN_WATCH:-}" ]; then
 		wenv=()
 		while IFS='=' read -r name _; do
 			case $name in
@@ -542,14 +559,15 @@ start)
 			esac
 		done < <(env)
 		{ agent_sim >/dev/null && systemd-run --user --quiet --unit="$WATCH_UNIT" --collect --property=UMask=0022 \
-			--property=Restart=on-failure --property=RestartSec=5 "${wenv[@]}" "$SELF" watch "$DEVICE"; } ||
+			--property=Restart=on-failure --property=RestartSec=5 --property=ExecStopPost="$SELF thaw $DEVICE" \
+			"${wenv[@]}" "$SELF" watch "$DEVICE"; } ||
 			echo "phone.sh: $DEVICE: the watchdog did not start (no agent-sim program? cargo build --release)" >&2
 	fi
 	;;
 watch)
-	# Runs beside a phone (unit agent-sim-watch-DEVICE, started by `start`, ended by `stop`; AGENT_SIM_WATCH=0: none)
-	# and calls `heal` below when the phone stopped (crates/agent-sim/src/watch.rs says when). Its log:
-	# journalctl --user -u agent-sim-watch-DEVICE.
+	# Runs beside a phone (unit agent-sim-watch-DEVICE, started by `start`, ended by `stop`): pauses it while nobody
+	# uses it (AGENT_SIM_PAUSE_AFTER), and calls `heal` below when it stopped (AGENT_SIM_WATCH);
+	# crates/agent-sim/src/watch.rs says when. Its log: journalctl --user -u agent-sim-watch-DEVICE.
 	bin=$(agent_sim) || { echo "phone.sh: no agent-sim program for the watchdog (cargo build --release)" >&2; exit 1; }
 	AGENT_SIM_SCRIPTS=$(dirname "$SELF") exec "$bin" --device "$DEVICE" watch
 	;;
@@ -567,6 +585,7 @@ wait)
 	# A boot can stall for good: the screen stays on the Apple logo, SpringBoard waits on a service that never answers
 	# and the phone's processes use no CPU (seen on the first boot after a VM restart, and on a new phone). A stall
 	# (not home yet, under a second of CPU in 30 s) restarts the phone once.
+	use_phone
 	start=$(date +%s)
 	restarted=0
 	prev=""
@@ -635,9 +654,9 @@ status)
 	systemctl --user is-active "$UNIT" || true
 	;;
 freeze)
-	# Pause the phone: the kernel stops its processes (cgroup v2's freezer) in about 30 ms, and it uses no CPU until
-	# `thaw` (an idle phone at its home screen uses about a tenth of a core). Frames, touches and snapshots wait for
-	# the thaw; agent-sim thaws a phone a command names. Its memory stays (and KSM still merges it).
+	# Pause the phone now: the kernel stops its processes (cgroup v2's freezer) in about 30 ms, and it uses no CPU until
+	# `thaw`. Frames, touches and snapshots wait for the thaw; agent-sim thaws a phone a command names. Its memory stays
+	# (and KSM still merges it). `agent-sim watch` does the same for a phone nobody uses.
 	cg=$(cgroup_dir) || { echo "phone.sh: $DEVICE is not running" >&2; exit 1; }
 	echo 1 >"$cg/cgroup.freeze"
 	for _ in $(seq 100); do
