@@ -12,6 +12,7 @@ mod jpeg;
 mod last;
 mod mac;
 mod mcp;
+mod mp4;
 mod phone;
 mod ring;
 mod serve;

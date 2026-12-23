@@ -7,6 +7,7 @@
 
 use crate::cmd;
 use crate::device::Device;
+use crate::mp4::Mp4;
 use crate::phone;
 use crate::ring::Ring;
 use crate::shard::{Case, Report, Status, Watcher, xml};
@@ -17,9 +18,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Frames a second the in-memory recording keeps, and for how long.
+/// Frames a second the in-memory recording keeps at most, and for how long.
 const RING_FPS: u32 = 3;
-const RING_SECS: f64 = 12.0;
+const RING: Duration = Duration::from_secs(12);
 
 struct Shot {
     at: Instant,
@@ -28,10 +29,10 @@ struct Shot {
     bgra: Vec<u8>,
 }
 
-/// A phone's last seconds of frames, kept in memory by a thread of its own: about 1.4 MB a frame at half size, so
-/// some 50 MB a phone.
+/// A phone's last seconds of frames, kept in memory by a thread of its own: about 1.4 MB for each change of the screen
+/// at half size, so 50 MB a phone at most.
 pub struct FrameRing {
-    frames: Arc<Mutex<VecDeque<Shot>>>,
+    frames: Arc<Mutex<VecDeque<Arc<Shot>>>>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
     orientation: String,
@@ -56,27 +57,31 @@ fn half(width: usize, height: usize, bgra: &[u8]) -> (usize, usize, Vec<u8>) {
 impl FrameRing {
     pub fn start(dev: &Device) -> Result<Self> {
         let mut ring = Ring::new(&dev.ring_path()?);
-        let frames: Arc<Mutex<VecDeque<Shot>>> = Arc::default();
+        let frames: Arc<Mutex<VecDeque<Arc<Shot>>>> = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
         let (f, s) = (frames.clone(), stop.clone());
         let thread = std::thread::spawn(move || {
             let period = Duration::from_secs_f64(1.0 / RING_FPS as f64);
-            let keep = Duration::from_secs_f64(RING_SECS);
+            let mut seen = 0;
             while !s.load(Ordering::Relaxed) {
                 let t = Instant::now();
-                if let Some(fr) = ring.latest() {
+                let new = (ring.seq() != seen).then(|| ring.latest()).flatten();
+                let mut q = f.lock().unwrap();
+                if let Some(fr) = new {
+                    seen = fr.seq;
                     let (width, height, bgra) = half(fr.width, fr.height, &fr.bgra);
-                    let mut q = f.lock().unwrap();
-                    q.push_back(Shot {
+                    q.push_back(Arc::new(Shot {
                         at: t,
                         width,
                         height,
                         bgra,
-                    });
-                    while q.front().is_some_and(|x| t.duration_since(x.at) > keep) {
-                        q.pop_front();
-                    }
+                    }));
                 }
+                // the frame that was on screen when the last seconds began stays
+                while q.get(1).is_some_and(|x| t.duration_since(x.at) > RING) {
+                    q.pop_front();
+                }
+                drop(q);
                 std::thread::sleep(period.saturating_sub(t.elapsed()));
             }
         });
@@ -88,22 +93,31 @@ impl FrameRing {
         })
     }
 
-    /// The frames held now as an MP4.
+    /// The last seconds as an MP4.
     pub fn save(&self, out: &Path) -> Result<()> {
-        let shots: Vec<(usize, usize, Vec<u8>)> = {
-            let q = self.frames.lock().unwrap();
-            let Some(last) = q.back() else {
-                bail!("no frames recorded yet");
-            };
-            let (w, h) = (last.width, last.height);
-            q.iter()
-                .filter(|s| s.width == w && s.height == h)
-                .map(|s| (s.width, s.height, s.bgra.clone()))
-                .collect()
+        let end = Instant::now();
+        let mut shots: Vec<Arc<Shot>> = self.frames.lock().unwrap().iter().cloned().collect();
+        let Some(last) = shots.last().cloned() else {
+            bail!("no frames recorded yet");
         };
-        let (w, h, _) = &shots[0];
-        let frames: Vec<&[u8]> = shots.iter().map(|s| s.2.as_slice()).collect();
-        cmd::encode_mp4(out, *w, *h, RING_FPS, &self.orientation, &frames)
+        let (w, h) = (last.width, last.height);
+        shots.retain(|s| (s.width, s.height) == (w, h));
+        let oldest = shots[0].at;
+        let start = end.checked_sub(RING).map_or(oldest, |t| t.max(oldest));
+        let step = |t: Instant| {
+            let secs = t.saturating_duration_since(start).as_secs_f64();
+            (secs * RING_FPS as f64).round() as u64
+        };
+        let mut mp4 = Mp4::start(out, w, h, RING_FPS, &self.orientation)?;
+        let mut next = 0;
+        for s in &shots {
+            let at = step(s.at).max(next);
+            mp4.frame(at, &s.bgra);
+            next = at + 1;
+        }
+        // the last one again, up to now
+        mp4.frame(step(end).max(next), &last.bgra);
+        mp4.finish()
     }
 }
 
