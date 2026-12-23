@@ -105,9 +105,12 @@ static const struct { unsigned long bit; const char *name; } kTraits[] = {
 	{1ul << 18, "text-field"},  // UIKit's private text entry trait: native and web text fields, search fields
 };
 
+// From one coordinate system into another: where its corner lies, and how large its points are.
+typedef struct { double x, y, sx, sy; } Map;
+
 static bool g_status_time_overridden;
 static int emitted;
-static void emit(id e, Rect f) {
+static void emit(id e, Rect f, const Map *page) {  // page: for an element of a web page whose frame is in its points
 	if (f.w <= 0 || f.h <= 0) return;
 	const char *label = utf8(get(e, "accessibilityLabel")), *value = utf8(get(e, "accessibilityValue"));
 	const char *hint = utf8(get(e, "accessibilityHint")), *ident = utf8(get(e, "accessibilityIdentifier"));
@@ -137,8 +140,11 @@ static void emit(id e, Rect f) {
 	if (kind(e, "UITextField") || kind(e, "UITextView")) { if (k++) puts_(","); putstr("text-field"); }
 	putf("],\"frame\":[%.1f,%.1f,%.1f,%.1f]", f.x, f.y, f.w, f.h);
 	// where VoiceOver (and a finger) activates it, when that is not the middle: a row's switch, a slider's thumb
-	if (responds(e, "accessibilityActivationPoint")) {
-		Pt p = SEND(Pt, e, "accessibilityActivationPoint")(e, SEL_("accessibilityActivationPoint"));
+	// (WebKit's own name for it is in the page's points; for the screen's it would ask the app)
+	if (page ? responds(e, "accessibilityClickPoint") : responds(e, "accessibilityActivationPoint")) {
+		Pt p = page ? SEND(Pt, e, "accessibilityClickPoint")(e, SEL_("accessibilityClickPoint"))
+			: SEND(Pt, e, "accessibilityActivationPoint")(e, SEL_("accessibilityActivationPoint"));
+		if (page) p = (Pt){page->x + p.x * page->sx, page->y + p.y * page->sy};
 		double cx = f.x + f.w / 2, cy = f.y + f.h / 2;
 		bool inside = p.x >= f.x && p.x <= f.x + f.w && p.y >= f.y && p.y <= f.y + f.h;
 		if (inside && (fabs(p.x - cx) > 1 || fabs(p.y - cy) > 1)) putf(",\"point\":[%.1f,%.1f]", p.x, p.y, 0, 0);
@@ -186,7 +192,7 @@ static id find_modal(id v, int depth) {
 // NavigationStack in _UIHostingView.accessibilityElements).
 #define MAX_ELEMS 2048
 #define MAX_OCCS  512
-typedef struct { id obj; Rect frame; bool has_zpos; bool occluded; } Elem;
+typedef struct { id obj; Rect frame; bool has_zpos; bool occluded; Map page; } Elem;
 typedef struct { Rect frame; } Occluder;
 static Elem g_elems[MAX_ELEMS];
 static int g_nelems;
@@ -262,9 +268,11 @@ static void mark_occluded(int e_start, int e_end, int o_start, int o_end, Rect w
 	}
 }
 
-// the web views on screen (their content is in WebContent's answer)
-static Rect g_webviews[16];
-static int g_webview_pids[16];
+// the web views on screen (their content is in WebContent's answer), and where their pages' points lie: the corner of
+// the page on the screen (x, y), how large one of its points is drawn (sx, sy) and how many there are (w, h); and the
+// page's name
+typedef struct { Rect frame; int pid; double x, y, sx, sy, w, h; char name[40]; } WebView;
+static WebView g_webviews[16];
 static int g_nwebviews;
 
 // remote FBScenes hosted inside this app (such as UIActivityViewController's SharingUIService popover)
@@ -284,17 +292,30 @@ static double unix_ms(void) {
 	clock_gettime(CLOCK_REALTIME, &t);
 	return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
 }
+// The pages a WebContent process is asked for: the name of each and how large it is, by which it is told from the
+// process's others, the part of it to read (both in the page's points), and where the page lies on the screen.
+typedef struct { double w, h; Rect area; Map on_screen; char name[40]; } View;
+static View g_views[16], *g_view;  // g_view: the one being read
+static int g_nviews;
 static void read_sent(const char *path) {
+	g_nviews = 0;
 	g_no_occlusion = false;
 	const char *env = getenv("AGENT_SIM_NO_OCCLUSION");
 	if (env && *env && strcmp(env, "0") != 0) g_no_occlusion = true;
 	FILE *f = fopen(path, "r");
 	if (!f) return;
-	char line[128] = {0};
+	char line[4096] = {0};
 	if (fgets(line, sizeof line, f)) {
 		double v = 0;
 		if (sscanf(line, "%lf", &v) == 1) g_sent = v;
 		if (strstr(line, "no-occlusion")) g_no_occlusion = true;
+		for (char *at = line; g_nviews < 16 && (at = strstr(at, "view=")) != NULL;) {
+			at += 5;
+			View *n = &g_views[g_nviews];
+			n->name[0] = 0;
+			g_nviews += sscanf(at, "%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%39[^ \n]", &n->w, &n->h, &n->area.x, &n->area.y, &n->area.w,
+				&n->area.h, &n->on_screen.x, &n->on_screen.y, &n->on_screen.sx, &n->on_screen.sy, n->name) >= 10;
+		}
 	}
 	fclose(f);
 }
@@ -370,6 +391,42 @@ static void record_hosted_scene(id o) {
 	g_nhosted++;
 }
 
+// WebKit gives a page's object in its own process and the view that shows the page in the app the same UUID, by which
+// UIKit's accessibility finds the one from the other. The view has it as an associated object; the key is the hash of
+// "ax-uuid". Empty while the page is being made.
+static id nsstring(const char *c);
+static void copy_name(char out[40], id uuid) {
+	const char *u = uuid ? utf8(responds(uuid, "UUIDString") ? get(uuid, "UUIDString") : uuid) : NULL;
+	snprintf(out, 40, "%s", u ? u : "");
+}
+static id name_shown(id view) {
+	id key = nsstring("ax-uuid");
+	return objc_getAssociatedObject(view, (void *)SEND(unsigned long, key, "hash")(key, SEL_("hash")));
+}
+static id name_of(id page) {
+	id token = get(page, "remoteTokenDictionary");
+	return responds(token, "objectForKey:") ? SEND(id, token, "objectForKey:", id)(token, SEL_("objectForKey:"), nsstring("ax-uuid")) : nil;
+}
+
+// A page is laid out in the points of the web view's content view, which the scroll view moves and zooms.
+static void record_web_view(id o) {
+	Rect f = frame_of(o);
+	if (g_nwebviews >= 16 || f.w <= 0 || f.h <= 0) return;
+	WebView *v = &g_webviews[g_nwebviews++];
+	*v = (WebView){ .frame = f, .pid = geti(o, "_webProcessIdentifier") };
+	id page = get(o, "_currentContentView");
+	if (!responds(page, "bounds") || !responds(page, "convertRect:toView:")) return;
+	copy_name(v->name, name_shown(page));
+	Rect b = SEND(Rect, page, "bounds")(page, SEL_("bounds"));
+	Rect r = SEND(Rect, page, "convertRect:toView:", Rect, id)(page, SEL_("convertRect:toView:"), (Rect){0, 0, 1000, 1000}, nil);
+	v->x = r.x + g_win_ox;
+	v->y = r.y + g_win_oy;
+	v->sx = r.w / 1000;
+	v->sy = r.h / 1000;
+	v->w = b.w;
+	v->h = b.h;
+}
+
 static void walk(id o, int depth, double eff_alpha, Rect clip, bool has_zpos, Rect wf) {
 	if (!o || depth > 60 || g_nelems >= MAX_ELEMS) return;
 	g_visits++;
@@ -400,13 +457,7 @@ static void walk(id o, int depth, double eff_alpha, Rect clip, bool has_zpos, Re
 		if (getb(o, "clipsToBounds") || (layer && getb(layer, "masksToBounds")))
 			next_clip = rect_intersect(next_clip, vr);
 	}
-	if (g_nwebviews < 16 && kind(o, "WKWebView")) {
-		Rect f = frame_of(o);
-		if (f.w > 0 && f.h > 0) {
-			g_webview_pids[g_nwebviews] = geti(o, "_webProcessIdentifier");
-			g_webviews[g_nwebviews++] = f;
-		}
-	}
+	if (kind(o, "WKWebView")) record_web_view(o);
 	if (getb(o, "isAccessibilityElement")) {
 		Rect f = frame_of(o);
 		if (f.w > 0 && f.h > 0 && in_area(f))
@@ -498,9 +549,15 @@ extern int __ulock_wake(uint32_t operation, void *addr, uint64_t wake_value);
 #define UL_COMPARE_AND_WAIT_SHARED 3
 #define ULF_WAKE_ALL 0x100
 #define ULF_NO_ERRNO 0x1000000
+#define MAIN_SLOTS 504
+#define MAIN_TRIES 16
+// What a process's main thread did: even while it sleeps, odd while it works, and never the same again after it did
+// something. While this is what it was, so is all the process shows.
+typedef struct { _Atomic uint32_t pid, count; } Main;
 typedef struct {
 	_Atomic uint32_t answers;  // the bell: counted up for each answer
-	uint32_t unused[1023];
+	uint32_t unused[15];
+	Main main[MAIN_SLOTS];  // a process's is one of the MAIN_TRIES from its pid modulo MAIN_SLOTS on
 } Bell;
 _Static_assert(sizeof(Bell) == 4096, "the CLI (hook.rs) knows this layout");
 static Bell *g_bell;
@@ -520,6 +577,16 @@ static bool open_bell(void) {
 static void count_up(_Atomic uint32_t *word) {
 	atomic_fetch_add(word, 1);
 	__ulock_wake(UL_COMPARE_AND_WAIT_SHARED | ULF_WAKE_ALL | ULF_NO_ERRNO, (void *)word, 0);
+}
+static Main *g_main;  // this process's
+static Main *claim_main(void) {
+	for (int i = 0; i < MAIN_TRIES; i++) {
+		Main *m = &g_bell->main[(getpid() + i) % MAIN_SLOTS];
+		uint32_t of = atomic_load(&m->pid);
+		if (of && of != (uint32_t)getpid() && (kill((pid_t)of, 0) == 0 || errno != ESRCH)) continue;
+		if (atomic_compare_exchange_strong(&m->pid, &of, (uint32_t)getpid())) return m;
+	}
+	return NULL;
 }
 
 static void write_file(const char *name, const char *data, size_t n) {
@@ -768,43 +835,98 @@ static id page_init(id self, SEL s) {
 	return r;
 }
 static IMP g_page_dealloc;
-static id g_warm[MAXPAGES];
 static void page_dealloc(id self, SEL s) {
-	for (int i = 0; i < MAXPAGES; i++) {
+	for (int i = 0; i < MAXPAGES; i++)
 		if (g_pages[i] == self) g_pages[i] = nil;
-		if (g_warm[i] == self) g_warm[i] = nil;
-	}
 	((void (*)(id, SEL))g_page_dealloc)(self, s);
 }
 static bool is_webcontent(void) { return strstr(getprogname(), "WebContent") != NULL; }
 
-// The first walk of a page's tree makes WebKit build it; its frames then lack the web view's position until the app
-// side has answered, so a page seen for the first time is walked once, and answered for half a second later.
-static void dump_web_now(void *ctx);
-static void dump_web(void) {
-	bool cold = false;
-	for (int i = 0; i < MAXPAGES; i++) {
-		id page = g_pages[i];
-		if (!page) continue;
-		bool known = false;
-		for (int k = 0; k < MAXPAGES; k++) known |= g_warm[k] == page;
-		if (known) continue;
-		cold = true;
-		emitted = 0;
-		g_nelems = 0;
-		g_noccs = 0;
-		g_prune_occluded = false;
-		Rect inf = (Rect){0, 0, 100000, 100000};
-		g_area = screen_area();
-		walk(get(page, "accessibilityRootObjectWrapper"), 0, 1.0, inf, false, inf);
-		for (int k = 0; k < MAXPAGES; k++)
-			if (!g_warm[k]) { g_warm[k] = page; break; }
-	}
-	len = 0;
-	if (cold) dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC), dispatch_get_main_queue(), NULL, dump_web_now);
-	else dump_web_now(NULL);
+// WebKit gives an object's frame in the page's points by itself; for one on the screen it asks the app, which then
+// answers once for every element of the page.
+static bool g_page_points;
+static Rect page_frame(id o) {
+	if (!g_page_points || !responds(o, "_accessibilityRelativeFrame")) return frame_of(o);
+	return SEND(Rect, o, "_accessibilityRelativeFrame")(o, SEL_("_accessibilityRelativeFrame"));
 }
-static void dump_web_now(void *ctx) {
+
+// What is in a frame of the page has its own points, which start at the corner of that frame's content (scrolled, and
+// perhaps drawn larger): where they lie in the page's points.
+static Rect mapped(Map m, Rect f) { return (Rect){m.x + f.x * m.sx, m.y + f.y * m.sy, f.w * m.sx, f.h * m.sy}; }
+static double ratio(double a, double b) {  // screen frames are off by a point in a thousand: no reason to scale
+	double r = b > 0 && a > 0 ? a / b : 1;
+	return fabs(r - 1) < 0.01 ? 1 : r;
+}
+static Rect shown_of(id content) {  // the part of it that the frame shows, in its own points
+	if (!responds(content, "_accessibilityScrollVisibleRect")) return page_frame(content);
+	return SEND(Rect, content, "_accessibilityScrollVisibleRect")(content, SEL_("_accessibilityScrollVisibleRect"));
+}
+static Map frame_map(id content, Rect shown, const Rect *box) {  // box: the whole frame in the page, with its border
+	Map page = g_view->on_screen;
+	Rect c = page_frame(content), on = frame_of(content);
+	Map m = {(on.x - page.x) / page.sx, (on.y - page.y) / page.sy, ratio(on.w / page.sx, c.w), ratio(on.h / page.sy, c.h)};
+	// WebKit gives a corner left of the screen as 0; borders are mostly as wide on the left as on the right
+	if (on.x <= 0 && box) m.x = box->x + (box->w - shown.w * m.sx) / 2 - shown.x * m.sx;
+	return m;
+}
+
+// The elements of a page in g_area. Whether an object is an element is asked last, of those in the area and of what
+// they are in: WebKit works out the text in it to tell, which took two thirds of the time on a long page.
+typedef struct Web { id obj; struct Web *in; int element; Rect frame; } Web;
+static bool web_element(Web *w) {
+	if (w->element < 0) w->element = getb(w->obj, "isAccessibilityElement");
+	return w->element;
+}
+static id g_web_area;  // the content of the page itself; every frame in it has its own
+static void walk_web(id o, Web *in, Map map, int depth) {
+	if (!o || depth > 200 || g_nelems >= MAX_ELEMS) return;
+	g_visits++;
+	Rect f = page_frame(o), area = g_area;
+	const char *role = g_page_points && f.x == 0 && f.y == 0 ? utf8(get(o, "_accessibilityWebRoleAsString")) : NULL;
+	if (role && strcmp(role, "WebArea") == 0) {
+		if (!g_web_area) g_web_area = o;
+		else {
+			Rect shown = shown_of(o);
+			map = frame_map(o, shown, in && in->in ? &in->in->frame : NULL);
+			g_area = rect_intersect(g_area, mapped(map, shown));
+		}
+	}
+	f = mapped(map, f);
+	Web me = {o, in, -1, f};
+	if (f.w > 0 && f.h > 0 && in_area(f) && web_element(&me)) {
+		bool part = false;  // of another element
+		for (Web *w = in; w && !part; w = w->in) part = web_element(w);
+		if (!part) g_elems[g_nelems++] = (Elem){ o, f, false, false, map };
+	} else if (g_area.w > 0) {
+		id kids = get(o, "accessibilityElements");
+		for (unsigned long i = 0, n = count(kids); i < n && me.element <= 0; i++)
+			walk_web(at(kids, i), &me, map, depth + 1);
+	}
+	g_area = area;
+}
+
+// One page, as a window of the answer.
+static void web_page(id root, int view, bool first) {
+	puts_(first ? "{\"class\":\"WebPage\",\"level\":0," : ",{\"class\":\"WebPage\",\"level\":0,");
+	if (view >= 0) {
+		char t[32];
+		snprintf(t, sizeof t, "\"view\":%d,", view);
+		puts_(t);
+	}
+	puts_("\"elements\":[");
+	emitted = 0;
+	g_nelems = 0;
+	g_web_area = nil;
+	walk_web(root, NULL, (Map){0, 0, 1, 1}, 0);
+	for (int e = 0; e < g_nelems; e++) emit(g_elems[e].obj, g_elems[e].frame, g_page_points ? &g_elems[e].page : NULL);
+	puts_("]}");
+}
+
+static void dump_web(void) {
+	char rq[1200];
+	snprintf(rq, sizeof rq, "%s/req-%d", dir, getpid());
+	read_sent(rq);
+	unlink(rq);
 	double t0 = ms_now(), waited = g_sent > 0 ? unix_ms() - g_sent : -1;
 	g_sent = 0;
 	g_visits = 0;
@@ -812,29 +934,40 @@ static void dump_web_now(void *ctx) {
 	char head[256];
 	snprintf(head, sizeof head, "{\"pid\":%d,\"process\":\"WebContent\",\"windows\":[", getpid());
 	puts_(head);
-	int w = 0;
+	id roots[MAXPAGES];
+	Rect size[MAXPAGES];
+	char name[MAXPAGES][40];
+	int n = 0, w = 0;
+	g_page_points = g_nviews > 0;
 	for (int i = 0; i < MAXPAGES; i++) {
-		id page = g_pages[i];
-		if (!page) continue;
-		id root = get(page, "accessibilityRootObjectWrapper");
+		id root = g_pages[i] ? get(g_pages[i], "accessibilityRootObjectWrapper") : nil;
 		if (!root) continue;
-		if (w++) puts_(",");
-		puts_("{\"class\":\"WebPage\",\"level\":0,\"elements\":[");
-		emitted = 0;
-		g_nelems = 0;
-		g_noccs = 0;
-		g_prune_occluded = false;
-		Rect inf = (Rect){0, 0, 100000, 100000};
-		g_area = screen_area();
-		walk(root, 0, 1.0, inf, false, inf);
-		for (int e = 0; e < g_nelems; e++)
-			emit(g_elems[e].obj, g_elems[e].frame);
-		puts_("]}");
+		size[n] = page_frame(root);
+		copy_name(name[n], name_of(g_pages[i]));
+		roots[n++] = root;
 	}
-	putf("],\"ms\":%.0f,\"visits\":%.0f,\"waited\":%.0f}\n", ms_now() - t0, g_visits, waited, 0);
-	char name[64];
-	snprintf(name, sizeof name, "ax-%d.json", getpid());
-	write_file(name, buf, len);
+	for (int v = 0; v < g_nviews && n > 0; v++) {
+		int best = 0;
+		double off = 1e18;
+		for (int i = 0; i < n; i++) {
+			double d = fabs(size[i].w - g_views[v].w) + fabs(size[i].h - g_views[v].h);
+			// two short pages (a tab and the one it was opened from) are both as large as the web view
+			if (name[i][0]) d += strcmp(name[i], g_views[v].name) ? 1e9 : -1e9;
+			if (d < off) { off = d; best = i; }
+		}
+		g_view = &g_views[v];
+		g_area = g_view->area;
+		web_page(roots[best], v, w++ == 0);
+	}
+	if (!g_nviews) {  // asked by an app that does not tell where its pages are (it runs an older hook)
+		g_area = screen_area();
+		for (int i = 0; i < n; i++) web_page(roots[i], -1, w++ == 0);
+	}
+	g_page_points = false;
+	putf("],\"count\":%.0f,\"ms\":%.0f,\"visits\":%.0f,\"waited\":%.0f}\n", g_main ? atomic_load(&g_main->count) : 0, ms_now() - t0, g_visits, waited);
+	char file[64];
+	snprintf(file, sizeof file, "ax-%d.json", getpid());
+	write_file(file, buf, len);
 }
 
 // Visible windows in this process: UIApplication.windows can be empty or contain only a system
@@ -981,24 +1114,21 @@ static const char *window_orientation(id win) {
 	}
 }
 
-static void dump(void *ctx) {
+// Whether something was asked of this process that may have changed the screen (it reads it, too, when asked to).
+static bool dump(void) {
 	char rq[1200];
 	snprintf(rq, sizeof rq, "%s/req-%d", dir, getpid());
-	bool sb = !strcmp(getprogname(), "SpringBoard"), web = is_webcontent();
 	// two signals in a row arrive as one: after a request of another kind, the elements when they were asked for too
-	bool other = sb ? request() : !web && app_request();
-	if (other && access(rq, F_OK) != 0) return;
+	bool other = !strcmp(getprogname(), "SpringBoard") ? request() : app_request();
+	if (other && access(rq, F_OK) != 0) return true;
 	len = 0;
 	emitted = 0;
 	read_sent(rq);
 	unlink(rq);
-	if (web) {
-		dump_web();
-		return;
-	}
 	double t0 = ms_now(), waited = g_sent > 0 ? unix_ms() - g_sent : -1;
 	g_sent = 0;
 	g_visits = 0;
+	bool sb = !strcmp(getprogname(), "SpringBoard");
 	bool behind_app = sb && write_front();
 	id app = SEND(id, (id)objc_getClass("UIApplication"), "sharedApplication")((id)objc_getClass("UIApplication"), SEL_("sharedApplication"));
 	char head[256];
@@ -1026,7 +1156,7 @@ static void dump(void *ctx) {
 		id modal = read_window(win);
 		for (int e = 0; e < g_nelems; e++) {
 			if (g_elems[e].occluded) continue;
-			emit(g_elems[e].obj, g_elems[e].frame);
+			emit(g_elems[e].obj, g_elems[e].frame, NULL);
 		}
 		puts_("],\"switches\":[");
 		g_nswitches = 0;
@@ -1035,24 +1165,29 @@ static void dump(void *ctx) {
 		if (modal) puts_(",\"modal\":true");
 		puts_("}");
 	}
-	putf("],\"ms\":%.0f,\"visits\":%.0f,\"waited\":%.0f,\"webviews\":[", ms_now() - t0, g_visits, waited, 0);
-	for (int i = 0; i < g_nwebviews; i++)
-	{
-		char t[160];
-		int n = snprintf(t, sizeof t, "%s[%.1f,%.1f,%.1f,%.1f]", i ? "," : "", g_webviews[i].x, g_webviews[i].y,
-			g_webviews[i].w, g_webviews[i].h);
-		put(t, n);
+	putf("],\"count\":%.0f,\"ms\":%.0f,\"visits\":%.0f,\"waited\":%.0f,\"webviews\":[", g_main ? atomic_load(&g_main->count) : 0, ms_now() - t0, g_visits, waited);
+	for (int i = 0; i < g_nwebviews; i++) {
+		if (i) puts_(",");
+		putf("[%.1f,%.1f,%.1f,%.1f]", g_webviews[i].frame.x, g_webviews[i].frame.y, g_webviews[i].frame.w, g_webviews[i].frame.h);
 	}
 	puts_("],\"webview_pids\":[");
 	int wp = 0;
 	for (int i = 0; i < g_nwebviews; i++) {
-		int wpid = g_webview_pids[i];
+		int wpid = g_webviews[i].pid;
 		if (wpid <= 0) continue;
 		bool dup = false;
-		for (int j = 0; j < i; j++) if (g_webview_pids[j] == wpid) { dup = true; break; }
+		for (int j = 0; j < i; j++) if (g_webviews[j].pid == wpid) { dup = true; break; }
 		if (dup) continue;
 		char t[32];
 		int n = snprintf(t, sizeof t, "%s%d", wp++ ? "," : "", wpid);
+		put(t, n);
+	}
+	puts_("],\"pages\":[");
+	for (int i = 0; i < g_nwebviews; i++) {
+		WebView *v = &g_webviews[i];
+		char t[256];
+		int n = snprintf(t, sizeof t, "%s{\"pid\":%d,\"name\":\"%s\",\"origin\":[%.2f,%.2f],\"scale\":[%.6f,%.6f],\"size\":[%.1f,%.1f]}",
+			i ? "," : "", v->pid, v->name, v->x, v->y, v->sx, v->sy, v->w, v->h);
 		put(t, n);
 	}
 	puts_("],\"hosted_scenes\":[");
@@ -1087,21 +1222,62 @@ static void dump(void *ctx) {
 	if (sb) snprintf(name, sizeof name, "ax-springboard.json");
 	else snprintf(name, sizeof name, "ax-%d.json", getpid());
 	write_file(name, buf, len);
+	return other;
 }
 
-// An idle WebContent process took seconds to run work queued for its main thread (its run loop did not wake for the
-// main dispatch queue): there the signal is taken on another thread, which wakes the main run loop itself.
-static void asked_web(void *ctx) {
-	void *(*get_main)(void) = dlsym(RTLD_DEFAULT, "CFRunLoopGetMain");
-	void (*perform)(void *, const void *, void (^)(void)) = dlsym(RTLD_DEFAULT, "CFRunLoopPerformBlock");
-	void (*wake)(void *) = dlsym(RTLD_DEFAULT, "CFRunLoopWakeUp");
-	const void **common = dlsym(RTLD_DEFAULT, "kCFRunLoopCommonModes");
-	if (!get_main || !perform || !wake || !common) {
-		dispatch_async_f(dispatch_get_main_queue(), NULL, dump);
+static void (*g_wake)(void *);
+static void *_Atomic g_main_loop;  // once it runs
+static _Atomic bool g_asked;
+static void answer(void) {
+	if (!atomic_exchange(&g_asked, false)) return;
+	if (is_webcontent()) dump_web();
+	// at the end of a pass Core Animation has drawn: what changes now is drawn at the end of the next one
+	else if (dump()) g_wake(atomic_load(&g_main_loop));
+}
+
+// The main thread's run loop calls this at the end of each pass, after all else it does there (Core Animation's commit
+// too), and as it wakes for the next one. Answers are written at the end of a pass, so they hold all it changed.
+#define BEFORE_WAITING (1ul << 5)
+#define AFTER_WAITING (1ul << 6)
+static void main_thread(void *observer, unsigned long activity, void *info) {
+	if (activity == AFTER_WAITING) {
+		if (g_main) atomic_fetch_or(&g_main->count, 1);
 		return;
 	}
-	perform(get_main(), *common, ^{ dump(NULL); });
-	wake(get_main());
+	if (g_main) atomic_store(&g_main->count, (atomic_load(&g_main->count) + 2) & ~1u);
+	answer();
+}
+
+// The signal is taken on another thread, which wakes the main run loop itself: an idle WebContent process took seconds
+// to run work queued for its main thread (its run loop did not wake for the main dispatch queue).
+static void (*g_perform)(void *, const void *, void (^)(void));
+static const void *g_common_modes;
+static void asked(void *ctx) {
+	atomic_store(&g_asked, true);
+	void *loop = atomic_load(&g_main_loop);
+	if (!loop) return;  // answered at the end of its first pass
+	g_perform(loop, g_common_modes, ^{});
+	g_wake(loop);
+	// a run loop that always has work does not come to the end of a pass
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		if (!atomic_load(&g_asked)) return;
+		g_perform(loop, g_common_modes, ^{ answer(); });
+		g_wake(loop);
+	});
+}
+static void main_loop_runs(void *ctx) {
+	void *(*get_main)(void) = dlsym(RTLD_DEFAULT, "CFRunLoopGetMain");
+	void *(*observer)(void *, unsigned long, bool, long, void (*)(void *, unsigned long, void *), void *) =
+		dlsym(RTLD_DEFAULT, "CFRunLoopObserverCreate");
+	void (*add)(void *, void *, const void *) = dlsym(RTLD_DEFAULT, "CFRunLoopAddObserver");
+	const void **common = dlsym(RTLD_DEFAULT, "kCFRunLoopCommonModes");
+	g_perform = dlsym(RTLD_DEFAULT, "CFRunLoopPerformBlock");
+	g_wake = dlsym(RTLD_DEFAULT, "CFRunLoopWakeUp");
+	if (!get_main || !observer || !add || !common || !g_perform || !g_wake) return;
+	if (open_bell()) g_main = claim_main();
+	g_common_modes = *common;
+	add(get_main(), observer(NULL, BEFORE_WAITING | AFTER_WAITING, true, 0x7fffffff, main_thread, NULL), g_common_modes);
+	atomic_store(&g_main_loop, get_main());
 }
 
 // SIGUSR2's default action ends the process, and until the source is registered (another thread does it) the signal is
@@ -1121,12 +1297,13 @@ static void start(void) {
 	strncat(dir, "/tmp/agent-sim", sizeof dir - strlen(dir) - 1);
 	mkdir(dir, 0755);
 	signal(SIGUSR2, SIG_IGN);
-	bool web = is_webcontent();
 	dispatch_source_t s = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGUSR2, 0,
-		web ? dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0) : dispatch_get_main_queue());
-	dispatch_source_set_event_handler_f(s, web ? asked_web : dump);
+		dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
+	dispatch_source_set_event_handler_f(s, asked);
 	dispatch_source_set_registration_handler_f(s, ready);
 	dispatch_resume(s);
+	// not before: this runs while the process is being loaded, before CoreFoundation is set up
+	dispatch_async_f(dispatch_get_main_queue(), NULL, main_loop_runs);
 }
 
 static void added(const struct mach_header *mh, intptr_t slide) {
