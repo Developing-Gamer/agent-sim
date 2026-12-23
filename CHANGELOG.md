@@ -166,6 +166,10 @@ Memory and CPU
   takes 8% fewer CPU cycles and an app's start 5% fewer.
 - The watchdog beside each phone uses about 0.001 cores instead of 0.03: it no longer starts about two hundred processes
   every five seconds. The memory watcher beside each phone looks at that phone only, with about a third of the CPU.
+- That watcher forgets the processes that have ended. It read a file for each of them every two seconds: 3% of a core
+  after two days of use.
+- A test run no longer leaves a file of 65 KB behind that each later update of the pre-translated image read. Setup
+  removes the ones that are there.
 - A phone stops daemons and extensions it no longer uses: 0.4 to 0.6 GB less at rest, and 1.6 to 2.4 GB instead of 2.5
   to 4.4 GB after eight apps were used.
 - On kernels before 6.14 (Ubuntu 24.04's 6.8) a phone takes 260 to 380 MB less memory: each program kept the page

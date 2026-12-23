@@ -1,0 +1,38 @@
+The memory watcher forgets processes that ended
+
+Darling keeps a file for each process of a phone that says whether it is suspended or idle, and x86Sim's jetsam.py
+(GPL-3.0-or-later) reads all of them every 2 s. Nothing removed those of processes that had ended before the next boot.
+x86Sim counted 8985 after 42 h; that many take 3% of a core here. Those of ended processes are now removed every 30 s.
+
+From x86Sim 82b8db45.
+
+--- a/cli/libexec/jetsam.py
++++ b/cli/libexec/jetsam.py
+@@ -451,6 +451,9 @@
+     _known.update(known)
+     if full:
+         check_cgroup(known)
++        if out:   # (none at all: the container is gone, and this list says nothing about the next one's marks)
++            prune_marks(DIR, out, now)
++            prune_marks(JDIR, out, now)
+     return out
+ 
+ 
+@@ -477,6 +480,17 @@
+     except OSError:
+         pass
+     return out
++
++
++def prune_marks(d, live, now):
++    """Removes the files in d of processes that ended: nothing else does before the next boot, and every sweep reads them
++    all. One written in the last NS_KEEP s may be of a process that started since `live` was read."""
++    for pid, (mt, _) in marks(d).items():
++        if pid not in live and now - mt > NS_KEEP:
++            try:
++                os.unlink(os.path.join(d, str(pid)))
++            except OSError:
++                pass
+ 
+ 
+ def _start_of(lpid):
