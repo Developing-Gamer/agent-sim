@@ -258,6 +258,10 @@ pub fn field_tapped(dev: &Device, at: (f64, f64)) {
 pub struct Page {
     answers: Option<Answers>,
     pids: Vec<u32>,
+    /// when the field was tapped
+    tapped: Option<SystemTime>,
+    /// Whether no field at all has the cursor, as the screen says: the tap was lost.
+    pub nowhere: bool,
 }
 
 impl Page {
@@ -275,15 +279,26 @@ impl Page {
         }
         Ok(())
     }
+
+    /// Waits until the page is done with giving the field the cursor and has moved for the keyboard, for up to FOCUS from
+    /// the tap on. Keys reach it from then on.
+    pub fn rests(&self) {
+        if let (Some(answers), false) = (&self.answers, self.pids.is_empty()) {
+            let since = self.tapped.and_then(|t| t.elapsed().ok());
+            let left = FOCUS.saturating_sub(since.unwrap_or_default());
+            answers.rests(&self.pids, DONE, left.max(2 * DONE));
+        }
+    }
 }
 
-/// Waits until the text field that was tapped has the cursor, and its page is done with giving it to it, for up to FOCUS
-/// from the tap on (a field that is neither UIKit's nor a web page's does not say so). None when another field still
-/// has it after ELSEWHERE.
+/// Waits until the text field that was tapped has the cursor, for up to FOCUS from the tap on (a field that is neither
+/// UIKit's nor a web page's does not say so). None when another field still has it after ELSEWHERE.
 pub fn focus(dev: &Device) -> Option<Page> {
     let mut page = Page {
         answers: Answers::open(dev).ok(),
         pids: Vec::new(),
+        tapped: None,
+        nowhere: false,
     };
     let tapped = file(dev, "field-tapped").ok().and_then(|f| {
         let at = std::fs::metadata(&f).ok()?.modified().ok()?;
@@ -292,6 +307,7 @@ pub fn focus(dev: &Device) -> Option<Page> {
     let Some((field, at)) = tapped else {
         return Some(page);
     };
+    page.tapped = Some(at);
     let left = |most: Duration| most.checked_sub(at.elapsed().ok()?);
     let known = left(FOCUS).filter(|_| !field.is_empty());
     let mut watch = known.and_then(|_| ax::Watch::new(dev).ok());
@@ -301,13 +317,11 @@ pub fn focus(dev: &Device) -> Option<Page> {
             std::thread::sleep(time);
             break;
         };
-        most = match watch.look().ok().and_then(|s| s.has_focus(&field)) {
+        let said = watch.look().ok().map(|s| s.has_focus(&field));
+        page.nowhere = said == Some(None);
+        most = match said.flatten() {
             Some(true) => {
                 page.pids = watch.who();
-                if let Some(answers) = &page.answers {
-                    let time = left(FOCUS).unwrap_or_default().max(2 * DONE);
-                    answers.rests(&page.pids, DONE, time);
-                }
                 return Some(page);
             }
             Some(false) => ELSEWHERE,

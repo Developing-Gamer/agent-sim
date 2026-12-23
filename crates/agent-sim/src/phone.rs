@@ -2,7 +2,9 @@
 //! scripts.
 
 use crate::device::Device;
+use crate::hook::Answers;
 use anyhow::{Context, Result, bail};
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::io::Write;
 use std::os::unix::net::UnixStream;
@@ -346,7 +348,7 @@ pub fn springboard_answers(dev: &Device) -> Option<bool> {
 /// The phone's touch and key input, which waits for the watchdog when backboardd has stopped serving it.
 pub fn hid(dev: &Device) -> crate::input::Hid {
     let unit = format!("agent-sim-watch-{}", dev.name());
-    crate::input::Hid::new(dev.hid_socket()).with_watchdog(dev.healing_marker(), move || {
+    let watched = move || {
         // (with AGENT_SIM_WATCH=0 the unit only pauses the phone and brings nothing back)
         Command::new("systemctl")
             .args(["--user", "show", "-p", "ActiveState,Environment", &unit])
@@ -355,7 +357,15 @@ pub fn hid(dev: &Device) -> crate::input::Hid {
                 let s = String::from_utf8_lossy(&o.stdout);
                 s.contains("ActiveState=active") && !s.contains("AGENT_SIM_WATCH=0")
             })
-    })
+    };
+    let (dev, apps) = (dev.clone(), OnceCell::new());
+    crate::input::Hid::new(dev.hid_socket())
+        .with_watchdog(dev.healing_marker(), watched)
+        .telling_apps(move |held| {
+            if let Some(apps) = apps.get_or_init(|| Answers::open(&dev).ok()) {
+                apps.key_held(held);
+            }
+        })
 }
 
 /// Whether the phone's touch socket (simhid, served by backboardd) takes a connection.

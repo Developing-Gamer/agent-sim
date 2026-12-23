@@ -41,6 +41,8 @@ typedef struct { double x, y; } Pt;
 #define CLS_(s) ({ static Class cls_; if (__builtin_expect(!cls_, 0)) cls_ = objc_getClass(s); cls_; })
 #define SEND(r, o, s, ...) ((r (*)(id, SEL, ##__VA_ARGS__))objc_msgSend)
 
+id objc_storeWeak(id *, id), objc_loadWeakRetained(id *);
+void objc_release(id);
 static bool responds_(id o, SEL s) { return o && SEND(bool, o, "respondsToSelector:", SEL)(o, SEL_("respondsToSelector:"), s); }
 static id get_(id o, SEL s) { return responds_(o, s) ? SEND(id, o, s)(o, s) : nil; }
 static bool getb_(id o, SEL s) { return responds_(o, s) ? SEND(bool, o, s)(o, s) : false; }
@@ -559,7 +561,10 @@ typedef struct {
 	_Atomic uint32_t answers;  // the bell: counted up for each answer
 	_Atomic uint32_t passes;   // counted up as any process's `count` becomes even, while somebody watches:
 	_Atomic uint64_t watched;  // until then (Unix ms)
-	uint32_t unused[12];
+	_Atomic uint32_t keys;     // counted up as this process is done with a key that was let go (0: no hook counts them):
+	_Atomic uint32_t keys_of;
+	_Atomic uint64_t let_go;   // no key is held, whatever a busy app still believes: until then (Unix ms)
+	uint32_t unused[8];
 	Main main[MAIN_SLOTS];  // a process's is one of the MAIN_TRIES from its pid modulo MAIN_SLOTS on
 } Bell;
 _Static_assert(sizeof(Bell) == 4096, "the CLI (hook.rs) knows this layout");
@@ -1012,16 +1017,20 @@ static id app_windows(id app) {
 	return count(arr) ? arr : wins;
 }
 
-// An app: "fill\n<x> <y> <replace>\n<text>": the text field at x, y (the app's points) takes focus and the text, with no
-// tap and no wait for focus to arrive: the view hit there, or the nearest view above it that takes text input, is made
-// first responder, its text selected first with replace 1, and the text inserted as the keyboard inserts it. The
-// answer: "ok <class> <x> <y> <w> <h>" (the field's screen frame, to check it is the one meant), "web" (a web page's
-// field: WebKit's content view takes the focus, not the page's input) or "no-field".
+// An app: "fill\n<x> <y> <replace> <keys>\n<text>": the text field at x, y (the app's points) takes focus and the text,
+// with no tap and no wait for focus to arrive: the view hit there, or the nearest view above it that takes text input, is
+// made first responder, its text selected first with replace 1, and the text inserted as the keyboard inserts it. What a
+// Return does in a field of one line, or at the end, only a key does: with keys 1, agent-sim presses it and types on from
+// there. The answer: "ok <class> <x> <y> <w> <h> <bytes>" (the field's screen frame, to check it is the one meant, and how
+// much of the text went in), "web" (a web page's field: WebKit's content view takes the focus, not the page's input) or
+// "no-field".
+static bool is_web(id field) { return field && strstr(object_getClassName(field), "WKContentView"); }
+static id g_web;  // the content view "web" was answered for last (a weak reference)
 static void fill(char *req, const char *answer) {
 	double x = 0, y = 0;
-	int replace = 0;
+	int replace = 0, keys = 0;
 	char *text = strchr(req, '\n');
-	if (!text || sscanf(req, "%lf %lf %d", &x, &y, &replace) < 2) {
+	if (!text || sscanf(req, "%lf %lf %d %d", &x, &y, &replace, &keys) < 2) {
 		write_file(answer, "unknown", 7);
 		return;
 	}
@@ -1050,18 +1059,86 @@ static void fill(char *req, const char *answer) {
 		write_file(answer, "no-field", 8);
 		return;
 	}
-	if (strstr(object_getClassName(field), "WKContentView")) {
+	if (is_web(field)) {
+		objc_storeWeak(&g_web, field);
 		write_file(answer, "web", 3);
 		return;
 	}
 	if (!getb(field, "isFirstResponder")) SEND(bool, field, "becomeFirstResponder")(field, SEL_("becomeFirstResponder"));
 	if (replace && responds(field, "selectAll:")) SEND(void, field, "selectAll:", id)(field, SEL_("selectAll:"), nil);
-	if (*text) SEND(void, field, "insertText:", id)(field, SEL_("insertText:"), nsstring(text));
+	size_t bytes = strlen(text);
+	if (keys && !kind(field, "UITextView")) bytes = strcspn(text, "\n");
+	else while (keys && bytes && text[bytes - 1] == '\n') bytes--;
+	text[bytes] = 0;
+	if (bytes) SEND(void, field, "insertText:", id)(field, SEL_("insertText:"), nsstring(text));
 	else if (replace && responds(field, "deleteBackward")) SEND(void, field, "deleteBackward")(field, SEL_("deleteBackward"));
 	Rect f = frame_of(field);
 	char out[256];
-	int n = snprintf(out, sizeof out, "ok %s %.1f %.1f %.1f %.1f", object_getClassName(field), f.x, f.y, f.w, f.h);
+	int n = snprintf(out, sizeof out, "ok %s %.1f %.1f %.1f %.1f %zu", object_getClassName(field), f.x, f.y, f.w, f.h, bytes);
 	write_file(answer, out, n);
+}
+
+// An app: "web <replace> <a key follows>\n<text>": text for the field that has the cursor in the page `fill` answered
+// "web" for, after that field was tapped: in place of what it holds, or at its end, as in a field of UIKit's. WebKit
+// hands the page what it is given in this order, so the text can follow at once, and needs no keyboard on the screen yet.
+// "ok" is answered once the page is done with it (it is when it is done with one more command, which means nothing to
+// WebKit), or after WEB_TEXT ms: an app that brings up its first keyboard does nothing else for seconds. Before a key,
+// which comes after the text in any case, it is answered once that view would get it. "no-field": the page is gone.
+#define WEB_TEXT 500
+struct Reply { _Atomic int users; _Atomic bool said; char to[64]; };
+static void reply(struct Reply *r, const char *what) {
+	if (!atomic_exchange(&r->said, true)) write_file(r->to, what, strlen(what));
+	if (atomic_fetch_sub(&r->users, 1) == 1) free(r);
+}
+static void reply_when_first(struct Reply *r, int looks) {
+	id field = objc_loadWeakRetained(&g_web);
+	bool waits = looks && field && !getb(field, "isFirstResponder");
+	objc_release(field);
+	if (!waits) return reply(r, "ok");
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+		reply_when_first(r, looks - 1);
+	});
+}
+static void web_text(char *req, const char *answer) {
+	const char *edit = "_executeEditCommand:argument:completion:";
+	int replace = 0, key = 0;
+	id field = objc_loadWeakRetained(&g_web), page = field ? get(field, "webView") : nil;
+	char *text = strchr(req, '\n');
+	struct Reply *r = calloc(1, sizeof *r);
+	if (!r || !text || sscanf(req, "%d %d", &replace, &key) < 1 || !page || !responds(page, edit)) {
+		write_file(answer, "no-field", 8);
+		objc_release(field);
+		free(r);
+		return;
+	}
+	text++;
+	snprintf(r->to, sizeof r->to, "%s", answer);
+	SEL s = SEL_(edit);
+	const char *place = replace ? "SelectAll" : "MoveToEndOfDocument";
+	SEND(void, page, edit, id, id, void (^)(bool))(page, s, nsstring(place), nil, ^(bool done) {});
+	if (*text) SEND(void, field, "insertText:", id)(field, SEL_("insertText:"), nsstring(text));
+	else if (replace) SEND(void, field, "deleteBackward")(field, SEL_("deleteBackward"));
+	if (key) {
+		r->users = 1;
+		reply_when_first(r, 200);
+	} else {
+		r->users = 2;
+		SEND(void, page, edit, id, id, void (^)(bool))(page, s, nsstring("AgentSimDone"), nil, ^(bool done) { reply(r, "ok"); });
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, WEB_TEXT * NSEC_PER_MSEC),
+			dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ reply(r, "ok"); });
+	}
+	objc_release(field);
+}
+
+// What text goes into: the field that has focus, or nil.
+static id typed_into(void) {
+	id app = SEND(id, (id)objc_getClass("UIApplication"), "sharedApplication")((id)objc_getClass("UIApplication"), SEL_("sharedApplication"));
+	id wins = app_windows(app);
+	for (unsigned long i = 0, m = count(wins); i < m; i++) {
+		id r = get(at(wins, i), "firstResponder");
+		if (r && responds(r, "insertText:")) return r;
+	}
+	return nil;
 }
 
 // An app: text for the field that has focus, in cmd-<pid>.txt ("insert\n<text>"), inserted as the software
@@ -1072,26 +1149,28 @@ static bool app_request(void) {
 	snprintf(path, sizeof path, "%s/cmd-%d.txt", dir, getpid());
 	FILE *f = fopen(path, "r");
 	if (!f) return false;
-	static char req[65536];
-	size_t n = fread(req, 1, sizeof req - 1, f);
+	static char *req; // kept until the next one: as long as the text in it
+	struct stat st = {0};
+	fstat(fileno(f), &st);
+	free(req);
+	if ((req = calloc(1, (size_t)st.st_size + 1))) fread(req, 1, (size_t)st.st_size, f);
 	fclose(f);
+	if (!req) return false;
 	if (unlink(path)) return false; // agent-sim took it back, and types the text another way
-	req[n] = 0;
 	snprintf(name, sizeof name, "answer-%d.txt", getpid());
 	if (!strncmp(req, "fill\n", 5)) {
 		fill(req + 5, name);
+		return true;
+	}
+	if (!strncmp(req, "web ", 4)) {
+		web_text(req + 4, name);
 		return true;
 	}
 	if (strncmp(req, "insert\n", 7)) {
 		write_file(name, "unknown", 7);
 		return true;
 	}
-	id app = SEND(id, (id)objc_getClass("UIApplication"), "sharedApplication")((id)objc_getClass("UIApplication"), SEL_("sharedApplication"));
-	id wins = app_windows(app), responder = nil;
-	for (unsigned long i = 0, m = count(wins); i < m && !responder; i++) {
-		id r = get(at(wins, i), "firstResponder");
-		if (r && responds(r, "insertText:")) responder = r;
-	}
+	id responder = typed_into();
 	if (!responder) {
 		write_file(name, "no-field", 8);
 		return true;
@@ -1247,8 +1326,6 @@ static void answer(void) {
 //
 // Such a page often owes a commit when it goes to sleep, too, and the app then waits for it at 60 frames a second. Its
 // display link stops after a few of them; the commit, when it comes, starts it again as every commit does.
-id objc_storeWeak(id *, id), objc_loadWeakRetained(id *);
-void objc_release(id);
 static bool is_unseen(id view) {  // a web view whose page nobody sees: its process is not in the foreground
 	if (!get(view, "window")) return true;
 	return responds(view, "_webProcessState") && getl(view, "_webProcessState") != 1;
@@ -1290,10 +1367,35 @@ static bool take_over(Class c, SEL s, void *with, void *was) {
 	if (m) *(IMP *)was = method_setImplementation(m, (IMP)with);
 	return m != NULL;
 }
-static void leave_unseen_pages_alone(void) {  // once WebKit is loaded
+
+// When an app is done with a key. Text comes to it by a shorter way (`insert`) than a key that was pressed before it, and
+// must not overtake that. A key for a web page goes to the page's process, and the app hears back when what the key does
+// is done. Any other is done with when the app's call returns. (More processes than the one with the field get a key.)
+static void (*g_key_event)(id, SEL, id), (*g_page_key)(id, SEL, id, bool);
+static bool counts_keys(void) { return atomic_load(&g_bell->keys_of) == (uint32_t)getpid(); }
+static void key_event(id app, SEL s, id event) {
+	static bool pressed;  // (an app is also told that keys were let go which nobody had pressed)
+	bool down = getb(event, "_isKeyDown"), done = pressed && !down && counts_keys() && !is_web(typed_into());
+	pressed = down;
+	g_key_event(app, s, event);
+	if (done) count_up(&g_bell->keys);
+}
+// A key that is held repeats, and an app that is busy hears late that one was let go: a single Return went on through three
+// fields. agent-sim knows, and says so (`let_go`). Phase 1 is the press itself.
+static bool (*g_may_repeat)(id, SEL, id, unsigned long);
+static bool may_repeat(id app, SEL s, id action, unsigned long phase) {
+	return (phase < 2 || unix_ms() >= atomic_load(&g_bell->let_go)) && g_may_repeat(app, s, action, phase);
+}
+static void page_key(id view, SEL s, id event, bool handled) {
+	g_page_key(view, s, event, handled);
+	if (counts_keys() && (int)getl(event, "type") == 5) count_up(&g_bell->keys);  // let go (WebEventKeyUp)
+}
+
+static void look_after_web_views(void) {  // once WebKit is loaded
 	static bool on;
 	if (on || !CLS_("WKWebView")) return;
 	on = true;
+	if (open_bell()) take_over(CLS_("WKContentView"), SEL_("_didHandleKeyEvent:eventWasHandled:"), page_key, &g_page_key);
 	take_over(CLS_("WKWebView"), SEL_("_layerTreeCommitComplete"), commit_complete, &g_commit_complete);
 	Class link = CLS_("WKDisplayLinkHandler");
 	if (link && class_getInstanceMethod(link, SEL_("pause")) &&
@@ -1342,7 +1444,14 @@ static void main_loop_runs(void *ctx) {
 	g_perform = dlsym(RTLD_DEFAULT, "CFRunLoopPerformBlock");
 	g_wake = dlsym(RTLD_DEFAULT, "CFRunLoopWakeUp");
 	if (!get_main || !observer || !add || !common || !g_perform || !g_wake) return;
-	if (open_bell()) g_main = claim_main();
+	if (open_bell()) {
+		g_main = claim_main();
+		uint32_t none = 0;
+		Class app = objc_getClass("UIApplication");
+		if (take_over(app, SEL_("handleKeyUIEvent:"), key_event, &g_key_event))
+			atomic_compare_exchange_strong(&g_bell->keys, &none, 1);
+		take_over(app, SEL_("shouldBeginCurrentRepetitionOfRepeatedAction:forPhase:"), may_repeat, &g_may_repeat);
+	}
 	g_common_modes = *common;
 	add(get_main(), observer(NULL, BEFORE_WAITING | AFTER_WAITING, true, 0x7fffffff, main_thread, NULL), g_common_modes);
 	atomic_store(&g_main_loop, get_main());
@@ -1377,7 +1486,7 @@ static void start(void) {
 static bool g_all_added;  // the libraries the process started with
 static void added(const struct mach_header *mh, intptr_t slide) {
 	static bool on;
-	if (g_all_added) leave_unseen_pages_alone();
+	if (g_all_added) look_after_web_views();
 	if (on) return;
 	if (is_webcontent()) {
 		Class c = objc_getClass("WKAccessibilityWebPageObject");
@@ -1399,5 +1508,5 @@ __attribute__((constructor)) static void init(void) {
 	signal(SIGUSR2, SIG_IGN);
 	_dyld_register_func_for_add_image(added);
 	g_all_added = true;
-	leave_unseen_pages_alone();
+	look_after_web_views();
 }
