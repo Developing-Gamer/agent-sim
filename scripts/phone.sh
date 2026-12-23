@@ -169,9 +169,11 @@ LEAN_JOBS="com.apple.sleepd com.apple.assetsd com.apple.passd com.apple.financed
 # (Apple Account: Sign in with Apple and Settings' account sign-in fail without it, not in x86Sim's lists), so
 # apps under test find what they find on a device (docs/BENCHMARKS.md has the cost: a few seconds of boot, about
 # 300 MB and 0.2 cores at rest). =lean: only the services the built-in apps need to open.
-# PosterBoard is x86Sim's `wallpaper` feature, off by default: the phone shows a still picture of its wallpaper, and the
-# live one, the wallpaper gallery and StandBy's backdrop need {"features": {"wallpaper": true}} in the phone's
-# features.json. With it off PosterBoard runs only at a boot that finds no such picture yet (patches/x86sim/0022).
+# PosterBoard is x86Sim's `wallpaper` feature, off by default: the live wallpaper, the wallpaper gallery and StandBy's
+# backdrop need {"features": {"wallpaper": true}} in the phone's features.json. With it off x86Sim would run PosterBoard
+# at a boot that finds no still picture of the wallpaper yet, as a new phone's first one: a fifth of that boot's CPU time,
+# for a picture as black as the home screen is without one, and a lock screen whose clock looks like glass
+# (A64_WALLPAPER_PICTURE=0, patches/x86sim/0023).
 # Five of all these are there because what looks for them does not take no for an answer. HomeKit's homed asked for
 # rapportd's com.apple.CompanionLink two minutes after the boot and twice as often every two minutes from then on: 100 000
 # times a minute after 40 minutes, with more than a core and 1 GB. Maps asked for navd 1600 times a second for as long as
@@ -508,7 +510,7 @@ start)
 	passthrough=()
 	while IFS='=' read -r name _; do
 		case $name in
-		X86SIM_METAL | LP_NUM_THREADS | A64_JOBS | A64_BOOTWATCH | A64_APP_ACCESSIBILITY) ;;
+		X86SIM_METAL | LP_NUM_THREADS | A64_JOBS | A64_BOOTWATCH | A64_APP_ACCESSIBILITY | A64_WALLPAPER_PICTURE) ;;
 		VK_ICD_FILENAMES | SIMFB_RING | X86SIM_IO_MAX) ;;
 		X86SIM_* | A64_* | LP_* | VK_* | MESA_* | SIMFB_* | DSERVER_*) passthrough+=(--setenv="$name") ;;
 		esac
@@ -564,6 +566,7 @@ start)
 		--setenv=A64_JOBS="${A64_JOBS:-slim}" \
 		--setenv=A64_BOOTWATCH="${A64_BOOTWATCH:-0}" \
 		--setenv=A64_APP_ACCESSIBILITY="${A64_APP_ACCESSIBILITY:-1}" \
+		--setenv=A64_WALLPAPER_PICTURE="${A64_WALLPAPER_PICTURE:-0}" \
 		--setenv=X86SIM_IO_MAX="${X86SIM_IO_MAX:-0}" \
 		bash -c 'ulimit -Sn "$(ulimit -Hn)" 2>/dev/null; exec "$@"' phone-nofile \
 		"$X" shell -c "A64_DEVICE=$DIR A64_KEEP=1 SECS=315360000 cli/libexec/arm64/boot-a64.sh ${AGENT_SIM_EXTRA_JOBS-$DEFAULT_EXTRA_JOBS}"

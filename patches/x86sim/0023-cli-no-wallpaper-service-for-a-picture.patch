@@ -1,0 +1,23 @@
+A new phone need not start the wallpaper service for a picture
+
+x86Sim's boot-a64.sh (GPL-3.0-or-later) keeps PosterBoard out of a boot when the phone's `wallpaper` feature is off,
+except when there is no saved picture of the wallpaper for the phone's screen: then it runs once to make one. Beside
+SpringBoard's start it sets up every wallpaper iOS comes with, in a dozen extensions, a fifth of the CPU time of a new
+phone's first boot. On agent-sim's phones the picture it makes is black, as the home screen is without one; what a phone
+misses without it is the glass look of the lock screen's clock, which is drawn plainly then. A64_WALLPAPER_PICTURE=0 has
+the script leave it out. Without it nothing changes.
+
+--- a/cli/libexec/arm64/boot-a64.sh
++++ b/cli/libexec/arm64/boot-a64.sh
+@@ -587,8 +587,10 @@
+ # PosterKit keys by the screen. A phone made from another model's data (every new phone copies the main phone's) has
+ # none for its own screen and its home was black (iPhone 18 Pro Max from an iPhone 17's data). Such a boot runs the
+ # wallpaper's jobs once: PosterBoard renders and saves this screen's snapshot, later boots find it and stay without.
++# A64_WALLPAPER_PICTURE=0: no boot does. PosterBoard sets up every wallpaper iOS comes with before it draws one; where the
++# picture comes out black, all a phone misses without it is the glass look of the clock on the lock screen.
+ note = ""
+-if not on.get("wallpaper"):
++if not on.get("wallpaper") and os.environ.get("A64_WALLPAPER_PICTURE") != "0":
+ 	env = dict(l.rstrip("\n").split("=", 1) for l in open(os.path.join(sys.argv[3], "sim.env")) if "=" in l)
+ 	try:
+ 		want = {(int(float(env["SIMULATOR_MAINSCREEN_WIDTH"])), int(float(env["SIMULATOR_MAINSCREEN_HEIGHT"])))}
