@@ -6,6 +6,7 @@
 use crate::device::Device;
 use crate::hook::Answers;
 use crate::phone;
+use crate::refs;
 use crate::ring::Ring;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -95,6 +96,49 @@ pub struct Snapshot {
     /// whom it was read from (None when one of them does not count, or did not answer)
     #[serde(skip)]
     pub seen: Option<Seen>,
+    /// when references began at e1 again (Unix ms): between two snapshots with the same one, each reference is the same
+    /// element's
+    #[serde(skip)]
+    pub numbering: u64,
+}
+
+/// How a snapshot is taken.
+#[derive(Clone, Copy, Default)]
+pub struct Options {
+    /// Lists elements that other views cover, too.
+    pub no_occlusion: bool,
+    /// Gives references from e1 on, whatever the elements were called before. Without it, those that were listed keep
+    /// theirs (see refs.rs).
+    pub renumber: bool,
+}
+
+/// The last snapshot, as the phone's state directory keeps it for the next command: `@eN` refers to it.
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    #[serde(flatten)]
+    snapshot: Snapshot,
+    #[serde(default)]
+    numbering: u64,
+    /// the reference a new element gets
+    #[serde(default)]
+    next: u32,
+}
+
+impl Saved {
+    fn read(dev: &Device, name: &str) -> Result<Self> {
+        let text = std::fs::read(phone::state_dir(dev)?.join(name))?;
+        let mut s: Self = serde_json::from_slice(&text)?;
+        s.snapshot.numbering = s.numbering;
+        Ok(s)
+    }
+
+    fn write(&self, dev: &Device, name: &str) -> Result<()> {
+        // renamed into place: another command may be reading it
+        let path = phone::state_dir(dev)?.join(name);
+        let new = path.with_extension(format!("{}.tmp", std::process::id()));
+        std::fs::write(&new, serde_json::to_vec(self)?)?;
+        Ok(std::fs::rename(new, path)?)
+    }
 }
 
 /// The processes a snapshot was read from, by their Darling pids, each with the count its answer holds up to (see
@@ -223,6 +267,9 @@ fn env_no_occlusion() -> bool {
 }
 
 const SPRINGBOARD: &str = "ax-springboard.json";
+/// Files in the phone's state directory (`Saved`).
+const SNAPSHOT: &str = "snapshot.json";
+const SHOWN: &str = "shown.json";
 const WEB_CONTENT: &str = "com.apple.WebKit.WebContent";
 
 /// The phone's processes a snapshot asks for their elements, and their answers.
@@ -674,23 +721,23 @@ fn resolve_orientation(
 }
 
 pub fn snapshot(dev: &Device) -> Result<Snapshot> {
-    snapshot_with_options(dev, env_no_occlusion())
+    snapshot_with_options(dev, Options::default())
 }
 
-pub fn snapshot_with_options(dev: &Device, no_occlusion: bool) -> Result<Snapshot> {
-    let no_occlusion = no_occlusion || env_no_occlusion();
+pub fn snapshot_with_options(dev: &Device, mut how: Options) -> Result<Snapshot> {
+    how.no_occlusion |= env_no_occlusion();
     // an app that ends while it is read: SpringBoard names what is in front by then
     for _ in 0..3 {
-        if let Some(s) = take(dev, no_occlusion, false)? {
+        if let Some(s) = take(dev, how, false)? {
             return Ok(s);
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    take(dev, no_occlusion, true)?.context("the app in front has ended")
+    take(dev, how, true)?.context("the app in front has ended")
 }
 
 /// One snapshot; None when the app in front was gone before it answered, unless this is the `last` try.
-fn take(dev: &Device, no_occlusion: bool, last: bool) -> Result<Option<Snapshot>> {
+fn take(dev: &Device, how: Options, last: bool) -> Result<Option<Snapshot>> {
     let answers = Answers::open(dev)?;
     let dir = answers.dir();
     // The app that was in front at the last snapshot mostly still is: it is asked together with SpringBoard, and its
@@ -712,7 +759,7 @@ fn take(dev: &Device, no_occlusion: bool, last: bool) -> Result<Option<Snapshot>
     let mut readers = Readers {
         dev,
         answers: &answers,
-        no_occlusion,
+        no_occlusion: how.no_occlusion,
         known: found,
         asked: HashSet::new(),
         seen: Vec::new(),
@@ -937,6 +984,16 @@ fn take(dev: &Device, no_occlusion: bool, last: bool) -> Result<Option<Snapshot>
         springboard: (sb.1, springboard.count),
         apps: readers.seen.into_iter().filter(|p| p.0 != sb.1).collect(),
     });
+    let before = Saved::read(dev, SNAPSHOT)
+        .ok()
+        .filter(|b| b.numbering > 0 && !how.renumber);
+    let (numbering, next) = match before {
+        Some(b) => (
+            b.numbering,
+            refs::keep(&mut elements, &b.snapshot.elements, b.next),
+        ),
+        None => (unix_ms(), elements.len() as u32 + 1),
+    };
     let snap = Snapshot {
         app: front.bundle.filter(|_| {
             app.is_some() || app_not_answering || modal.is_some() || modal_not_answering
@@ -950,12 +1007,15 @@ fn take(dev: &Device, no_occlusion: bool, last: bool) -> Result<Option<Snapshot>
         orientation: Some(orient),
         elements,
         seen,
+        numbering,
     };
-    std::fs::write(
-        phone::state_dir(dev)?.join("snapshot.json"),
-        serde_json::to_vec(&snap)?,
-    )?;
-    Ok(Some(snap))
+    let saved = Saved {
+        snapshot: snap,
+        numbering,
+        next,
+    };
+    saved.write(dev, SNAPSHOT)?;
+    Ok(Some(saved.snapshot))
 }
 
 /// Reads the screen again and again for somebody who waits for something on it, and leaves the phone alone in between
@@ -1064,10 +1124,24 @@ fn pause(took: Duration, vain: u32, did: bool, drew: bool) -> Duration {
 
 /// The elements of the last snapshot (what `@eN` refers to).
 pub fn last(dev: &Device) -> Result<Snapshot> {
-    let p = phone::state_dir(dev)?.join("snapshot.json");
-    let text =
-        std::fs::read_to_string(&p).context("no snapshot yet: run `agent-sim snapshot` first")?;
-    Ok(serde_json::from_str(&text)?)
+    Ok(Saved::read(dev, SNAPSHOT)
+        .context("no snapshot yet: run `agent-sim snapshot` first")?
+        .snapshot)
+}
+
+/// The last snapshot `agent-sim snapshot` printed, which `--diff` tells the changes since.
+pub fn last_shown(dev: &Device) -> Option<Snapshot> {
+    Some(Saved::read(dev, SHOWN).ok()?.snapshot)
+}
+
+pub fn set_shown(dev: &Device, s: Snapshot) -> Result<()> {
+    let numbering = s.numbering;
+    Saved {
+        snapshot: s,
+        numbering,
+        next: 0,
+    }
+    .write(dev, SHOWN)
 }
 
 /// Text in double quotes, with only quotes, backslashes and line breaks escaped.
@@ -1087,57 +1161,63 @@ fn quote(s: &str) -> String {
 }
 
 /// One line per element: `@e3 button "General"`, with its value, states and center point.
-///
-/// Header precedence (highest overlay first):
+pub fn format(s: &Snapshot) -> String {
+    let lines: String = s.elements.iter().map(|e| line(e) + "\n").collect();
+    format!("{}\n{lines}", header(s))
+}
+
+/// What is on the screen, the highest overlay first:
 /// 1. `lock screen` (`locked`)
 /// 2. `notification center` (`notification_center`)
 /// 3. `app switcher` (`switcher`)
 /// 4. `app <bundle> (modal ...)` / `app <bundle>`
 /// 5. `home screen`
-pub fn format(s: &Snapshot) -> String {
-    let header = if s.locked {
-        "lock screen".to_string()
-    } else if s.notification_center {
-        "notification center".to_string()
-    } else if s.switcher {
-        "app switcher".to_string()
-    } else {
-        match &s.app {
-            Some(a) if s.modal_not_answering => format!(
-                "app {a} (modal {}not answering yet: starting or busy; snapshot again in a moment)",
-                s.modal
-                    .as_deref()
-                    .map(|m| format!("{m} "))
-                    .unwrap_or_default()
-            ),
-            Some(a) => match &s.modal {
-                Some(m) => format!("app {a} (modal {m})"),
-                None if s.app_not_answering => format!(
-                    "app {a} (not answering yet: starting or busy; snapshot again in a moment)"
-                ),
-                None => format!("app {a}"),
-            },
-            None => "home screen".to_string(),
-        }
-    };
-    let mut out = format!("{header}\n");
-    for e in &s.elements {
-        let (x, y) = e.tap_point();
-        out.push_str(&format!("@{} {}", e.reference, e.role));
-        if let Some(l) = &e.label {
-            out.push_str(&format!(" {}", quote(l)));
-        }
-        if let Some(v) = &e.value {
-            out.push_str(&format!(" value={}", quote(v)));
-        }
-        if let Some(i) = &e.id {
-            out.push_str(&format!(" id={}", quote(i)));
-        }
-        for st in &e.states {
-            out.push_str(&format!(" {st}"));
-        }
-        out.push_str(&format!(" ({x:.0},{y:.0})\n"));
+pub fn header(s: &Snapshot) -> String {
+    if s.locked {
+        return "lock screen".to_string();
     }
+    if s.notification_center {
+        return "notification center".to_string();
+    }
+    if s.switcher {
+        return "app switcher".to_string();
+    }
+    match &s.app {
+        Some(a) if s.modal_not_answering => format!(
+            "app {a} (modal {}not answering yet: starting or busy; snapshot again in a moment)",
+            s.modal
+                .as_deref()
+                .map(|m| format!("{m} "))
+                .unwrap_or_default()
+        ),
+        Some(a) => match &s.modal {
+            Some(m) => format!("app {a} (modal {m})"),
+            None if s.app_not_answering => {
+                format!("app {a} (not answering yet: starting or busy; snapshot again in a moment)")
+            }
+            None => format!("app {a}"),
+        },
+        None => "home screen".to_string(),
+    }
+}
+
+/// One element as `format` lists it.
+pub fn line(e: &Element) -> String {
+    let mut out = format!("@{} {}", e.reference, e.role);
+    if let Some(l) = &e.label {
+        out.push_str(&format!(" {}", quote(l)));
+    }
+    if let Some(v) = &e.value {
+        out.push_str(&format!(" value={}", quote(v)));
+    }
+    if let Some(i) = &e.id {
+        out.push_str(&format!(" id={}", quote(i)));
+    }
+    for st in &e.states {
+        out.push_str(&format!(" {st}"));
+    }
+    let (x, y) = e.tap_point();
+    out.push_str(&format!(" ({x:.0},{y:.0})"));
     out
 }
 
@@ -1292,6 +1372,7 @@ mod tests {
             app_not_answering: false,
             orientation: None,
             seen: None,
+            numbering: 0,
             elements: vec![
                 el("e1", "heading", "Sign in"),
                 el("e2", "button", "Sign in"),
@@ -1326,6 +1407,7 @@ mod tests {
             app_not_answering: false,
             orientation: None,
             seen: None,
+            numbering: 0,
             elements: vec![
                 el("e1", "button", "Search"),
                 el("e2", "textfield", "Search settings"),
@@ -1351,6 +1433,7 @@ mod tests {
             app_not_answering: false,
             orientation: None,
             seen: None,
+            numbering: 0,
             elements: vec![Element {
                 reference: "e1".into(),
                 role: "element".into(),
@@ -1382,6 +1465,7 @@ mod tests {
             app_not_answering: false,
             orientation: None,
             seen: None,
+            numbering: 0,
             elements: vec![],
         };
         assert_eq!(
@@ -1398,6 +1482,7 @@ mod tests {
             app_not_answering: false,
             orientation: None,
             seen: None,
+            numbering: 0,
             elements: vec![],
         };
         assert!(format(&busy).contains("modal PhotosPicker not answering yet"));
@@ -1416,6 +1501,7 @@ mod tests {
             app_not_answering: false,
             orientation: None,
             seen: None,
+            numbering: 0,
             elements: vec![],
         };
         assert_eq!(format(&s), "lock screen\n");

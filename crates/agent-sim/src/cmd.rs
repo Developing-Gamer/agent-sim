@@ -8,6 +8,7 @@ use crate::job;
 use crate::last::{self, Kind};
 use crate::mp4::Mp4;
 use crate::phone::{self, Screen};
+use crate::refs;
 use crate::ring::Ring;
 use anyhow::{Context, Result, bail};
 use serde_json::json;
@@ -426,14 +427,31 @@ pub fn wait_still(dev: &Device, timeout: Duration) -> Result<String> {
     })
 }
 
-pub fn snapshot(dev: &Device, json: bool, no_occlusion: bool) -> Result<String> {
+/// The screen, once what the last command set off is over.
+pub fn settled(dev: &Device, how: ax::Options) -> Result<ax::Snapshot> {
     last::settle(dev);
-    let s = ax::snapshot_with_options(dev, no_occlusion)?;
-    Ok(if json {
+    ax::snapshot_with_options(dev, how)
+}
+
+/// What `agent-sim snapshot` prints. With `diff`, references stay with their elements and only what changed since the
+/// last one it printed is told; without it they begin at e1, whatever was on the screen before.
+pub fn snapshot(dev: &Device, json: bool, no_occlusion: bool, diff: bool) -> Result<String> {
+    let s = settled(
+        dev,
+        ax::Options {
+            no_occlusion,
+            renumber: !diff,
+        },
+    )?;
+    let out = if json {
         serde_json::to_string_pretty(&s)?
+    } else if diff {
+        refs::since(&s, ax::last_shown(dev).as_ref())
     } else {
         ax::format(&s).trim_end().to_string()
-    })
+    };
+    ax::set_shown(dev, s)?;
+    Ok(out)
 }
 
 /// Effective UI orientation for mapping input coordinates: matches the physical orientation when the
