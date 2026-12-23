@@ -21,6 +21,7 @@ Setup and start
   less disk, and copies of it (`pool up`, saved phones) are quicker. `AGENT_SIM_SIRI_ASSETS=1` lets the data come.
 - Setup waits while another package job is running, such as the updates a new Ubuntu machine starts by itself. It stopped
   with "Could not get lock".
+- The installer says to run `agent-sim setup` again after an update: only setup brings a new version's fixes to x86Sim.
 - Setup installs `patch` where it is missing (Debian, Arch, Fedora, minimal Ubuntu). Without it, every fix to x86Sim's
   scripts was left out.
 - `X86SIM_VERSION` with an x86Sim release agent-sim cannot run (newer than 0.8.1) stops at once and says so, instead of
