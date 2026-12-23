@@ -4,7 +4,8 @@
 //! Pausing (AGENT_SIM_PAUSE_AFTER=0: never): once nobody has used the phone for AGENT_SIM_PAUSE_AFTER (60) s
 //! (`idle.rs` says what counts), its processes are stopped by the kernel, cgroup v2's freezer, and use no CPU. Any
 //! agent-sim command wakes it first (`Device::find`), which takes a few milliseconds; for what reaches the phone
-//! another way it is woken from here, within a second.
+//! another way it is woken from here, within a second. The memory of one that has been paused for five minutes is put
+//! away (AGENT_SIM_HOST_MEMORY=0: never): moved to compressed swap in RAM, where it takes a fifth of the room.
 //!
 //! An app at work keeps its phone awake. Once nobody has used such a phone for 15 s it gets a tenth of the CPU share a
 //! build beside it has (cgroup v2's cpu.weight), and with the next command its full share again.
@@ -21,6 +22,7 @@
 //! is well, and never touches the phone: a probe connection would start and end a client thread in backboardd every
 //! few seconds.
 
+use crate::ax;
 use crate::device::{Device, Lease, UNUSED, USED};
 use crate::idle::{Door, Idle};
 use crate::phone;
@@ -39,6 +41,10 @@ const OFTEN: Duration = Duration::from_secs(30);
 /// notes what the boot read, for the next one, and checks its translated image), which would otherwise be left for
 /// the moment somebody uses the phone.
 const SETTLE: Duration = Duration::from_secs(120);
+/// How long a phone has been paused when its memory is put away.
+const PUT_AWAY: Duration = Duration::from_secs(300);
+/// How much of it in one go, once a second: the kernel compresses it on this process's time.
+const PIECE: u64 = 64 << 20;
 
 /// A phone nobody has used for this long, but which something in it keeps awake, gets only what is left of the CPU.
 const YIELD: Duration = Duration::from_secs(15);
@@ -198,6 +204,75 @@ fn secs(var: &str, default: u64) -> Duration {
     Duration::from_secs(v.unwrap_or(default))
 }
 
+/// A paused phone.
+struct Nap {
+    since: Instant,
+    /// what waited at its sockets when it was paused
+    door: Door,
+    /// some of its memory may still be put away, and some has been
+    loose: bool,
+    away: bool,
+}
+
+impl Nap {
+    fn new(door: Door) -> Self {
+        Self {
+            since: Instant::now(),
+            door,
+            loose: std::env::var("AGENT_SIM_HOST_MEMORY").map_or(true, |v| v != "0"),
+            away: false,
+        }
+    }
+}
+
+/// Whether what the kernel swaps out now goes to compressed RAM (zram), with room for `bytes`: a disk would wear, and
+/// make the phone slow to wake.
+fn zram_takes(swaps: &str, bytes: u64) -> bool {
+    // Filename Type Size Used Priority, in KB
+    let line = |l: &str| {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        let n = |i: usize| f.get(i)?.parse::<i64>().ok();
+        Some((n(4)?, n(2)? - n(3)?, f[0].starts_with("/dev/zram")))
+    };
+    let mut all: Vec<_> = swaps.lines().skip(1).filter_map(line).collect();
+    all.sort_unstable_by_key(|s| std::cmp::Reverse(s.0));
+    all.first()
+        .is_some_and(|&(_, room, zram)| zram && room > (bytes >> 10) as i64)
+}
+
+/// Puts a piece of the paused phone's memory away; false when there is no more to gain.
+fn put_away(dev: &Device) -> bool {
+    let read = |f: PathBuf| std::fs::read_to_string(f).unwrap_or_default();
+    let held = || read(dev.cgroup().join("memory.current")).trim().parse();
+    let Ok::<u64, _>(before) = held() else {
+        return false;
+    };
+    if !zram_takes(&read("/proc/swaps".into()), PIECE) {
+        return false;
+    }
+    // Only what programs wrote (swappiness=max, Linux 6.16 and later; an older kernel refuses it). The pages of files
+    // stay: the kernel drops them by itself as soon as anything needs the room. (It fails when it finds less than it was
+    // asked for, whatever it found.)
+    let _ = std::fs::write(
+        dev.cgroup().join("memory.reclaim"),
+        format!("{PIECE} swappiness=max"),
+    );
+    held().is_ok_and(|now| before.saturating_sub(now) >= PIECE / 8)
+}
+
+/// Brings back what the next command needs first, by doing the same once: it reads the screen. The phone is awake for
+/// that moment and then paused again. None when somebody uses it by now.
+fn rehearse(dev: &Device, idle: &Idle) -> Result<Option<Door>> {
+    // a command that starts now waits for the lock and finds the phone paused again, or awake
+    let Some(alone) = Lease::alone(&dev.lease_file()) else {
+        return Ok(None);
+    };
+    dev.freeze(false)?;
+    let _ = ax::snapshot(dev);
+    drop(alone);
+    pause(dev, idle)
+}
+
 /// Pauses the phone. None when somebody turned out to use it.
 fn pause(dev: &Device, idle: &Idle) -> Result<Option<Door>> {
     if idle.host_command().is_some() {
@@ -307,13 +382,12 @@ pub fn run(name: &str) -> Result<()> {
 }
 
 /// Pauses the running phone if nobody uses it (`pauses`: it may be), or wakes the paused one if something came for it.
-/// `nap` is what waited at its sockets when it was paused, and since when it is.
 fn rest(
     dev: &Device,
     paused: bool,
     pauses: bool,
     idle: &mut Idle,
-    nap: &mut Option<(Door, Instant)>,
+    nap: &mut Option<Nap>,
 ) -> Result<()> {
     let name = dev.name();
     if paused && !pauses {
@@ -322,12 +396,12 @@ fn rest(
     }
     if paused {
         // (paused by the pool: no door yet)
-        let (door, since) = match nap {
+        let n = match nap {
             Some(n) => n,
-            None => nap.insert((idle.door()?, Instant::now())),
+            None => nap.insert(Nap::new(idle.door()?)),
         };
-        if let Some((why, stay)) = idle.knock(door)? {
-            let slept = since.elapsed();
+        let slept = n.since.elapsed();
+        if let Some((why, stay)) = idle.knock(&mut n.door)? {
             println!("{name}: woken after {} s: {why}", slept.as_secs());
             *nap = None;
             dev.freeze(false)?;
@@ -335,14 +409,24 @@ fn rest(
             idle.restart(if slept < OFTEN { Duration::MAX } else { stay });
             // (the wait begins now, not with the next check)
             idle.check()?;
+        } else if n.loose && slept >= PUT_AWAY {
+            n.loose = put_away(dev);
+            n.away |= n.loose;
+            if n.away && !n.loose {
+                match rehearse(dev, idle)? {
+                    Some(door) => n.door = door,
+                    None => {
+                        *nap = None;
+                        idle.restart(Duration::MAX);
+                    }
+                }
+            }
         }
         return Ok(());
     }
-    if let Some((_, since)) = nap.take() {
-        println!(
-            "{name}: woken after {} s by a command",
-            since.elapsed().as_secs()
-        );
+    if let Some(n) = nap.take() {
+        let slept = n.since.elapsed().as_secs();
+        println!("{name}: woken after {slept} s by a command");
         idle.restart(Duration::MAX);
     }
     let idles = idle.check()?;
@@ -350,7 +434,7 @@ fn rest(
     let unused = idle.unused() >= YIELD;
     dev.weigh(if unused { UNUSED } else { USED });
     if idles && pauses {
-        *nap = pause(dev, idle)?.map(|door| (door, Instant::now()));
+        *nap = pause(dev, idle)?.map(Nap::new);
         match nap {
             Some(_) => println!("{name}: paused, nobody uses it"),
             None => idle.restart(Duration::MAX),
@@ -451,6 +535,21 @@ mod tests {
         assert_eq!(check(&mut w, gone), None);
         assert_eq!(check(&mut w, gone), None);
         assert_eq!(check(&mut w, gone), Some(Heal::Touch));
+    }
+
+    #[test]
+    fn memory_goes_to_zram_only() {
+        let head = "Filename Type Size Used Priority\n";
+        let zram = "/dev/zram0 partition 8185644 1000000 100\n";
+        let disk = "/swapfile file 2097148 0 -1\n";
+        let takes = |s: &str| zram_takes(&format!("{head}{s}"), 64 << 20);
+        assert!(takes(zram) && takes(&format!("{disk}{zram}")));
+        // full: the disk would be next
+        assert!(!takes("/dev/zram0 partition 8185644 8180000 100\n"));
+        assert!(!takes(&format!(
+            "{disk}/dev/zram0 partition 8185644 0 -2\n"
+        )));
+        assert!(!takes(disk) && !takes(""));
     }
 
     #[test]
