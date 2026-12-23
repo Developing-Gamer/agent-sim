@@ -12,6 +12,9 @@ Setup and start
 - Setup builds the pre-translated image once instead of three or four times, before the phone's first boot, and all of
   the runtime's code is in it. On some new machines most of that code was missing (1506 of 1721 chunks once), so phones
   translated it as they ran.
+- Setup after an update that changes the translator builds the pre-translated image anew, as on a new machine, and clears
+  away what the old one left behind (1.6 GB after 0.3.1). It used to keep the old image's places, where the new code did
+  not all fit: a quarter of the libraries were left out, and stayed out.
 - Setup allows 8192 inotify instances per user: two or three phones used up the usual 128, and Metro, `tsc --watch` or
   an editor beside them failed with "too many open files, watch".
 - A new phone no longer downloads 410 MB of language data for Siri, which does not open here: each phone takes 870 MB
