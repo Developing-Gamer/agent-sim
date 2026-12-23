@@ -226,6 +226,9 @@ Exit status: **0** every test passed (flaky ones included), **1** a test failed 
 (the other shards' results are still reported), **2** nothing ran at all (no test listed, or every shard failed
 before its first test).
 
+A test process that is up but has started no test 300 s after its launch is stuck: it is ended, and its target is an error
+(`X86SIM_TEST_START_SILENCE` sets other seconds). A target may take 30 minutes in all (`X86SIM_TEST_TIMEOUT`).
+
 The JUnit file has a suite per target and class. A flaky test passes, with a `<flakyFailure>` for each failed
 attempt (as Maven Surefire writes them) and a `flaky` property; each test case has `shard`, `phone` and `attempts`
 properties; a shard that could not run is an `<error>` test case.
