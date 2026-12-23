@@ -1,0 +1,603 @@
+#!/usr/bin/env python3
+"""How long an agent waits for each command, on a running phone.
+
+    bench/latency [--device p] [--runs 3] [--only NAME,...] [--bin PATH] [--compare PATH] [--out result.json]
+    bench/latency --flows 20 [--only settings,safari,messages] [--bin PATH] [--compare PATH] [--out result.json]
+
+Runs each command an agent uses --runs times and prints p50 and p95, twice: as a command of its own (from the start of
+the process to its exit) and as a call to one running `agent-sim mcp` (from the request to its answer, which waits until
+the screen is still and then reads it). A round of calls is run and thrown away first: iOS translates code it runs for
+the first time after a boot. --only picks sets of commands: read, touch, mcp (the default, a minute or two), text (each
+way to type), chained (commands run one right after the other, as in a script: act, then look) and apps, mcp-apps
+(start, stop and leave apps, open a URL).
+
+Every run is checked, with snapshots that are not timed:
+
+  early    the result was not on screen yet when the command was back (for a call: the answer's own snapshot did not
+           show it), but was later. A command that is quick because it comes back early is no gain. For chained
+           commands also a snapshot that caught the screen on its way.
+  failed   the command failed, or its result never showed. Its time is not counted.
+
+--flows N drives whole tasks through the MCP server N times instead, as an agent does (one call, read the answer, the
+next), and prints how many ended as they should and how long they took:
+
+  settings   open Settings, type into its search, leave it, open a page, change a switch, go back
+  safari     open a page with a form, fill it in, send it; this script serves the page and compares what arrives
+  messages   open a conversation in Messages, write a text, go back; the list shows it as a draft
+
+--compare PATH measures a second agent-sim on the same phone, the two taking turns run by run, so that both see the same
+machine: the way to show what a change does. Name them with NAME=PATH. (Hooks and scripts belong to the phone, not to
+the command: a change to those needs the phone booted again.)
+"""
+import argparse
+import http.server
+import json
+import os
+import platform
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+
+SETTINGS, SAFARI, MESSAGES = "com.apple.Preferences", "com.apple.mobilesafari", "com.apple.MobileSMS"
+ELEMENT = re.compile(r'^@(e\d+) (\w+)((?: "(?:[^"\\]|\\.)*")?)(.*) \((-?\d+),(-?\d+)\)$')
+
+
+class Failed(Exception):
+    pass
+
+
+class Agent:
+    """One agent-sim to measure: its commands, and one `agent-sim mcp` kept for all of its calls."""
+
+    def __init__(self, label, path, device, tmp):
+        self.label, self.path, self.tmp = label, path, tmp
+        self.env = dict(os.environ, AGENT_SIM_DEVICE=device)
+        self.proc, self.next_id, self.list_bytes = None, 0, None
+
+    def cli(self, *args, timeout=120):
+        """Runs `agent-sim ARGS`; returns (ms, stdout)."""
+        t = time.perf_counter()
+        r = subprocess.run([self.path, *map(str, args)], env=self.env, capture_output=True, text=True, timeout=timeout)
+        ms = (time.perf_counter() - t) * 1000
+        if r.returncode:
+            raise Failed(f"agent-sim {' '.join(map(str, args))}: {(r.stderr or r.stdout).strip()[-300:]}")
+        return ms, r.stdout
+
+    def look(self):
+        """The screen as agents read it (never timed)."""
+        return self.cli("snapshot")[1]
+
+    def request(self, method, params):
+        self.next_id += 1
+        message = {"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params}
+        self.proc.stdin.write(json.dumps(message) + "\n")
+        self.proc.stdin.flush()
+        line = self.proc.stdout.readline()
+        if not line:
+            raise Failed(f"agent-sim mcp ended during {method}")
+        return line, json.loads(line)
+
+    def call(self, tool, **args):
+        """Calls an MCP tool; returns (ms, the answer's text, the answer's size in bytes)."""
+        if not self.proc:
+            self.proc = subprocess.Popen([self.path, "mcp"], env=self.env, text=True, bufsize=1,
+                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            self.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                        "clientInfo": {"name": "bench", "version": "1"}})
+            self.list_bytes = len(self.request("tools/list", {})[0])
+        t = time.perf_counter()
+        line, answer = self.request("tools/call", {"name": tool, "arguments": args})
+        ms = (time.perf_counter() - t) * 1000
+        result = answer.get("result", {})
+        text = "\n".join(c.get("text", "") for c in result.get("content", []))
+        if "error" in answer or result.get("isError"):
+            raise Failed(f"{tool} {args}: {(text or str(answer.get('error')))[:300]}")
+        return ms, text, len(line)
+
+    def close(self):
+        if self.proc:
+            self.proc.stdin.close()
+            self.proc.wait(10)
+            self.proc = None
+
+
+def elements(snap):
+    """A snapshot's elements: (reference, role, label, the rest of the line, x, y)."""
+    out = []
+    for line in snap.splitlines():
+        m = ELEMENT.match(line)
+        if m:
+            label = json.loads(m[3].strip()) if m[3] else ""
+            out.append((m[1], m[2], label, m[4], int(m[5]), int(m[6])))
+    return out
+
+
+def find(snap, label=None, role=None, rest=None):
+    for e in elements(snap):
+        if (label is None or e[2] == label) and (role is None or e[1] == role) and (rest is None or rest in e[3]):
+            return e
+    raise Failed(f"no element {label or ''} {role or ''} {rest or ''} on screen:\n{snap[:1500]}")
+
+
+def has(*labels):
+    """A check: the snapshot shows an element with each of these labels."""
+    return lambda snap: all(any(e[2] == l for e in elements(snap)) for l in labels)
+
+
+class Bench:
+    def __init__(self, limit=20):
+        self.rows, self.limit = {}, limit  # (surface, name) -> agent label -> {"ms": [], "early": n, "failed": []}
+
+    def row(self, a, surface, name):
+        return self.rows.setdefault((surface, name), {}).setdefault(a.label, {"ms": [], "early": 0, "failed": []})
+
+    def until(self, a, shows):
+        """Looks until `shows` holds. True when the first look did, False when a later one did."""
+        start, first = time.time(), True
+        while True:
+            snap = a.look()
+            if shows(snap):
+                return first
+            if time.time() - start > self.limit:
+                raise Failed(f"its result did not show within {self.limit} s:\n{snap[:1500]}")
+            first = False
+            time.sleep(0.1)
+
+    def cli(self, a, name, *args, shows=None, says=None):
+        """Times `agent-sim ARGS`. `shows` checks the screen it leaves, `says` its output."""
+        row = self.row(a, "cli", name)
+        try:
+            ms, out = a.cli(*args)
+            if says and not says(out):
+                raise Failed(f"unexpected output: {out[:500]!r}")
+            if shows and not self.until(a, shows):
+                row["early"] += 1
+            row["ms"].append(round(ms, 1))
+            return out
+        except (Failed, subprocess.TimeoutExpired) as e:
+            row["failed"].append(str(e))
+            raise
+
+    def chain(self, a, name, *commands, shows):
+        """Times commands run one right after the other, as a script runs them, and the snapshot that ends them. Early:
+        that snapshot was not the screen they led to, or caught it on its way (elements elsewhere a second later)."""
+        row = self.row(a, "chain", name)
+        try:
+            ms = sum(a.cli(*c)[0] for c in commands)
+            last, snap = a.cli("snapshot")
+            time.sleep(1)
+            placed = [{(e[1], e[2], e[4], e[5]) for e in elements(s)} for s in (snap, a.look())]
+            if not shows(snap) or placed[0] != placed[1]:
+                self.until(a, shows)
+                row["early"] += 1
+            row["ms"].append(round(ms + last, 1))
+        except (Failed, subprocess.TimeoutExpired) as e:
+            row["failed"].append(str(e))
+            raise
+
+    def call(self, a, title, tool, shows=None, **args):
+        """Times an MCP call. `shows` checks the snapshot in its answer."""
+        row = self.row(a, "mcp", title)
+        try:
+            ms, text, size = a.call(tool, **args)
+            if shows and not shows(text):
+                self.until(a, shows)
+                row["early"] += 1
+            row["ms"].append(round(ms, 1))
+            row.setdefault("bytes", []).append(size)
+            return text
+        except Failed as e:
+            row["failed"].append(str(e))
+            raise
+
+
+class Pages(http.server.ThreadingHTTPServer):
+    """The web pages the benchmark opens, and what their form sent."""
+
+    def __init__(self):
+        super().__init__(("127.0.0.1", 0), PageHandler)
+        self.sent = []
+        self.url = f"http://127.0.0.1:{self.server_address[1]}"
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+
+class PageHandler(http.server.BaseHTTPRequestHandler):
+    FORM = """<form action=/sent method=get>
+      <p><label>Name <input name=name aria-label=Name></label>
+      <p><label>Email <input name=email type=email aria-label=Email></label>
+      <p><button>Send</button></form>"""
+
+    def do_GET(self):
+        path, _, query = self.path.partition("?")
+        if path == "/form":
+            body = f"<h1>Sign up</h1>{self.FORM}"
+        elif path == "/sent":
+            got = {k: v[0] for k, v in urllib.parse.parse_qs(query).items()}
+            self.server.sent.append(got)
+            body = f"<h1>Thank you</h1><p>{got.get('name', 'nobody')}</p>"
+        else:
+            body = f"<h1>Page {path.strip('/')}</h1><p>Served by bench/latency."
+        page = ("<!doctype html><meta name=viewport content='width=device-width'><title>bench</title>"
+                f"<body style='font: 20px sans-serif'>{body}").encode()
+        self.send_response(200 if path != "/favicon.ico" else 404)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(page)))
+        self.end_headers()
+        self.wfile.write(page)
+
+    def log_message(self, *a):
+        pass
+
+
+# ---- the default set -------------------------------------------------------------------------------------------------
+
+
+def at_home(snap):
+    return re.search(r"^home screen$", snap, re.M) is not None
+
+
+def in_app(bundle, *labels):
+    """A check: this app is in front and answers, and shows an element with each of these labels."""
+    return lambda snap: re.search(rf"^app {re.escape(bundle)}$", snap, re.M) is not None and has(*labels)(snap)
+
+
+def field(value):
+    """A check: a text field holds this."""
+    return lambda snap: any(e[1] == "textfield" and f"value={json.dumps(value)}" in e[3] for e in elements(snap))
+
+
+def changed_from(before):
+    """A check: the screen shows other elements, or the same at other places."""
+    return lambda snap: elements(snap) and elements(snap) != elements(before)
+
+
+FIRST_PAGE, GENERAL_PAGE = in_app(SETTINGS, "General", "Accessibility"), in_app(SETTINGS, "About", "Dictionary")
+
+
+def settings(a):
+    """Settings in front on its first page, at rest (none of this is timed)."""
+    snap = a.look()
+    if in_app(SETTINGS, "close")(snap):
+        a.cli("tap", "close")  # what the text commands leave: a search
+        rest()
+        snap = a.look()
+    if not FIRST_PAGE(snap):
+        a.cli("terminate", SETTINGS)
+        a.cli("launch", SETTINGS)
+        a.cli("wait", "Accessibility")
+    rest()
+    return a.look()
+
+
+def rest():
+    """The time an agent takes to think between two commands, in which an animation ends."""
+    time.sleep(0.7)
+
+
+def cli_read(b, a, pages):
+    """Commands that read, and settings of the phone: nothing on screen changes."""
+    b.cli(a, "--version", "--version")
+    b.cli(a, "status", "status", says=lambda s: "\trunning\t" in s)
+    b.cli(a, "snapshot", "snapshot", says=lambda s: elements(s))
+    b.cli(a, "screenshot (png)", "screenshot", "-o", f"{a.tmp}/s.png")
+    b.cli(a, "screenshot (jpg, 1x)", "screenshot", "-o", f"{a.tmp}/s.jpg", "--scale", 1)
+    b.cli(a, "orientation", "orientation", says=lambda s: s.strip() == "portrait")
+    b.cli(a, "apps --all", "apps", "--all", says=lambda s: SETTINGS in s)
+    text = f"copied {time.time_ns()}"
+    b.cli(a, "clipboard TEXT", "clipboard", text)
+    b.cli(a, "clipboard", "clipboard", says=lambda s: s.strip() == text)
+    b.cli(a, "location set", "location", "set", "51.5074,-0.1278")
+    b.cli(a, "privacy grant", "privacy", "grant", "photos", SAFARI)
+
+
+def cli_touch(b, a, pages):
+    """Settings: into General and back, by point, by reference and by text; then the list down and up."""
+    row = find(settings(a), "General", role="button")
+    b.cli(a, "tap X Y", "tap", row[4], row[5], shows=GENERAL_PAGE)
+    rest()
+    b.cli(a, "tap @REF", "tap", "@" + find(a.look(), rest='id="BackButton"')[0], shows=FIRST_PAGE)
+    rest()
+    b.cli(a, "tap TEXT", "tap", "General", shows=GENERAL_PAGE)
+    a.cli("wait")
+    a.cli("tap", "BackButton")
+    rest()
+    b.cli(a, "scroll down", "scroll", "down", shows=changed_from(a.look()))
+    rest()
+    b.cli(a, "swipe", "swipe", 200, 300, 200, 600, shows=changed_from(a.look()))
+    rest()
+    b.cli(a, "wait TEXT (there already)", "wait", "General")
+
+
+def cli_text(b, a, pages):
+    """Settings' search field: focus it with a tap, type into it in each way."""
+    box = find(settings(a), "Search", role="textfield")
+    b.cli(a, "tap FIELD", "tap", "@" + box[0], shows=has("close"))
+    b.cli(a, "type TEXT", "type", "wallpaper", shows=field("wallpaper"))
+    b.cli(a, "key backspace", "key", "backspace", shows=field("wallpape"))
+    b.cli(a, "type --into FIELD", "type", "sounds", "--into", "Search", "--replace", shows=field("sounds"))
+    # digits: iOS capitalizes words typed into this field
+    b.cli(a, "type --keys", "type", " 2468", "--keys", shows=field("sounds 2468"))
+
+
+def cli_chained(b, a, pages):
+    """Commands with no thought between them: act, then look."""
+    settings(a)
+    b.chain(a, "tap, snapshot", ("tap", "General"), shows=GENERAL_PAGE)
+    b.chain(a, "tap (back), snapshot", ("tap", "BackButton"), shows=FIRST_PAGE)
+    b.chain(a, "scroll, snapshot", ("scroll", "down"), shows=changed_from(a.look()))
+    b.chain(a, "scroll (up), snapshot", ("scroll", "up"), shows=changed_from(a.look()))
+    box = "@" + find(a.look(), "Search", role="textfield")[0]
+    b.chain(a, "tap FIELD, type, snapshot", ("tap", box), ("type", "wallpaper"), shows=field("wallpaper"))
+    b.chain(a, "press home, snapshot", ("press", "home"), shows=at_home)
+    b.chain(a, "launch, snapshot", ("launch", SETTINGS), shows=in_app(SETTINGS, "close"))
+
+
+def cli_apps(b, a, pages):
+    """Apps: leave one, open it again, stop it, start it; a web page in Safari."""
+    settings(a)
+    b.cli(a, "press home", "press", "home", shows=at_home)
+    rest()
+    b.cli(a, "launch (it runs)", "launch", SETTINGS, shows=FIRST_PAGE)
+    b.cli(a, "terminate", "terminate", SETTINGS, shows=at_home)
+    b.cli(a, "launch (after terminate)", "launch", SETTINGS, shows=FIRST_PAGE)
+    n = f"{time.time_ns() % 10**9}"
+    b.cli(a, "open URL", "open", f"{pages.url}/{n}", shows=in_app(SAFARI, f"Page {n}"))
+
+
+def mcp_calls(b, a, pages):
+    """The same through the MCP server, whose answers hold the screen each action led to."""
+    settings(a)
+    b.call(a, "snapshot", "snapshot", shows=FIRST_PAGE)
+    b.call(a, "screenshot", "screenshot")
+    b.call(a, "tap TEXT", "tap", shows=GENERAL_PAGE, target="General")
+    b.call(a, "tap TEXT (back)", "tap", shows=FIRST_PAGE, target="BackButton")
+    before = a.look()
+    b.call(a, "scroll", "scroll", shows=changed_from(before), direction="down")
+    b.call(a, "scroll (back up)", "scroll", shows=has("General"), direction="up")
+    b.call(a, "tap FIELD", "tap", shows=has("close"), target="@" + find(a.look(), "Search", role="textfield")[0])
+    b.call(a, "type (into the focus)", "type", shows=field("wallpaper"), text="wallpaper")
+    b.call(a, "type into FIELD", "type", shows=field("sounds"), text="sounds", into="Search", replace=True)
+    b.call(a, "key", "key", shows=field("sound"), name="backspace")
+
+
+def mcp_apps(b, a, pages):
+    settings(a)
+    b.call(a, "press home", "press", shows=at_home, button="home")
+    b.call(a, "launch (it runs)", "launch", shows=in_app(SETTINGS), bundle_id=SETTINGS)
+    b.call(a, "terminate", "terminate", bundle_id=SETTINGS)
+    b.call(a, "launch (after terminate)", "launch", shows=FIRST_PAGE, bundle_id=SETTINGS)
+    n = f"{time.time_ns() % 10**9}"
+    b.call(a, "open_url", "open_url", shows=in_app(SAFARI, f"Page {n}"), url=f"{pages.url}/{n}")
+
+
+SETS = {"read": cli_read, "touch": cli_touch, "text": cli_text, "mcp": mcp_calls,
+        "chained": cli_chained, "apps": cli_apps, "mcp-apps": mcp_apps}
+DEFAULT = ["read", "touch", "mcp"]
+
+
+# ---- whole tasks -----------------------------------------------------------------------------------------------------
+
+
+class Flow:
+    """One run of a task: the calls it made, how long they took, and what an agent would have had to do again."""
+
+    def __init__(self, a, limit=15):
+        self.a, self.limit, self.start = a, limit, time.perf_counter()
+        self.calls, self.looks, self.bytes = 0, 0, 0
+
+    def step(self, tool, shows, **args):
+        """A call; the agent goes on once a screen shows what it needs, looking again when the answer did not."""
+        _, text, size = self.a.call(tool, **args)
+        self.calls += 1
+        self.bytes += size
+        until = time.time() + self.limit
+        while not shows(text):
+            if time.time() > until:
+                raise Failed(f"after {tool} {args} the screen never showed what was expected:\n{text[:1500]}")
+            time.sleep(0.2)
+            _, text, size = self.a.call("snapshot")
+            self.looks += 1
+            self.bytes += size
+        return text
+
+    def seconds(self):
+        return time.perf_counter() - self.start
+
+
+def flow_settings(a, pages, n):
+    row, switch = "com.apple.settings.search", "Show Recent Searches"
+    a.cli("terminate", SETTINGS)
+    rest()
+    f = Flow(a)
+    f.step("launch", FIRST_PAGE, bundle_id=SETTINGS)
+    f.step("type", field(f"siri {n}"), text=f"siri {n}", into="Search")
+    f.step("tap", FIRST_PAGE, target="close")
+    text = f.step("tap", in_app(SETTINGS, switch), target=row)
+    value = lambda snap: re.search(r'value="(\d)"', find(snap, switch)[3])[1]  # noqa: E731
+    before = value(text)
+    f.step("tap", lambda s: has(switch)(s) and value(s) != before, target=switch)
+    f.step("tap", FIRST_PAGE, target="BackButton")
+    return f
+
+
+def flow_safari(a, pages, n):
+    name, email = f"Ada Lovelace {n}", f"ada.{n}@example.com"
+    f = Flow(a)
+    f.step("open_url", in_app(SAFARI, "Sign up", "Name", "Email"), url=f"{pages.url}/form?{n}")
+    f.step("type", field(name), text=name, into="Name")
+    f.step("type", field(email), text=email, into="Email")
+    f.step("tap", in_app(SAFARI, "Thank you", name), target="Send")
+    if pages.sent[-1:] != [{"name": name, "email": email}]:
+        raise Failed(f"the page got {pages.sent[-1:]}, not {name!r} and {email!r}")
+    return f
+
+
+def flow_messages(a, pages, n):
+    text = f"Meet at 6 pm, table for {n}?"
+    a.cli("terminate", MESSAGES)
+    rest()
+    f = Flow(a)
+    f.step("launch", in_app(MESSAGES, "Messages"), bundle_id=MESSAGES)
+    f.step("tap", in_app(MESSAGES, "Message"), target="555-1212")
+    f.step("type", field(text), text=text, into="Message", replace=True)
+    f.step("tap", lambda s: f"Draft: {text}" in s, target="BackButton")
+    f.step("press", at_home, button="home")
+    return f
+
+
+FLOWS = {"settings": flow_settings, "safari": flow_safari, "messages": flow_messages}
+
+
+# ---- running and reporting -------------------------------------------------------------------------------------------
+
+
+def percentile(values, p):
+    """The nearest-rank percentile: always one of the measured values."""
+    v = sorted(values)
+    return v[max(0, -(-len(v) * p // 100) - 1)] if v else None
+
+
+def cpu_model():
+    for line in open("/proc/cpuinfo"):
+        if line.startswith("model name"):
+            return line.split(":", 1)[1].strip()
+    return platform.processor()
+
+
+def cpu_times():
+    return [int(v) for v in open("/proc/stat").readline().split()[1:]]
+
+
+def turns(agents, n):
+    """Who runs when: in turn, the first one changing from round to round."""
+    return [a for i in range(n) for a in (agents if i % 2 == 0 else agents[::-1])]
+
+
+def measure(agents, sets, runs, pages, warm=True):
+    b = Bench()
+    # the calls open every page the other sets open, but for the apps'
+    first = [s for s in sets if "apps" in s] + ["mcp"] if warm else []
+    for a, names, to in [(agents[0], first, Bench())] + [(a, sets, b) for a in turns(agents, runs)]:
+        for name in names:
+            try:
+                SETS[name](to, a, pages)
+            except (Failed, subprocess.TimeoutExpired) as e:
+                print(f"{a.label}: {name}: {e}", file=sys.stderr)
+    return b
+
+
+def table(b, agents):
+    """The results as lines of text, a block for each surface."""
+    out, wide = [], max(len(name) for _, name in b.rows) + 2
+    for surface, title in (("cli", "as a command"), ("chain", "one right after the other"),
+                           ("mcp", "as a call to agent-sim mcp")):
+        rows = [(name, by) for (s, name), by in b.rows.items() if s == surface]
+        if not rows:
+            continue
+        out.append("")
+        if len(agents) > 1:
+            out.append(" " * (wide + 2) + "".join(f"{a.label[:26]:>28}" for a in agents))
+        out.append(f"  {title:<{wide}}" + "".join(f"{'p50 ms':>10}{'p95 ms':>10}{'':8}" for _ in agents))
+        for name, by in rows:
+            line = f"  {name:<{wide}}"
+            for a in agents:
+                r = by.get(a.label, {"ms": [], "early": 0, "failed": []})
+                notes = (f" {r['early']}e" if r["early"] else "") + (f" {len(r['failed'])}f" if r["failed"] else "")
+                times = [percentile(r["ms"], p) for p in (50, 95)]
+                line += "".join(f"{'-' if t is None else round(t):>10}" for t in times) + f"{notes:<8}"
+            out.append(line.rstrip())
+    return out
+
+
+def run_flows(agents, names, n, pages):
+    done = {a.label: {f: {"s": [], "calls": 0, "looks": 0, "bytes": 0, "failed": []} for f in names} for a in agents}
+    for i, a in enumerate(turns(agents, n)):
+        for name in names:
+            r = done[a.label][name]
+            try:
+                f = FLOWS[name](a, pages, i + 1)
+                r["s"].append(round(f.seconds(), 2))
+                r["calls"], r["looks"], r["bytes"] = r["calls"] + f.calls, r["looks"] + f.looks, r["bytes"] + f.bytes
+            except (Failed, subprocess.TimeoutExpired) as e:
+                r["failed"].append(str(e))
+                print(f"{a.label}: {name} {i + 1}: {e}", file=sys.stderr)
+    return done
+
+
+def flow_table(done, agents, names):
+    out = ["", f"  {'task':<12}{'agent-sim':<20}{'ended well':>11}{'p50 s':>8}{'p95 s':>8}{'total s':>9}{'calls':>7}"
+           f"{'looked again':>14}{'answers KB':>12}"]
+    for name in names:
+        for a in agents:
+            r = done[a.label][name]
+            ok, all_ = len(r["s"]), len(r["s"]) + len(r["failed"])
+            out.append(f"  {name:<12}{a.label[:18]:<20}{f'{ok} of {all_}':>11}{percentile(r['s'], 50) or 0:>8.2f}"
+                       f"{percentile(r['s'], 95) or 0:>8.2f}{sum(r['s']):>9.1f}{r['calls']:>7}{r['looks']:>14}"
+                       f"{r['bytes'] / 1000:>12.1f}")
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--device", default="p")
+    ap.add_argument("--runs", type=int, default=3)
+    ap.add_argument("--flows", type=int, metavar="N", help="drive whole tasks N times instead")
+    ap.add_argument("--only", help="sets (or tasks, with --flows), comma-separated")
+    ap.add_argument("--bin", default="agent-sim", help="the agent-sim to measure (default: the installed one)")
+    ap.add_argument("--compare", help="another agent-sim, measured in turns with the first")
+    ap.add_argument("--no-warmup", action="store_true", help="count the first round too")
+    ap.add_argument("--out", help="write every single time here, as JSON")
+    a = ap.parse_args()
+    known = FLOWS if a.flows else SETS
+    names = a.only.split(",") if a.only else list(FLOWS) if a.flows else DEFAULT
+    if unknown := [n for n in names if n not in known]:
+        ap.error(f"no {', '.join(unknown)}; there are: {', '.join(known)}")
+    tmp = tempfile.mkdtemp(prefix="agent-sim-latency-")
+    agents = []
+    for given in filter(None, (a.compare, a.bin)):
+        label, _, path = given.rpartition("=")
+        found = shutil.which(path)
+        if not found:
+            sys.exit(f"latency: no agent-sim at {path}")
+        agents.append(Agent(label or os.path.basename(path), found, a.device, tmp))
+    if len({x.label for x in agents}) < len(agents):
+        ap.error("name the two apart: --bin new=PATH --compare old=PATH")
+    pages, before, start = Pages(), cpu_times(), time.time()
+    result = {"machine": {"cpu": cpu_model(), "cpus": os.cpu_count(), "kernel": platform.release()},
+              "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "device": a.device,
+              "agents": {x.label: {"version": x.cli("--version")[1].strip()} for x in agents}}
+    try:
+        if a.flows:
+            done = run_flows(agents, names, a.flows, pages)
+            lines, result["flows"] = flow_table(done, agents, names), done
+        else:
+            b = measure(agents, names, a.runs, pages, not a.no_warmup)
+            lines = table(b, agents)
+            result["commands"] = [{"surface": s, "name": n, "results": by} for (s, n), by in b.rows.items()]
+    finally:
+        for x in agents:
+            x.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+    spent = [y - x for x, y in zip(before, cpu_times())]
+    result.update(seconds=round(time.time() - start), steal_pct=round(100 * spent[7] / max(1, sum(spent[:8])), 2))
+    m = result["machine"]
+    print(f"{m['cpu']} ({m['cpus']} CPUs), kernel {m['kernel']}, steal {result['steal_pct']} %, {result['seconds']} s, "
+          f"{a.flows or a.runs} runs each" + ("" if a.flows else "; Ne: N came back early, Nf: N failed"))
+    print("\n".join(lines))
+    for x in agents:
+        if x.list_bytes:
+            result["agents"][x.label]["tools_list_bytes"] = x.list_bytes
+            print(f"\n  {x.label}: its list of tools is {x.list_bytes} bytes, which an agent pays for on every turn")
+    if a.out:
+        with open(a.out, "w") as f:
+            json.dump(result, f, indent=1)
+
+
+if __name__ == "__main__":
+    main()
