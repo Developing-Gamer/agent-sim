@@ -1,0 +1,148 @@
+A phone's boot prepares the next one once, not every time
+
+x86Sim's boot (GPL-3.0-or-later) reads ahead the parts of iOS's shared cache and of the pre-translated image that the last
+boot used; after a restart of the machine they would come from the disk in thousands of small pieces. To know them, each
+boot looked ten times at every page that any program of the machine had mapped in: 8 s of CPU, and 14 s with a second
+phone running, whose apps then stood in the list too. The lists are now made once for all phones, from the programs of
+the phone that starts, and again after one of the files they are about has changed.
+
+90 s in, each boot also checked and tidied the pre-translated image: 3 to 7 s of CPU and up to 0.7 GB of memory. It does
+so now when the image, the plan for it or the translator has changed, and else once a day; when phones start together,
+one of them does it.
+
+That only the phone's own programs count is as in x86Sim 7b20a13a. The rest is new here: x86Sim 0.19.1 does both at every
+boot.
+
+--- a/cli/libexec/arm64/boot-a64.sh
++++ b/cli/libexec/arm64/boot-a64.sh
+@@ -1187,13 +1187,23 @@
+ JC=${X86SIM_A64_JITCACHE_DIR:-$X86SIM_SCRATCH/jitcache}
+ mkdir -p "$JC"
+ [ -f "$JC/placement.txt" ] || cp "$X/cli/libexec/arm64/placement-${A64_BUILD:-24A434}.txt" "$JC/placement.txt" 2>/dev/null
++# agent-sim: the prefetch lists lie beside the image, for all phones, as they are about files that all phones share.
++# prefetch.of has the names, sizes and times of these files: while they are the same, a boot uses the lists and makes no
++# new ones. (nullglob: before the image's first load there is no .map yet, and a literal "*.map" crashed the recording)
++shopt -s nullglob
++PF_FILES=("$X86SIM_RUNTIME"/System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache_arm64* "$JC"/*.map "$JC"/*.map.idx)
++shopt -u nullglob
++PF_OF=$(stat -c '%n %s %Y' "${PF_FILES[@]}" 2>/dev/null) || true
++PF=$JC/prefetch PF_GOOD=0
++[ "${A64_PREFETCH:-1}" = 0 ] || [ ! -s "$PF.early" ] || [ ! -s "$PF.hot" ] ||
++	[ "$PF_OF" != "$(cat "$PF.of" 2>/dev/null)" ] || PF_GOOD=1
+ # Speed 14: the early set (pages in first-touch order up to ~home) is read in that order here, outside the IO-capped
+ # scope: ~1-2 s of sequential reads instead of ~10-20 s at 40 MB/s, competing with the boot's own faults. The rest
+ # (prefetch.hot) stays a capped WILLNEED inside the scope. A64_PREFETCH_EARLY_CAPPED=1: the early set capped too.
+-PF_INNER="$ST/prefetch.early $ST/prefetch.hot"
+-if [ "${A64_PREFETCH:-1}" != 0 ] && [ "${A64_PREFETCH_EARLY_CAPPED:-0}" != 1 ] && [ -f "$ST/prefetch.early" ]; then
+-	(python3 -I "$X/cli/libexec/arm64/prefetch.py" read "$ST/prefetch.early" > "$ST/prefetch-read.log" 2>&1 &)
+-	PF_INNER="$ST/prefetch.hot"
++PF_INNER="$PF.early $PF.hot"
++if [ $PF_GOOD = 1 ] && [ "${A64_PREFETCH_EARLY_CAPPED:-0}" != 1 ]; then
++	(python3 -I "$X/cli/libexec/arm64/prefetch.py" read "$PF.early" > "$ST/prefetch-read.log" 2>&1 &)
++	PF_INNER="$PF.hot"
+ fi
+ # the helpers' sockets before the first guest looks for them (they come within a tenth of a second; a fixed second was
+ # waited for them)
+@@ -1212,7 +1222,7 @@
+ 	X86SIM_DARLING="$X86SIM_DARLING" \
+ 	A64_TIMEOUT="$A64_TIMEOUT" \
+ 	A64_CMDFILE="$CMDFILE" \
+-	A64_PREFETCH_HOT="$([ "${A64_PREFETCH:-1}" != 0 ] && echo "$PF_INNER")" \
++	A64_PREFETCH_HOT="$([ $PF_GOOD = 1 ] && echo "$PF_INNER")" \
+ 	"$X/cli/libexec/arm64/boot-inner.sh" > "$ST/lsim.out" 2>&1 &)
+ # Load 1: the GPU helper comes back if it goes while the phone runs. An mtlvk that ended under a running phone (a stop
+ # from another root that did not see the phone using it, a crash, a host OOM) left metalhostd refusing every client
+@@ -1259,6 +1269,13 @@
+ 	# check reads the image, its index and every training profile (~7 CPU s, ~12 s, GBs of IO, 1.8 GB RSS) and landed in
+ 	# the middle of any app opened ~1.5 min after boot.
+ 	(sleep 90
++	 # agent-sim: and not at all while the image, the plan for it and the translator are those that a phone's boot
++	 # checked in the last day, or while another phone's does it
++	 aot_of() {
++		stat -c '%n %s %Y' "$JC"/*.aot "$JC/aot/manifest.json" "$JC/placement.txt" "$AOTBIN" \
++			"${X86SIM_DARLING%/bin/*}/libexec/darling/usr/libexec/darling/libarm64jit.so" 2>/dev/null
++	 }
++	 [ "$(aot_of)" != "$(find "$JC/aot/checked" -mmin -1440 -exec cat {} + 2>/dev/null)" ] && flock -n 9 || exit 0
+ 	 CGS=/sys/fs/cgroup$(awk -F: '/^0::/{print $NF; exit}' /proc/self/cgroup)/cpu.stat
+ 	 for _ in $(seq 60); do
+ 		u0=$(awk '/^usage_usec/{print $2}' "$CGS" 2>/dev/null) || break; [ -n "$u0" ] || break; sleep 5
+@@ -1277,8 +1294,8 @@
+ 			a0=$(tr '\0' '\n' < "$p/cmdline" 2>/dev/null | head -1); [ -n "$a0" ] && echo "${a0##*/}"
+ 		  done; } | sort -u > "$JC/aot/resident.txt.$$" && mv -f "$JC/aot/resident.txt.$$" "$JC/aot/resident.txt"
+ 	 fi
+-	 nice -n 19 ionice -c 3 "$AOTBIN" --jc "$JC" --device "$D" maintain > "$ST/aot-maintain.log" 2>&1
+-	 nice -n 19 ionice -c 3 "$AOTBIN" --jc "$JC" --device "$D" status > "$ST/aot-status.txt" 2>&1
++	 nice -n 19 ionice -c 3 "$AOTBIN" --jc "$JC" --device "$D" maintain > "$ST/aot-maintain.log" 2>&1 9>&-
++	 nice -n 19 ionice -c 3 "$AOTBIN" --jc "$JC" --device "$D" status > "$ST/aot-status.txt" 2>&1 9>&-
+ 	 # Load 1: after a translator update (a new codegen: every chunk stale; maintain then assembles an image of the
+ 	 # few app chunks it rebuilt, so the image is "present" but nearly empty) or with no image at all, every process
+ 	 # translated nearly everything itself, far more CPU and RAM per phone, until someone pressed Pre-translate (the
+@@ -1287,25 +1304,27 @@
+ 	 au=${X86SIM_AOT_AUTOUPDATE:-translator}
+ 	 if { [ "$au" = 1 ] && grep -q "need rebuilding" "$ST/aot-status.txt"; } ||
+ 	    { [ "$au" = translator ] && grep -qE '^image .* \(missing\)$|\[translator update \(codegen' "$ST/aot-status.txt"; }; then
+-		nice -n 19 ionice -c 3 "$AOTBIN" --jc "$JC" --device "$D" update --workers 2 > "$ST/aot-update.log" 2>&1
+-	 fi) < /dev/null > /dev/null 2>&1 &
++		nice -n 19 ionice -c 3 "$AOTBIN" --jc "$JC" --device "$D" update --workers 2 > "$ST/aot-update.log" 2>&1 9>&- || exit 0
++	 fi
++	 aot_of > "$JC/aot/checked.new" && mv -f "$JC/aot/checked.new" "$JC/aot/checked"
++	) < /dev/null > /dev/null 2>&1 9> "$JC/aot-check.lock" &
+ fi
+ # Speed 11: 60 s in (home is up), record which ranges of the dyld cache and the AOT image this boot's processes
+ # have mapped in; the next boot prefetches them (boot-inner.sh). A64_PREFETCH=0: neither.
+-if [ "${A64_PREFETCH:-1}" != 0 ]; then
++# agent-sim: only when there are no lists of these files, and by one phone at a time: it took 8 s of CPU with one phone on
++# the machine, 14 s with two. (The boot that makes the image's .map had none in PF_OF, so the one after it records again.
++# That is as well: the program that makes it has all of it mapped in.)
++if [ "${A64_PREFETCH:-1}" != 0 ] && [ $PF_GOOD = 0 ]; then
+ 	# Speed 14: prefetch.early = the pages present up to A64_PREFETCH_EARLY_SECS (default 24, ~home), snapshotted
+ 	# every 3 s and saved by first-touch time; prefetch.hot = everything mapped 60 s in (read after, capped)
+-	# (nullglob: before the image's first load there is no .map yet, and a literal "*.map" crashed the recording)
+-	shopt -s nullglob
+-	PF_FILES=("$X86SIM_RUNTIME"/System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache_arm64* "$JC"/*.map "$JC"/*.map.idx)
+-	shopt -u nullglob
+-	pf_record() { python3 -I "$X/cli/libexec/arm64/prefetch.py" record "$1" "${PF_FILES[@]}"; }
+ 	PF_ES=${A64_PREFETCH_EARLY_SECS:-24}
++	pf_record() { nice -n 19 python3 -I "$X/cli/libexec/arm64/prefetch.py" "$@"; }
+ 	# early: also every other mapped file of the runtime, the jitcache dir and the darling prefix (non-cache dylibs,
+ 	# app executables, the .aot itself): what the boot otherwise faults in at the scope's 40 MB/s
+-	(nice -n 19 python3 -I "$X/cli/libexec/arm64/prefetch.py" record-seq "$ST/prefetch.early" "$PF_ES" 3 "${PF_FILES[@]}" \
+-		"$X86SIM_RUNTIME/" "$JC/" "$X/darling-prefix/"
+-	 sleep $((60 - PF_ES)); pf_record "$ST/prefetch.hot") > "$ST/prefetch.log" 2>&1 &
++	(flock -n 9 && pf_record record-seq "$PF.early.new" "$PF_ES" 3 "${PF_FILES[@]}" "$X86SIM_RUNTIME/" "$JC/" "$X/darling-prefix/" &&
++		sleep $((60 - PF_ES)) && pf_record record "$PF.hot.new" "${PF_FILES[@]}" &&
++		mv -f "$PF.early.new" "$PF.early" && mv -f "$PF.hot.new" "$PF.hot" && printf '%s\n' "$PF_OF" > "$PF.of"
++	) > "$ST/prefetch.log" 2>&1 9> "$PF.lock" &
+ fi
+ sleep 3
+ (timeout $((SECS + 2)) tail -n +1 -F "$L" 2>/dev/null | grep --line-buffered -v -E "failed lookup|Last log repeated" > "$ST/launchd.log" &)
+--- a/cli/libexec/arm64/prefetch.py
++++ b/cli/libexec/arm64/prefetch.py
+@@ -31,6 +31,18 @@
+     mask[o:o + n] = v.to_bytes(n, "little")
+ 
+ 
++def processes():
++    """The processes to look at. agent-sim: those of the phone that is starting, which has its service (this process is in
++    it, too) to itself: what other phones have mapped in, their apps for one, is nothing for its next boot. Else all."""
++    try:
++        cg = open("/proc/self/cgroup").read().strip().rpartition("::")[2]
++        if "/agent-sim-phone-" in cg:
++            return [p for d, _, _ in os.walk("/sys/fs/cgroup" + cg) for p in open(d + "/cgroup.procs").read().split()]
++    except OSError:
++        pass
++    return [p for p in os.listdir("/proc") if p.isdigit()]
++
++
+ def used_pages(paths):
+     """{path: bytearray, one byte per file page: 1 = present in some process's mapping of that file (/proc/PID/pagemap
+     bit 63)}. Speed (2026-11-13): the pages were tested one by one in Python: a record-seq pass over a booting device
+@@ -39,7 +51,7 @@
+     want = {os.path.realpath(p): p for p in paths if not p.endswith("/")}
+     dirs = tuple(os.path.realpath(p) + "/" for p in paths if p.endswith("/"))  # every mapped file under these
+     used = {p: bytearray() for p in want.values()}
+-    for pid in filter(str.isdigit, os.listdir("/proc")):
++    for pid in processes():
+         try:
+             maps = open(f"/proc/{pid}/maps").read().splitlines()
+             pm = None
