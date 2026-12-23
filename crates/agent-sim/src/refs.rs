@@ -4,7 +4,8 @@
 //! that share these only when it lies where it did, or moved as the rest of the screen did. Failing that, an element
 //! whose label changed is known by its identifier, or, on a screen that is otherwise nearly the same, by its place.
 
-use crate::ax::{Element, Snapshot, format, header, line};
+use crate::ax::{Element, NotThere, Snapshot, format, header, line};
+use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 
 /// References go from e1 to e999, then begin again: that of an element that is gone is not soon another's. (Further where
@@ -144,6 +145,28 @@ pub fn keep(now: &mut [Element], before: &[Element], mut next: u32) -> u32 {
         };
     }
     next
+}
+
+/// The element `last` calls `r`, as it is in the snapshot `now` takes (None: the last one still holds).
+pub fn follow(
+    last: Snapshot,
+    r: &str,
+    now: impl FnOnce() -> Option<Snapshot>,
+) -> Result<(Element, Option<String>)> {
+    let want = r.trim_start_matches('@');
+    let find = |s: Snapshot| {
+        let e = s.elements.into_iter().find(|e| e.reference == want)?;
+        Some((e, s.orientation))
+    };
+    let old = find(last).ok_or_else(|| NotThere(format!("no element {r} in the last snapshot")))?;
+    match now() {
+        // (what an app shows that does not answer is not known)
+        Some(s) if !s.app_not_answering && !s.modal_not_answering => {
+            let gone = || NotThere(format!("{} is not on the screen any more", line(&old.0)));
+            Ok(find(s).ok_or_else(gone)?)
+        }
+        _ => Ok(old),
+    }
 }
 
 /// `@e4 @e7-@e9`: references in reading order, those that count on as a range.
@@ -492,5 +515,45 @@ mod tests {
             ranges(&["e1", "e2", "e4", "e7", "e8", "e9", "e3"]),
             "@e1 @e2 @e4 @e7-@e9 @e3"
         );
+    }
+
+    #[test]
+    fn a_reference_leads_to_where_the_element_is_now() {
+        let screen = |names: &[&str], before: &[Element]| {
+            let mut all: Vec<Element> = names
+                .iter()
+                .zip(0..)
+                .map(|(n, i)| el("button", n, 40.0 * f64::from(i)))
+                .collect();
+            keep(&mut all, before, before.len() as u32 + 1);
+            snap(all)
+        };
+        let last = || screen(&["One", "Two", "Three"], &[]);
+        let later = |names: &[&str]| Some(screen(names, &last().elements));
+        let two = |found: Result<(Element, Option<String>)>| {
+            let e = found.unwrap().0;
+            assert_eq!(e.label.as_deref(), Some("Two"));
+            e.frame[1]
+        };
+        // nothing happened since
+        assert_eq!(two(follow(last(), "@e2", || None)), 40.0);
+        // something came in above it
+        let moved = follow(last(), "e2", || later(&["Ad", "One", "Two", "Three"]));
+        assert_eq!(two(moved), 80.0);
+        // it is gone, and another one is in its place
+        let gone = follow(last(), "@e2", || later(&["One", "Three"])).unwrap_err();
+        assert!(gone.is::<NotThere>());
+        assert_eq!(
+            gone.to_string(),
+            "@e2 button \"Two\" (50,50) is not on the screen any more"
+        );
+        // an app that does not answer does not tell
+        let busy = Snapshot {
+            app_not_answering: true,
+            ..snap(vec![])
+        };
+        assert_eq!(two(follow(last(), "@e2", || Some(busy))), 40.0);
+        let unknown = follow(last(), "@e9", || None).unwrap_err();
+        assert!(unknown.is::<NotThere>());
     }
 }

@@ -504,12 +504,16 @@ fn point_role(
                     return Ok((x, y, describe(e), e.role.clone(), s.orientation));
                 }
                 if Instant::now() >= end {
-                    bail!("nothing on screen matches \"{text}\"");
+                    return Err(nothing_matches(&text));
                 }
                 watch.sleep(end.saturating_duration_since(Instant::now()));
             }
         }
     }
+}
+
+fn nothing_matches(text: &str) -> anyhow::Error {
+    ax::NotThere(format!("nothing on screen matches \"{text}\"")).into()
 }
 
 fn describe(e: &ax::Element) -> String {
@@ -913,7 +917,7 @@ fn field_named(dev: &Device, text: &str) -> Result<(f64, f64, String, String, Op
             return Ok((x, y, describe(e), e.role.clone(), s.orientation));
         }
         if Instant::now() >= end {
-            bail!("nothing on screen matches \"{text}\"");
+            return Err(nothing_matches(text));
         }
         watch.sleep(end.saturating_duration_since(Instant::now()));
     }
