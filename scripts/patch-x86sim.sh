@@ -418,7 +418,7 @@ if [ -n "$DIST" ]; then
 	EOF
 	tar -C "$ROOT/src" --exclude-vcs -cf - \
 		"x86sim-$X86SIM_VERSION"/{LICENSE,NOTICE,linux/arm64jit,external/dynarmic,external/darling} \
-		-C "$(readlink -f "$HERE/..")" scripts/patch-x86sim.sh scripts/x86sim-version.sh patches/x86sim |
+		-C "$(readlink -f "$HERE/..")" scripts/patch-x86sim.sh scripts/x86sim-version.sh scripts/apt.sh patches/x86sim |
 		xz -T0 >"$DIST/../x86sim-components-source.tar.xz"
 	ls -l "$DIST" "$DIST/.."
 fi
