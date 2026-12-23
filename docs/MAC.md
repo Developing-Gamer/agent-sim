@@ -43,7 +43,7 @@ Every command takes `-m NAME` (or `$AGENT_SIM_MAC`; the default Mac is `mac`).
 | `ssh [COMMAND]` | A shell, or a command, as the Mac's user |
 | `screenshot -o F.png` | The screen, through QMP's screendump |
 | `snapshot [--json]` | The text on screen (Tesseract OCR), one line each with a reference: `@e3 "Disk Utility" (869,517)` |
-| `click @e3` / `click Terminal` / `click X Y` | A click on a reference, on text found on screen, or on a point (`--right`, `--double`) |
+| `click @e3` / `click Terminal` / `click X Y` | A click on a reference of the last `snapshot`, on text found on screen, or on a point (`--right`, `--double`) |
 | `type TEXT` / `type -` | Keys for the text (a US layout; `-` reads stdin, so a password stays out of `ps`) |
 | `key cmd+space ret` | Chords and keys |
 | `scroll down 5`, `wait TEXT [--gone]` | The wheel, and waiting for text |

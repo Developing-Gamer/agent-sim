@@ -3,8 +3,8 @@
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
-use std::process::Command;
+use std::io::Write;
+use std::process::{Command, Stdio};
 
 /// An RGB image, 3 bytes a pixel.
 pub struct Image {
@@ -90,9 +90,9 @@ const OCR_SCALE: u32 = 2;
 /// Reads the text on `img` with `tesseract` (sparse text, page segmentation mode 11), grouped into lines. A second
 /// pass reads a black-and-white copy (light pixels white, the rest black), which finds labels the first misses: dark
 /// text on light buttons over a grey bar. Its lines that overlap none of the first pass's are added.
-pub fn ocr(img: &Image, work: &Path) -> Result<Vec<TextLine>> {
-    let mut lines = tesseract(img, work, None)?;
-    let more = tesseract(img, work, Some(200))?;
+pub fn ocr(img: &Image) -> Result<Vec<TextLine>> {
+    let mut lines = tesseract(img, None)?;
+    let more = tesseract(img, Some(200))?;
     for l in more {
         if !lines.iter().any(|k| overlaps(&k.frame, &l.frame)) {
             lines.push(l);
@@ -110,7 +110,7 @@ fn overlaps(a: &[u32; 4], b: &[u32; 4]) -> bool {
 }
 
 /// One tesseract pass over `img` enlarged and in grey, or thresholded at `threshold`.
-fn tesseract(img: &Image, work: &Path, threshold: Option<u8>) -> Result<Vec<TextLine>> {
+fn tesseract(img: &Image, threshold: Option<u8>) -> Result<Vec<TextLine>> {
     let (w, h) = (img.width * OCR_SCALE, img.height * OCR_SCALE);
     let mut pgm = format!("P5\n{w} {h}\n255\n").into_bytes();
     pgm.reserve((w * h) as usize);
@@ -136,21 +136,24 @@ fn tesseract(img: &Image, work: &Path, threshold: Option<u8>) -> Result<Vec<Text
             });
         }
     }
-    let input = work.join("ocr-input.pgm");
-    std::fs::write(&input, &pgm)?;
-    let out = Command::new("tesseract")
-        .arg(&input)
-        .arg("-")
-        .args(["--psm", "11", "tsv"])
-        .output()
+    // through a pipe: a file would be the same one for every command that reads this Mac's screen
+    let mut child = Command::new("tesseract")
+        .args(["-", "-", "--psm", "11", "tsv"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .context("running tesseract (sudo apt-get install tesseract-ocr)")?;
-    let _ = std::fs::remove_file(&input);
+    // it reads all of its input before it writes; if it quits early, its own message says why
+    let sent = child.stdin.take().map(|mut i| i.write_all(&pgm));
+    let out = child.wait_with_output()?;
     if !out.status.success() {
         bail!(
             "tesseract failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
+    sent.transpose().context("giving tesseract the screen")?;
     Ok(parse_tsv(&String::from_utf8_lossy(&out.stdout), OCR_SCALE))
 }
 
