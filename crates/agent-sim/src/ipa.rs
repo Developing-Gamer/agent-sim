@@ -5,6 +5,7 @@
 //! (x86Sim translates it either way). App Store downloads are encrypted (FairPlay) and cannot run anywhere else:
 //! those are refused.
 
+use crate::device::Device;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -419,6 +420,39 @@ pub fn prepare(path: &Path) -> Result<App> {
     })
 }
 
+/// Has the phone install a prepared app. Its installer reads the app from a folder in the phone's data directory and
+/// copies it to its place, so links to agent-sim's own files do there, and nothing stays behind.
+pub fn into_phone(dev: &Device, app: &App) -> Result<()> {
+    let name = app.path.file_name().context("an app without a name")?;
+    let stage = format!("tmp/agent-sim-install.{}", crate::job::request_id());
+    let dir = crate::phone::data_dir(dev).join(&stage);
+    let done = link_tree(&app.path, &dir.join(name))
+        .with_context(|| format!("putting {} into the phone", app.path.display()))
+        .and_then(|()| crate::job::install(dev, &format!("{stage}/{}", name.to_string_lossy())));
+    let _ = std::fs::remove_dir_all(&dir);
+    done
+}
+
+/// Makes `to` a second `from`: its folders and links anew, its files as hard links, or copies where the disk makes none
+/// (another file system).
+fn link_tree(from: &Path, to: &Path) -> Result<()> {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let (src, dst) = (e.path(), to.join(e.file_name()));
+        let t = e.file_type()?;
+        if t.is_dir() {
+            link_tree(&src, &dst)?;
+        } else if t.is_symlink() {
+            std::os::unix::fs::symlink(std::fs::read_link(&src)?, &dst)?;
+        } else if std::fs::hard_link(&src, &dst).is_err() {
+            std::fs::copy(&src, &dst)?;
+        }
+    }
+    std::fs::set_permissions(to, std::fs::metadata(from)?.permissions())?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -553,6 +587,32 @@ mod tests {
         std::fs::create_dir_all(&out).unwrap();
         unpack(&tgz, archive_kind(&tgz).unwrap(), &out).unwrap();
         assert_eq!(find_app(&out).unwrap(), out.join("Isokratis.app"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_app_is_put_into_the_phone_as_links() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let d = scratch("links");
+        let app = d.join("App.app");
+        std::fs::create_dir_all(app.join("Frameworks/A.framework")).unwrap();
+        std::fs::write(app.join("App"), b"code").unwrap();
+        std::fs::write(app.join("Frameworks/A.framework/A"), b"a").unwrap();
+        std::os::unix::fs::symlink("App", app.join("Alias")).unwrap();
+        std::fs::set_permissions(app.join("App"), PermissionsExt::from_mode(0o755)).unwrap();
+        let to = d.join("stage/App.app");
+        link_tree(&app, &to).unwrap();
+        let inode = |p: &Path| std::fs::metadata(p).unwrap().ino();
+        for f in ["App", "Frameworks/A.framework/A"] {
+            assert_eq!(inode(&app.join(f)), inode(&to.join(f)), "{f}");
+        }
+        assert_eq!(
+            std::fs::read_link(to.join("Alias")).unwrap(),
+            Path::new("App")
+        );
+        // what is put there goes again after the install, and the app stays
+        std::fs::remove_dir_all(d.join("stage")).unwrap();
+        assert_eq!(std::fs::read(app.join("App")).unwrap(), b"code");
         let _ = std::fs::remove_dir_all(&d);
     }
 

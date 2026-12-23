@@ -271,6 +271,12 @@ fn app_aot(args: &[&str]) -> Option<&'static str> {
     (installs && std::env::var_os("X86SIM_APP_AOT").is_none()).then_some("0")
 }
 
+/// Whether the caller wants an app translated ahead of its first launch, which x86Sim's own command does as it installs
+/// one (it takes an empty X86SIM_APP_AOT for its default, which is to translate).
+pub fn translates_installs() -> bool {
+    std::env::var("X86SIM_APP_AOT").is_ok_and(|v| v.is_empty() || v == "1")
+}
+
 /// Like x86sim_run, but fails with x86Sim's own message when it fails.
 pub fn x86sim_ok(dev: &Device, args: &[&str]) -> Result<String> {
     x86sim_check(args, x86sim_run(dev, args)?).map_err(|e| hung_hint(dev, e))

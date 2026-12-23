@@ -17,6 +17,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How long a request may take, waiting for its turn included, before the phone counts as not answering.
 const TIMEOUT: Duration = Duration::from_secs(60);
+/// The same for an install, which the job itself gives up after two minutes.
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(130);
 
 /// Asks the job to do `cmd` with `args` (a JSON object) and returns its answer. An answer that says it could not is an
 /// error, with the phone's own reason.
@@ -50,6 +52,46 @@ pub fn open_url(dev: &Device, url: &str) -> Result<String> {
         Opened::By(app) => Ok(app),
         Opened::Not(why) => bail!("cannot open {url}: {why}"),
     }
+}
+
+/// Has iOS install the app in the folder `path` of the phone's data directory, as `simctl install` does: its installer
+/// copies the app to its place, makes its data container and registers it, so that its icon comes up.
+pub fn install(dev: &Device, path: &str) -> Result<()> {
+    exchange(
+        dev,
+        &format!("install {path}"),
+        "install",
+        INSTALL_TIMEOUT,
+        |line| outcome(line.strip_prefix("install ")?.split_once(path)?.1),
+    )?
+    .map_err(|why| anyhow::anyhow!("the phone did not install the app: {why}"))
+}
+
+/// Removes an app and its data, as `simctl uninstall` does.
+pub fn uninstall(dev: &Device, bundle: &str) -> Result<()> {
+    exchange(
+        dev,
+        &format!("uninstall {bundle}"),
+        "uninstall",
+        TIMEOUT,
+        |line| outcome(line.strip_prefix("uninstall ")?.strip_prefix(bundle)?),
+    )?
+    .map_err(|why| anyhow::anyhow!("the phone did not remove {bundle}: {why}"))
+}
+
+/// What the end of a line of the log says became of an app: `: ok`, or `: ` and why not. An install has the app's
+/// bundle id before it: ` (com.example.app): ok`.
+fn outcome(said: &str) -> Option<Result<(), String>> {
+    let (id, how) = said.split_once(": ")?;
+    if !id.is_empty() && !(id.starts_with(" (") && id.ends_with(')')) {
+        return None;
+    }
+    let how = how.trim();
+    Some(if how == "ok" || how.starts_with("ok ") {
+        Ok(())
+    } else {
+        Err(how.to_string())
+    })
 }
 
 /// Whether `url` starts with a scheme and is one line. The job takes a request per line, and takes some first words
@@ -153,7 +195,7 @@ impl<'a> Patience<'a> {
 }
 
 /// An id no other request has.
-fn request_id() -> String {
+pub fn request_id() -> String {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let ns = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -417,5 +459,49 @@ mod tests {
         ] {
             assert!(!is_url(no), "{no}");
         }
+    }
+
+    #[test]
+    fn an_install_is_answered_by_the_line_about_its_folder() {
+        let dev = phone("install");
+        std::thread::scope(|s| {
+            let served = s.spawn(|| {
+                job(&dev, 4, |line| {
+                    let (cmd, what) = line.split_once(' ').unwrap();
+                    let said = match (cmd, what) {
+                        ("install", "tmp/a/My App.app") => "ok IXPlaceholder",
+                        ("install", _) => "failed Error Domain=MIInstallerErrorDomain Code=13",
+                        (_, "com.a") => "ok ",
+                        _ => "failed Error Domain=IXErrorDomain",
+                    };
+                    if cmd == "uninstall" {
+                        return vec![format!("uninstall com.other: ok \n{line}: {said}\n")];
+                    }
+                    vec![
+                        "install: options <MIInstallOptions>\n".into(),
+                        "install /phone/data/tmp/other/My App.app (com.b): failed\n".into(),
+                        format!("install /phone/data/{what} (com.a): {said}\n"),
+                    ]
+                })
+            });
+            install(&dev, "tmp/a/My App.app").unwrap();
+            let e = install(&dev, "tmp/b/My App.app").unwrap_err();
+            assert!(format!("{e:#}").ends_with("Code=13"), "{e:#}");
+            uninstall(&dev, "com.a").unwrap();
+            let e = uninstall(&dev, "com.gone").unwrap_err();
+            assert!(
+                format!("{e:#}").contains("did not remove com.gone"),
+                "{e:#}"
+            );
+            assert_eq!(
+                served.join().unwrap(),
+                [
+                    "install tmp/a/My App.app\n",
+                    "install tmp/b/My App.app\n",
+                    "uninstall com.a\n",
+                    "uninstall com.gone\n"
+                ]
+            );
+        });
     }
 }
