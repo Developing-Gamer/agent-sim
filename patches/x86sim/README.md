@@ -7,9 +7,16 @@ that carries every Mach call of a phone (`external/darling/src/external/darlings
 patch relative to it); one named `NNNN-cli-*.patch` changes x86Sim's own scripts (`cli/` in its tree), patched in place
 where x86Sim is installed; the others change x86Sim's ARM translator (`linux/arm64jit`), and `NNNN-dynarmic-*.patch` the
 code generator it is built on (`external/dynarmic`, paths relative to it). `dynarmic.commit` names the dynarmic commit
-the translator builds against when the patches need a newer one than the release's. 0036 and 0041 are scripts that edit
-a library where x86Sim is installed, because building that one takes all of Darling. `code-order-24B8117.gz` belongs to
-0044: a list of addresses in iOS's code, and none of the code.
+the translator builds against when the patches need a newer one than the release's. 0036, 0041 and 0053 are scripts that
+edit a library where x86Sim is installed, because building that one takes all of Darling. `code-order-24B8117.gz`
+belongs to 0044: a list of addresses in iOS's code, and none of the code.
+
+`libsystem-kernel/` is the source of the code 0053 puts into that library: x86Sim's `mach_sq.c`, a program's side of the
+message queues it shares with the server, with agent-sim's changes. `patch-x86sim.sh` builds it with the server, whose
+sources it shares, and keeps it beside the server as `darlingserver.client`: both have to know the same format of these
+queues. If they do not, programs do without the queues, which works but is slower; that is so for what a phone starts
+between an update and its next boot. Where the compiler makes the code too large for its place in the library,
+`patch-x86sim.sh` leaves out 0052 and 0053 and says so.
 
 `patch-x86sim.sh` applies each patch on its own. A patch that the x86Sim release already contains, or that no longer
 matches because that code changed, is skipped with a note, and when none apply x86Sim's own file is used, so a patch
@@ -72,10 +79,13 @@ That is a 70 MB fetch and a build of under a minute on 8 cores (Zen 5), with the
 | `0048-translator-one-profile-for-a-spawned-program.patch` | A program that ends writes down which code it ran, for the next update of the image, in a file that goes by its name. `x86sim spawn` runs a copy with a new name each time, so every run left a file of up to 65 KB that nothing removed and every update of the image read: one for every test run. The file goes by the program's own name now, and setup removes those that are there. New here. |
 | `0049-cli-forget-processes-that-ended.patch` | The memory watcher reads a small file for each process of the phone every 2 s, and nothing removed those of processes that had ended before the next boot: x86Sim counted 8985 after 42 h, which take 3% of a core here. It removes them every 30 s now. From x86Sim 82b8db45. |
 | `0050-cli-prepare-the-next-boot-once.patch` | x86Sim's boot reads ahead what the last boot used of the shared cache and the image. To know that, every boot went ten times through the memory of all programs of the machine (8 s of CPU, 14 s with a second phone running), and 90 s in it checked and tidied the image (3 to 7 s, up to 0.7 GB of memory). The lists are now made once for all phones, from the programs of the one that starts, and again after one of these files changed; the image is checked after a change and else once a day, by one phone when several start together. That only the phone's own programs count is as in x86Sim 7b20a13a. |
+| `0051-darlingserver-take-a-port-out-of-its-set.patch` | A port that a program took out of a port set could stay in it, and the call said that it was not there: when the port had been in several sets and some of them were gone, XNU's walk through the list of its sets removed the dead ones, which moves the others, and missed the one it was looking for. Found by a test ([bench/mach-queues](../../bench/mach-queues): 12 of 12 runs come to it); no program was seen to. New here. |
+| `0052-darlingserver-run-loops-without-calls.patch` | Two of three calls the programs of a phone made to the server while a game played were for the waits of their run loops. Before each wait a run loop puts its main queue's port into its port set and sets its timer, and after it takes the port out again. x86Sim 0.8.1 has the message queues of a program's own ports in memory the program shares with the server; the members of its sets and its timers are there too now, and a set with ports of both kinds can be waited for without the server. Three races of the queues x86Sim has are closed with it: a thread that looked at a set could be told that it was empty while a port with a message left the shared memory, one whose set was destroyed at that moment could get a message of the set that came in its place, and one that waited for room in a full queue could go on to wait at the queue of the port that came in its place. The same game on two phones side by side takes 15 to 20% less CPU at the same frame rate, the server alone 36 to 46% less ([docs/BENCHMARKS.md](../../docs/BENCHMARKS.md)). New here. |
+| `0053-libsystem-kernel-run-loops-without-calls.py` | A program's half of 0052, in the library 0036 and 0041 edit: `libsystem-kernel/mach_sq.c` in the place of the original, and the five calls for sets and timers go through it. It refuses any other library. New here. |
 
 After a change to the code the translator makes (its codegen version), the pre-translated runtime image no longer
 matches it and is rebuilt (`x86sim aot update`, which `setup-vm.sh` runs after patching). 0008 has x86Sim's version,
 0x4d; 0019 makes it 0x104d, as the image holds dyld's code too, 0040 0x104e, which covers 0042, 0044 0x104f, and 0047
 0x1050, which covers 0045 and 0046. Versions from 0x1000 on are agent-sim's own. 0012, 0013, 0015, 0018, 0023, 0035,
-0038, 0039 and 0048 do not change that code: the image stays. A new darlingserver needs no rebuild; running phones keep
-the old one until they restart.
+0038, 0039 and 0048 do not change that code: the image stays. A new darlingserver or `libsystem_kernel.dylib` needs no
+rebuild; running phones keep the old server until they restart.

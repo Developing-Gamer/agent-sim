@@ -1,0 +1,75 @@
+darlingserver: a port that is taken out of its set is out of it
+
+agent-sim's own change, under Darling's license (GPL-3.0-or-later).
+
+XNU keeps the port sets a port is in as a tree of links. Links to sets that are gone stay in it until something next goes
+through it, and taking the port out of a set is such a walk: it removed the dead links it met, which moves others, and
+ended when the top link was one of them, or missed what had come under a link it had read already. The set it was looking
+for could be there. The call then said that the port is not in that set (KERN_NOT_IN_SET), and the port stayed in it. The
+walk now starts again when it has removed links and has not found the set.
+
+Found with a test that does the same random operations on the phone's ports and sets and in a model of them: 22 of 24
+runs came to it. It takes a port that was in several sets, some of which were destroyed; no program was seen to do that.
+
+diff --git a/duct-tape/xnu/osfmk/kern/waitq.c b/duct-tape/xnu/osfmk/kern/waitq.c
+index 2a6ef83..0c556b9 100644
+--- a/duct-tape/xnu/osfmk/kern/waitq.c
++++ b/duct-tape/xnu/osfmk/kern/waitq.c
+@@ -4458,11 +4458,17 @@ waitq_maybe_remove_link(struct waitq *waitq,
+  *	uses waitq_maybe_remove_link() to compress the linktable and
+  *	perform the actual unlinking
+  */
++struct wq_unlink_walk {
++	uint64_t  setid;
++	boolean_t pruned; /* links to sets that are gone were removed */
++};
++
+ static int
+ waitq_unlink_cb(struct waitq *waitq, void *ctx,
+     struct waitq_link *link)
+ {
+-	uint64_t setid = *((uint64_t *)ctx);
++	struct wq_unlink_walk *walk = (struct wq_unlink_walk *)ctx;
++	uint64_t setid = walk->setid;
+ 	struct waitq_link *right, *left;
+ 	int ret = 0;
+ 
+@@ -4475,6 +4481,9 @@ waitq_unlink_cb(struct waitq *waitq, void *ctx,
+ 		right = wql_get_link(link->wql_link.right_setid);
+ 
+ 		ret = waitq_maybe_remove_link(waitq, setid, link, left, right);
++		if (ret == WQ_ITERATE_INVALID) {
++			walk->pruned = TRUE;
++		}
+ 
+ 		wql_put_link(left);
+ 		wql_put_link(right);
+@@ -4556,6 +4565,7 @@ waitq_unlink_locked(struct waitq *waitq,
+ 
+ 	assert(!waitq_irq_safe(waitq));
+ 
++again:
+ 	if (waitq->waitq_set_id == 0) {
+ 		/*
+ 		 * TODO:
+@@ -4606,8 +4616,19 @@ waitq_unlink_locked(struct waitq *waitq,
+ 	 *       A, and set A belonged to set B. You can't remove the waitq
+ 	 *       from set B.
+ 	 */
++	struct wq_unlink_walk walk = { .setid = setid, .pruned = FALSE };
+ 	kr = walk_waitq_links(LINK_WALK_ONE_LEVEL, waitq, waitq->waitq_set_id,
+-	    WQL_LINK, (void *)&setid, waitq_unlink_cb);
++	    WQL_LINK, (void *)&walk, waitq_unlink_cb);
++
++	if (kr != WQ_ITERATE_UNLINKED && walk.pruned) {
++		/*
++		 * The walk has removed links to sets that are gone, and with that
++		 * moved others: it ends when the top link goes, and does not see
++		 * what has come under a link it had already read. 'wqset' may be
++		 * there. Every link removed makes the next walk shorter.
++		 */
++		goto again;
++	}
+ 
+ 	if (kr == WQ_ITERATE_UNLINKED) {
+ 		struct wq_unlink_ctx ulctx;

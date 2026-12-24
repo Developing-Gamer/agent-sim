@@ -51,8 +51,8 @@ cache-paths)
 	# its pre-translated code for that runtime and the prepared base phone on a key that has the x86Sim release too.
 	echo "runtime-key=agent-sim-runtime-$RUNTIME_BUILD"
 	echo "runtime-path=$DATA/runtimes/*-$RUNTIME_BUILD-arm64"
-	# the patches too: the cached x86Sim holds the translator and server built with them
-	patches=$(cat "$SRC"/patches/x86sim/*.patch | sha256sum | cut -c1-8)
+	# the patches too: the cached x86Sim holds the translator, the server and the library made with them
+	patches=$(cat "$SRC"/patches/x86sim/*.{patch,py} "$SRC"/patches/x86sim/libsystem-kernel/* | sha256sum | cut -c1-8)
 	echo "phone-key=agent-sim-phone-x86sim$X86SIM_VERSION-$RUNTIME_BUILD-$FIDELITY-$patches-v2"
 	echo "phone-path=$ROOT/x86sim-$X86SIM_VERSION $CACHE/jc-$RUNTIME_BUILD $DATA/var/device-a64-base-pool"
 	;;

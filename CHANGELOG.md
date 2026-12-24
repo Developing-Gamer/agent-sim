@@ -5,6 +5,9 @@
 - Watching a phone (`agent-sim serve`) takes a quarter less CPU for each frame, and up to half on a busy machine: the
   colours are converted with AVX2 where the CPU has it, and no longer on four new threads for every frame. Recordings
   convert their frames the same way, and a JPEG screenshot is made in about a fifth less time. The pictures are the same.
+- A phone takes less CPU, 15 to 20% while a game plays at the same frame rate: the run loops of its programs wait
+  without asking Darling's server, which took two of three of their 9,000 calls a second. A phone that runs during the
+  next `agent-sim setup` has this once it was started again.
 
 ## 0.4.0
 

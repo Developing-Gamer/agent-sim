@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Check the message queues that a phone's programs share with its Darling server.
+
+    bench/mach-queues/run [--device p] [--seeds 12] [--from 1] [--seconds 8] [--server] [model] [stress] [races]
+                          [timers]
+
+The queues of a program's own ports are in memory it shares with the server, so what its run loops do all the time
+(send themselves a message, receive on a port set, change its members, set a timer) takes no call
+(patches/x86sim/0052 and 0053). These programs run inside a phone and look for a message that is lost, comes twice or in
+the wrong order, a wait that nobody ends, and an answer that XNU would not give. All of them by default:
+
+  model   random operations, one after another, and a model that says what each has to answer: 8000 operations a run,
+          and some more in child processes
+  stress  the same operations by a dozen threads at once, some runs with signals, timers and threads that are suspended
+          for a moment: --seconds a run
+  races   two threads at the same ports at the same moment, one of them often suspended in the middle of an operation,
+          and what comes of it, compared with the same operations one after another: --seconds a run
+  timers  a timer set, cancelled, received and watched in every state, how late it is, and many that come and go
+
+All but timers do --seeds runs, from the seed --from on: a run that fails says its seed. With --server every call goes
+to the server, as in a program whose library does not know its format: what fails there too is not a fault of the shared
+queues. It takes about two minutes and exits with 1 when a run failed. The programs are built on first use (clang and
+ld64.lld; no Apple SDK: libSystem.tbd names the functions they call).
+"""
+import argparse
+import os
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+HOME = os.path.expanduser("~")
+OPERATIONS = 8000
+# What else goes on in a stress run. That also ends a wait that should have been woken, so some runs have nothing else
+STRESS = [["signals", "timers"], [], ["pauses", "timers"]]
+
+
+def build(name):
+    out = os.path.join(os.environ.get("XDG_CACHE_HOME", f"{HOME}/.cache"), "agent-sim", f"mach-queues-{name}")
+    sources = [os.path.join(HERE, f) for f in (f"{name}.c", "libSystem.tbd")]
+    newest = max(os.path.getmtime(f) for f in [*sources, os.path.join(HERE, "test.h")])
+    if not os.path.exists(out) or os.path.getmtime(out) < newest:
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        subprocess.run(["clang", "-target", "arm64-apple-ios17.0-simulator", "-O2", "-Wall", "-fno-stack-protector",
+                        "-nostdlib", "-fuse-ld=lld", "-o", out, *sources], check=True)
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--device", default="p")
+    ap.add_argument("--seeds", type=int, default=12)
+    ap.add_argument("--from", type=int, default=1, dest="first")
+    ap.add_argument("--seconds", type=int, default=8)
+    ap.add_argument("--server", action="store_true")
+    ap.add_argument("tests", nargs="*", default=["model", "stress", "races", "timers"])
+    a = ap.parse_args()
+    x86sim = os.path.join(os.environ.get("AGENT_SIM_HOME", f"{HOME}/.local/share/agent-sim"),
+                          f"x86sim-{os.environ.get('X86SIM_VERSION', '0.8.1')}", "AppRun")
+    data = os.path.join(os.environ.get("XDG_DATA_HOME", f"{HOME}/.local/share"), "x86sim")
+    env = dict(os.environ, XDG_RUNTIME_DIR=f"/run/user/{os.getuid()}",
+               X86SIM_DEVICE=os.path.join(data, "var", f"device-a64-{a.device}"))
+    if a.server:
+        env["SIMCTL_CHILD_DARLING_MACH_SERVER"] = "1"
+
+    def run(name, limit, *args):
+        """Whether a program says that all is well, and what it printed."""
+        end = "it ended without a word"
+        try:
+            out = subprocess.run([x86sim, "x86sim", "spawn", build(name), *map(str, args)], env=env, cwd=data,
+                                 timeout=limit, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+        except subprocess.TimeoutExpired as e:
+            out, end = e.stdout or b"", f"it was not done after {limit} s"
+        lines = [x for x in out.decode(errors="replace").splitlines() if not x.startswith("arm64host:")]
+        if lines and lines[-1].startswith(("ok", "BAD")):
+            return lines[-1].startswith("ok"), "\n".join(lines)
+        return False, "\n".join([*lines, f"BAD {name} {' '.join(map(str, args))}: {end}"])
+
+    seeds = range(a.first, a.first + a.seeds)
+    # How many at once, and the programs' arguments. The model needs only a core, a race two, a stress run several, and
+    # the timers have to be on time.
+    plan = {
+        "model": (6, [("model", 60, s, OPERATIONS, *(["timers"] if s % 2 else [])) for s in seeds]),
+        "stress": (2, [("stress", a.seconds + 40, s, a.seconds, *STRESS[s % len(STRESS)]) for s in seeds]),
+        "races": (3, [("races", a.seconds + 40, s, a.seconds) for s in seeds]),
+        "timers": (1, [("timers", 60, 5)]),
+    }
+    failed = 0
+    for test in a.tests:
+        at_once, runs = plan[test]
+        build(test)
+        with ThreadPoolExecutor(at_once) as pool:
+            results = list(pool.map(lambda r: run(*r), runs))
+        bad = [text for ok, text in results if not ok]
+        failed += len(bad)
+        print(f"{test}: {len(runs) - len(bad)} of {len(runs)} runs ok")
+        print("\n".join(bad[:5] or [results[-1][1]]), flush=True)
+    sys.exit(failed > 0)
+
+
+if __name__ == "__main__":
+    main()
