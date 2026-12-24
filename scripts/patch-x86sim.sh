@@ -14,9 +14,11 @@
 # NNNN-darlingserver-*.patch applies to Darling's server (external/darling/src/external/darlingserver in x86Sim's
 # tree), one named NNNN-dynarmic-*.patch to the translator's code generator (external/dynarmic, at dynarmic.commit);
 # the others to x86Sim itself. NNNN-libsystem-kernel-*.py are scripts that edit the installed copies of a library,
-# because building that one takes all of Darling. The translator build fetches x86Sim's tagged source and dynarmic from
-# GitHub and needs about 2 GB; the server build fetches the few parts of x86Sim's Darling it uses (about 70 MB) and
-# builds them with patches/x86sim/darlingserver. On 8 cores of a Zen 5 server the two take about two minutes.
+# because building that one takes all of Darling. One of them puts in code that goes with the server: it is built with
+# the server (from patches/x86sim/libsystem-kernel) and kept beside it, as darlingserver.client. The translator build
+# fetches x86Sim's tagged source and dynarmic from GitHub and needs about 2 GB; the server build fetches the few parts
+# of x86Sim's Darling it uses (about 70 MB) and builds them with patches/x86sim/darlingserver. On 8 cores of a Zen 5
+# server the two take about two minutes.
 #
 # code-order-*.gz is the order in which the pre-translated image holds iOS's code. It goes beside the translator, which
 # makes the image.
@@ -93,7 +95,7 @@ restore() {
 		sudo_=""
 		[ -w "$(dirname "$f")" ] || sudo_="sudo"
 		if [ -e "$f.orig" ]; then $sudo_ cp -p "$f.orig" "$f.new" && $sudo_ mv -f "$f.new" "$f"; fi
-		$sudo_ rm -f "$f.patches" "$f.order"
+		$sudo_ rm -f "$f.patches" "$f.order" "$f.client"
 	done
 	return 0
 }
@@ -158,7 +160,8 @@ patch_scripts() {
 	done
 }
 
-# Makes each copy of libsystem_kernel.dylib from x86Sim's own, as the scripts
+# Makes each copy of libsystem_kernel.dylib from x86Sim's own, with the scripts. One of them (0053) puts in what goes
+# with the server in the same copy of x86Sim. A library and a server that do not go together work, but slowly.
 edit_kernels() {
 	local work f p
 	work=$(mktemp -d)
@@ -166,7 +169,7 @@ edit_kernels() {
 		cp "$f" "$work/lib"
 		[ ! -e "$f.orig" ] || cp "$f.orig" "$work/lib"
 		for p in "${KERNEL_EDITS[@]}"; do
-			if python3 -I "$p" "$work/lib" "$work/new"; then
+			if python3 -I "$p" "$work/lib" "$work/new" "${f%/"$KERNEL"}/bin/darlingserver.client"; then
 				mv "$work/new" "$work/lib"
 			else
 				echo "patch-x86sim.sh: skipping $(basename "$p")" >&2
@@ -175,6 +178,25 @@ edit_kernels() {
 		cmp -s "$work/lib" "$f" || install_over "$work/lib" "$f"
 	done
 	rm -rf "$work"
+}
+
+# Installs the server $1 over the copies after it, with $1.client (if there is one) beside each, and the libraries that
+# go with it
+install_server() {
+	local new=$1 f sudo_
+	shift
+	for f in "$@"; do
+		sudo_=""
+		[ -w "$(dirname "$f")" ] || sudo_="sudo"
+		$sudo_ rm -f "$f.client"
+		[ ! -f "$new.client" ] || $sudo_ install -m 644 "$new.client" "$f.client"
+	done
+	install_over "$new" "$@"
+	edit_kernels
+	if pgrep -x darlingserver >/dev/null; then
+		echo "patch-x86sim.sh: phones that are running keep their old server, and apps they start from now on are slower," \
+			"until they are restarted (agent-sim down, agent-sim up)"
+	fi
 }
 
 # Puts the order of the image's code beside each translator. Without it the image has x86Sim's order, which only runs
@@ -209,14 +231,17 @@ sha_of() { [ $# -eq 0 ] || cat "$@" | sha256sum | cut -d' ' -f1; }
 
 # Delivers the built file $1, which holds the patches with the sha $2: over the installed copies after them or, for a
 # release, into its directory, without debug information (its symbols stay: x86Sim's pre-translator reads the version of
-# the code the translator makes from one of them).
+# the code the translator makes from one of them). $1.client goes with a server that has one.
 deliver() {
 	local new=$1 sha=$2 to
 	shift 2
 	if [ -n "$DIST" ]; then
 		to=$DIST/$(basename "$new")
 		strip --strip-debug -o "$to" "$new"
+		[ ! -f "$new.client" ] || cp "$new.client" "$to.client"
 		echo "$sha" >"$to.patches"
+	elif [ "$(basename "$new")" = darlingserver ]; then
+		install_server "$new" "$@"
 	else
 		install_over "$new" "$@"
 	fi
@@ -234,7 +259,8 @@ edit_kernels
 install_order
 
 JIT_SHA=$(sha_of "${JIT_PATCHES[@]}" "${DYN_PATCHES[@]}" ${DYNARMIC:+"$PATCHES/dynarmic.commit"})
-DS_SHA=$(sha_of "${DS_PATCHES[@]}" ${DS_PATCHES[0]:+"$PATCHES/darlingserver/CMakeLists.txt"})
+DS_SHA=$(sha_of "${DS_PATCHES[@]}" \
+	${DS_PATCHES[0]:+"$PATCHES/darlingserver/CMakeLists.txt" "$PATCHES"/libsystem-kernel/*})
 if [ -z "$DIST" ] && marked "$JIT_SHA" "${LIBS[@]}" && marked "$DS_SHA" "${SERVERS[@]}"; then
 	echo "patch-x86sim.sh: the patched translator and server are already installed"
 	exit 0
@@ -245,14 +271,14 @@ if prebuilt libarm64jit.so "$JIT_SHA"; then
 	JIT_PATCHES=()
 fi
 if [ ${#SERVERS[@]} -gt 0 ] && prebuilt darlingserver "$DS_SHA"; then
-	install_over "$PREBUILT/darlingserver" "${SERVERS[@]}"
+	install_server "$PREBUILT/darlingserver" "${SERVERS[@]}"
 	mark "$DS_SHA" "${SERVERS[@]}"
 	DS_PATCHES=()
 fi
 [ $((${#JIT_PATCHES[@]} + ${#DS_PATCHES[@]})) -gt 0 ] || exit 0
 
 have_build_packages() {
-	for bin in clang clang++ cmake ninja git; do
+	for bin in clang clang++ cmake ninja git ld objcopy; do
 		command -v "$bin" >/dev/null || return 1
 	done
 	[ -d /usr/include/boost ] || return 1
@@ -264,13 +290,13 @@ have_build_packages() {
 if ! have_build_packages; then
 	if command -v apt-get >/dev/null; then
 		apt_get update -qq
-		apt_get install -yqq --no-install-recommends clang cmake ninja-build git \
+		apt_get install -yqq --no-install-recommends clang binutils cmake ninja-build git \
 			libboost-dev lld bison flex pkg-config libssl-dev libxml2-dev >/dev/null
 	elif command -v pacman >/dev/null; then
-		sudo pacman -S --needed --noconfirm clang cmake ninja git boost lld bison flex openssl libxml2 >/dev/null
+		sudo pacman -S --needed --noconfirm clang binutils cmake ninja git boost lld bison flex openssl libxml2 >/dev/null
 	elif command -v dnf >/dev/null; then
-		sudo dnf install -y -q clang cmake ninja-build git boost-devel lld bison flex openssl-devel libxml2-devel \
-			>/dev/null
+		sudo dnf install -y -q clang binutils cmake ninja-build git boost-devel lld bison flex openssl-devel \
+			libxml2-devel >/dev/null
 	else
 		echo "patch-x86sim.sh: install clang, cmake, ninja, git, bison, flex and the headers of boost, OpenSSL and" \
 			"libxml2 first" >&2
@@ -386,6 +412,29 @@ fetch_darling() {
 		"$(pin "$darling" $ext/libpthread)" /include/
 }
 
+# 0052 changes how the server shares message queues with the phone's programs, which libsystem_kernel.dylib has to know
+# too: builds what 0053 puts into it from the server's sources, as $1. Where that is not possible (the library of
+# another x86Sim, a compiler whose code is too large for its place) the server gets the other patches only.
+build_client() {
+	local out=$1 f ok=1
+	rm -f "$out"
+	grep -qsE '^#define DSQ_VERSION +4$' "$DS_SRC/include/darlingserver/mach-sq.h" || return 0
+	mkdir -p "$(dirname "$out")"
+	"$PATCHES/libsystem-kernel/build.sh" "$DS_SRC" "$out" || ok=0
+	for f in "${KERNELS[@]}"; do
+		[ ! -e "$f.orig" ] || f=$f.orig
+		[ $ok = 0 ] || python3 -I "$PATCHES"/0053-*.py "$f" "$out.library" "$out" || ok=0
+	done
+	rm -f "$out.library"
+	[ $ok = 0 ] || return 0
+	[ -z "$DIST" ] || return 1
+	echo "patch-x86sim.sh: libsystem_kernel.dylib can't have 0053 here, so the server is built without 0052" >&2
+	rm -f "$out"
+	pristine "$DS_SRC"
+	mapfile -t DS_PATCHES < <(printf '%s\n' "${DS_PATCHES[@]}" | grep -v /0052-)
+	apply_patches "$DS_SRC" "${DS_PATCHES[@]}" >/dev/null
+}
+
 # --- Darling's server ---
 if [ ${#DS_PATCHES[@]} -gt 0 ]; then
 	if [ -z "$DIST" ] && [ ${#SERVERS[@]} -eq 0 ]; then
@@ -398,11 +447,16 @@ if [ ${#DS_PATCHES[@]} -gt 0 ]; then
 	if [ "$applied" = 0 ]; then
 		echo "patch-x86sim.sh: x86Sim $X86SIM_VERSION needs none of agent-sim's server fixes; using its own darlingserver"
 		restore "${SERVERS[@]}"
+		edit_kernels
 	else
+		server=$DBUILD/src/external/darlingserver/darlingserver
+		build_client "$DBUILD.client"
 		# with the flags and the install prefix of x86Sim's release build of Darling
 		build "$DBUILD" darlingserver "$PATCHES/darlingserver" -DDARLING_SRC="$SRC/external/darling" \
 			-DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_INSTALL_PREFIX=/opt/x86sim/darling
-		deliver "$DBUILD/src/external/darlingserver/darlingserver" "$DS_SHA" "${SERVERS[@]}"
+		rm -f "$server.client"
+		[ ! -f "$DBUILD.client" ] || mv "$DBUILD.client" "$server.client"
+		deliver "$server" "$DS_SHA" "${SERVERS[@]}"
 	fi
 	mark "$DS_SHA" "${SERVERS[@]}"
 fi
@@ -412,9 +466,10 @@ if [ -n "$DIST" ]; then
 	cp "$SRC/LICENSE" "$SRC/NOTICE" "$DIST/"
 	cat >"$DIST/README.md" <<-EOF
 		x86Sim $X86SIM_VERSION's ARM translator (libarm64jit.so) and Darling's server (darlingserver), built with the patches in
-		patches/x86sim. Like x86Sim they are free software under the GNU General Public License, version 3 or later (LICENSE;
-		NOTICE has the parts under other licenses). Their source is x86sim-components-source.tar.xz in the same release of
-		agent-sim; scripts/patch-x86sim.sh fetches it from x86Sim's repositories, patches and builds it.
+		patches/x86sim. darlingserver.client is code that goes with the server, for Darling's libsystem_kernel.dylib. Like
+		x86Sim they are free software under the GNU General Public License, version 3 or later (LICENSE; NOTICE has the parts
+		under other licenses). Their source is x86sim-components-source.tar.xz in the same release of agent-sim;
+		scripts/patch-x86sim.sh fetches it from x86Sim's repositories, patches and builds it.
 	EOF
 	tar -C "$ROOT/src" --exclude-vcs -cf - \
 		"x86sim-$X86SIM_VERSION"/{LICENSE,NOTICE,linux/arm64jit,external/dynarmic,external/darling} \

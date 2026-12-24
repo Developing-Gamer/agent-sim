@@ -31,5 +31,7 @@ jobs:
             echo "$libs"
             if grep 'not found' <<<"$libs"; then exit 1; fi
           done
+          # what goes with the server into libsystem_kernel.dylib
+          [ -s darlingserver.client ]
           # what x86Sim's pre-translator looks for in the translator
           nm -C libarm64jit.so | grep -w g_build

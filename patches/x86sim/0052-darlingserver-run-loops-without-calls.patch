@@ -1,0 +1,2057 @@
+darlingserver: run loops wait without a call to the server
+
+agent-sim's own change, under Darling's license (GPL-3.0-or-later). 0053 is the other half of it.
+
+In x86Sim 0.8.1 a program has the message queues of its own ports in memory it shares with the server, so that sending
+itself a message and looking for one take no call. What a run loop does around each wait still did: it puts the main
+queue's port into its port set and takes it out again, and sets its timer; and a set with one port that has no such queue
+(a connection to another program) had none either, so every wait on it was the server's.
+
+Version 4 of the format of these queues (include/darlingserver/mach-sq.h):
+
+- a port can be in several sets, and a set keeps its place in the shared memory whatever its members are: the server says
+  there when a member that has its queue in the server has a message;
+- a program takes a member out of a set, and puts it back, in the set's own slot (`hidden`). For the server the port
+  stays in the set. It takes it out for real before anything that would show the difference: another change of the sets of
+  the port, their status, an event queue on one of them, or the port leaving the shared memory;
+- the time a run loop's timer (mk_timer) expires is in the slot of its port (`timer`). No one waits on the timer's
+  behalf: the thread that next looks at the port or its set after that time puts the timer's message into the queue, and
+  a thread that waits there does so until then at most. When the port leaves the shared memory the server takes the time
+  over.
+
+As before, nothing in the server waits for the program, and what it reads from the shared memory is checked. A program
+whose library knows another version of the format uses none of these queues.
+
+A phone that plays a game made 8,960 calls a second before, and makes 2,880 now.
+
+diff --git a/duct-tape/internal-include/darlingserver/duct-tape/mach_sq.h b/duct-tape/internal-include/darlingserver/duct-tape/mach_sq.h
+index 3413972..6fa1f85 100644
+--- a/duct-tape/internal-include/darlingserver/duct-tape/mach_sq.h
++++ b/duct-tape/internal-include/darlingserver/duct-tape/mach_sq.h
+@@ -17,6 +17,7 @@ struct ipc_space;
+ struct ipc_entry;
+ struct thread;
+ struct dtape_task;
++struct waitq_set;
+ 
+ // a receive right was just created with mach_port_allocate() or mach_port_construct().
+ // puts the port in shared-queue mode if the space is the current task's, the task has a region,
+@@ -28,14 +29,27 @@ void dtape_sq_port_created(struct ipc_space* space, mach_port_name_t name);
+ void dtape_sq_set_created(struct ipc_space* space, mach_port_name_t name);
+ 
+ // ipc_pset_add(): `port` joins `pset` (both locked, no mqueue locked), before XNU links them. Both in the mode: the
+-// port becomes a member without leaving it. Otherwise the one that is in the mode leaves (the set takes all its
+-// members with it)
+-void dtape_sq_pset_add(struct ipc_pset* pset, struct ipc_port* port);
++// port becomes a member there (TRUE: undone with dtape_sq_pset_remove() if XNU then does not link them). A port that is
++// not in the mode is a member of a set that is like of any other; a port in the mode leaves it for a set that is not
++boolean_t dtape_sq_pset_add(struct ipc_pset* pset, struct ipc_port* port);
+ 
+ // ipc_pset_remove(): `port` leaves `pset` (both locked); and ipc_pset_remove_from_all(): the port leaves its sets
+ void dtape_sq_pset_remove(struct ipc_pset* pset, struct ipc_port* port);
+ void dtape_sq_port_removed_from_sets(struct ipc_port* port);
+ 
++// a set has been preposted by one of its members, which has a message in its own queue: a set in the mode is told, so
++// that a receive on it comes to the server. the waitqs of the member and of the set locked
++void dtape_sq_set_preposted(struct waitq_set* wqset);
++
++// The task can take a member of a set out of it, and put it back, without a call (see darlingserver/mach-sq.h). These
++// make the server's own view of the sets the task's, and are called before anything that depends on it:
++// for the sets of a port (port locked, mqueue not locked);
++void dtape_sq_port_flush_hidden(struct ipc_port* port);
++// for those of the receive right `name`, if it is one (nothing locked);
++void dtape_sq_name_flush_hidden(struct ipc_space* space, mach_port_name_t name);
++// for the members of a set (nothing locked, the caller has a reference)
++void dtape_sq_pset_flush_hidden(struct ipc_pset* pset);
++
+ // ipc_pset_destroy(): the set is destroyed (locked); its members stay in the mode
+ void dtape_sq_pset_destroyed(struct ipc_pset* pset);
+ 
+@@ -80,6 +94,10 @@ void dtape_sq_port_status(struct ipc_port* port, mach_port_status_t* status);
+ // the number of messages queued on a port (for darlingserver's debug listings). nothing locked
+ mach_port_msgcount_t dtape_sq_port_message_count(struct ipc_port* port);
+ 
++// (kern/mk_timer.c) `port`, a mk_timer port, has left the mode with a deadline the task kept in the region: the
++// server's timer is armed for it. port locked
++void dtape_mk_timer_resume(struct ipc_port* port, uint64_t expire_time);
++
+ // the task's audit or security token changed
+ void dtape_sq_task_tokens_changed(struct dtape_task* task);
+ 
+diff --git a/duct-tape/src/mach_sq.c b/duct-tape/src/mach_sq.c
+index 500181f..09df4ee 100644
+--- a/duct-tape/src/mach_sq.c
++++ b/duct-tape/src/mach_sq.c
+@@ -30,8 +30,16 @@
+ //   - takes the port out of the mode whenever anything else would need the queue (dtape_sq_port_leave()).
+ //     That is two fetch-or operations and a bounded walk: nothing here ever waits for the task.
+ //
+-// Locks: the port lock, then the mqueue lock, then the region lock (innermost; nothing is taken under it).
+-// Every change of a slot's queue words by the server is made with the mqueue lock held.
++// A port set in the mode stays in it whatever its members are. XNU knows every member, in the mode or not. A message
++// for a member that is not in the mode goes to that port's own queue and preposts its sets, as always, and a set in
++// the mode is told that the server has something for it (dtape_sq_set_preposted()). A receive on the set that comes
++// for it is XNU's own (sq_set_receive_preposted()).
++//
++// The task may have hidden one member of a set (see mach-sq.h). XNU still has it as a member, so the server removes
++// it before anything that would show it: sq_port_flush_hidden().
++//
++// Locks: the port lock, then the mqueue lock, then the mqueue lock of a set, then the region lock (innermost; nothing
++// is taken under it). Every change of a slot's queue words by the server is made with the mqueue lock held.
+ 
+ #include <darlingserver/duct-tape.h>
+ #include <darlingserver/duct-tape/task.h>
+@@ -67,8 +75,8 @@ typedef struct dtape_sq_slot {
+ 	uint32_t next_free;
+ 	ipc_port_t port;            // NULL while the slot is free (and for a set slot)
+ 	ipc_pset_t pset;            // a set slot: its port set; NULL otherwise
+-	// a member port: the slot of the set it is in the mode with (the set's bitmap in S says the same)
+-	struct dtape_sq_slot* set;
++	// a set slot: a member has closed for later (see `closing`), and the set's next receive moves its queue
++	bool drain;
+ 	mach_port_name_t name;      // the receive right's name
+ 	uint32_t rights;            // DSQ_RIGHT_* recorded in the name table
+ 	uint32_t tokens_published;  // token ids: published in id order, and taken in that order too
+@@ -78,6 +86,7 @@ typedef struct dtape_sq_slot {
+ 	// the words dsq_close() returned for that close (the only record of them; see mach-sq.h)
+ 	uint64_t closed_head;
+ 	uint64_t closed_deq;
++	uint64_t closed_timer;      // and the deadline it had (a mk_timer port that was armed; otherwise 0)
+ 	struct ipc_kmsg_queue tokens;
+ 	// the head seq from which on each generation of the token history was the task's for this queue: an
+ 	// INLINE message published at seq s was sent with the tokens of the mark with the largest seq <= s
+@@ -129,6 +138,46 @@ static void sq_wake(dtape_sq_region_t* region, uint64_t* word)
+ 	sq_wake_count(region, word, INT32_MAX);
+ }
+ 
++// wakes one of the task's threads that wait for a message of set slot `set`
++static void sq_wake_set(dtape_sq_region_t* region, uint32_t set)
++{
++	dsq_q_slot_t* qslot = &region->view.q->slots[set];
++
++	if (__atomic_load_n(&qslot->rcv_waiters, __ATOMIC_SEQ_CST) != 0) {
++		sq_wake_count(region, (uint64_t*) &qslot->setword, 1);
++	}
++}
++
++// for every bit i that is set in the row of `slot` in S's table of members: the members of a set slot, the sets of a
++// port slot. The server alone writes the table (with the region locked). The body may change the row
++#define SQ_FOREACH_IN_ROW(region, slot, i) \
++	for (uint32_t w_##i = 0, i; w_##i < DSQ_SET_WORDS; w_##i++) \
++		for (uint32_t b_##i = __atomic_load_n(&(region)->view.s->members[slot][w_##i], __ATOMIC_ACQUIRE); \
++		    b_##i != 0 && ((i = w_##i * 32 + (uint32_t) __builtin_ctz(b_##i)), true); b_##i &= b_##i - 1)
++
++// wakes a receiver of each set a publish on port slot `slot` was for (`set` is what dsq_publish() said)
++static void sq_wake_sets(dtape_sq_region_t* region, uint32_t slot, uint32_t set)
++{
++	if (set < DSQ_SLOTS) {
++		sq_wake_set(region, set);
++	} else if (set == DSQ_MANY) {
++		SQ_FOREACH_IN_ROW(region, slot, i) {
++			sq_wake_set(region, i);
++		}
++	}
++}
++
++// the server may have a message for the set that is in no open queue of the region (region locked)
++static void sq_set_ready_locked(dtape_sq_slot_t* set)
++{
++	dtape_sq_region_t* region = set->region;
++	uint32_t stamp = region->view.s->slots[set->index].ready;
++
++	// it keeps its place while it waits
++	dsq_set_ready(&region->view, set->index, stamp != 0 ? stamp : dsq_stamp_next(&region->view));
++	sq_wake_set(region, set->index);
++}
++
+ static void sq_close_for_later(dtape_sq_slot_t* slot);
+ 
+ // region lock held
+@@ -278,12 +327,32 @@ void dtape_sq_task_destroy(dtape_task_t* task)
+ }
+ 
+ // mk_timer ports (kernel objects whose only message is the kernel's expiry message, with one preallocated kmsg) take
+-// part: they are the timer of CF's run loops, which waits for it in a set with its other ports
++// part: they are the timer of CF's run loops, which waits for it in a set with its other ports. The task arms and
++// cancels the timer itself, and queues the message of its expiry (see darlingserver/mach-sq.h); the server's own timer
++// is only used once the port has left the mode
+ static bool sq_port_is_timer(ipc_port_t port)
+ {
+ 	return ip_is_kobject(port) && ip_kotype(port) == IKOT_TIMER;
+ }
+ 
++static inline bool sq_slot_is_timer(const dtape_sq_slot_t* slot)
++{
++	return (slot->rights & DSQ_RIGHT_NOSEND) != 0;
++}
++
++// whether a timer whose deadline is `at` has expired
++static inline bool sq_timer_expired(uint64_t at)
++{
++	return DSQ_TIMER_ARMED(at) && at <= mach_absolute_time();
++}
++
++// whether the timer of an open slot has expired without a thread of the task having seen it: XNU would have queued the
++// message
++static inline bool sq_slot_expired(dtape_sq_slot_t* slot)
++{
++	return sq_slot_is_timer(slot) && sq_timer_expired(dsq_timer_get(&slot->region->view, slot->index));
++}
++
+ static bool sq_port_eligible(ipc_port_t port)
+ {
+ 	return ip_active(port) &&
+@@ -351,6 +420,9 @@ void dtape_sq_port_created(ipc_space_t space, mach_port_name_t name)
+ 		__atomic_store_n(&sslot->gen, sslot->gen + 1, __ATOMIC_RELEASE);
+ 
+ 		epoch = dsq_slot_open(&region->view, slot->index, port->ip_messages.imq_seqno);
++		if (rights & DSQ_RIGHT_NOSEND) {
++			dsq_timer_open(&region->view, slot->index);
++		}
+ 		if (dsq_name_set(&region->view, name, slot->index, rights, epoch)) {
+ 			region->free_slot = slot->next_free;
+ 			slot->port = port;
+@@ -359,7 +431,6 @@ void dtape_sq_port_created(ipc_space_t space, mach_port_name_t name)
+ 			slot->tokens_published = 0;
+ 			slot->tokens_taken = 0;
+ 			slot->pset = NULL;
+-			slot->set = NULL;
+ 			memset(slot->token_marks, 0, sizeof(slot->token_marks));
+ 			sq_mark_tokens_locked(slot, DSQ_H_SEQ(dsq_load(&region->view.q->slots[slot->index].head)));
+ 			__atomic_store_n(&port->ip_sq, slot, __ATOMIC_RELEASE);
+@@ -367,6 +438,7 @@ void dtape_sq_port_created(ipc_space_t space, mach_port_name_t name)
+ 			// the name table is full: the port stays normal
+ 			uint64_t h, d;
+ 			dsq_close(&region->view, slot->index, &h, &d);
++			(void) dsq_timer_close(&region->view, slot->index);
+ 		}
+ 	}
+ 
+@@ -397,7 +469,10 @@ static ipc_kmsg_t sq_node_to_kmsg(dtape_sq_slot_t* slot, ipc_port_t port, uint32
+ 
+ 	if ((node.flags & DSQ_NODE_INLINE) && index < DSQ_TNODES) {
+ 		const dtape_sq_history_entry_t* tokens = sq_slot_tokens(slot, seq);
+-		if (node.size >= DSQ_MSG_MIN && node.size <= DSQ_MSG_MAX) {
++		if (sq_slot_is_timer(slot)) {
++			// an expiry: the kernel's message, whatever the node says
++			kmsg = dtape_kmsg_timer(port, TRUE);
++		} else if (node.size >= DSQ_MSG_MIN && node.size <= DSQ_MSG_MAX) {
+ 			kmsg = dtape_kmsg_from_shared(port, slot->name, node.msg, node.size,
+ 			    sq_node_made_send(&node, index), &tokens->sec_token, &tokens->audit_token);
+ 		}
+@@ -421,11 +496,38 @@ static ipc_kmsg_t sq_node_to_kmsg(dtape_sq_slot_t* slot, ipc_port_t port, uint32
+ 
+ static void sq_set_close_all_for_later(dtape_sq_slot_t* set);
+ 
++// The port in `slot` is about to close (region locked). Its messages are in no open queue then, so its sets hear before
++// that the server may have one: a thread of the task that looks for a message finds one of the two. `drain`: nothing
++// else is going to move the port's queue, so the next receive on the set does that (sq_set_drain_members())
++static void sq_tell_sets_locked(dtape_sq_slot_t* slot, bool drain)
++{
++	dtape_sq_region_t* region = slot->region;
++
++	SQ_FOREACH_IN_ROW(region, slot->index, i) {
++		dtape_sq_slot_t* set = &region->slots[i];
++		// (a set that is closing itself has all its members moved)
++		if (set->pset != NULL && !set->closing) {
++			set->drain = set->drain || drain;
++			sq_set_ready_locked(set);
++		}
++	}
++}
++
++// closes the slot of a port, and keeps what it had: the queue, and a timer's deadline
++static void sq_close_port_slot(dtape_sq_slot_t* slot)
++{
++	const dsq_view_t* view = &slot->region->view;
++
++	dsq_close(view, slot->index, &slot->closed_head, &slot->closed_deq);
++	slot->closed_timer = dsq_timer_close(view, slot->index);
++	slot->closing = true;
++}
++
+ // closes a slot without moving its queue (region locked). no publish or take succeeds afterwards;
+ // dtape_sq_port_leave_locked() moves the queue to the port later.
+-// A set slot closes with its members (sq_set_close_all_for_later()), and a member closes its set as well: a
+-// receive on the set does not look at a closed member, so with the set still in the mode the member's messages
+-// would wait unseen for the member's next server operation, and the set's receivers have to learn of the close
++// A set slot closes with its members (sq_set_close_all_for_later()). The sets of a port that closes stay open: a
++// receive on one does not look at a closed member, whose messages would wait unseen for the member's next server
++// operation, so the next receive on the set comes to the server and moves them (sq_set_drain_members())
+ static void sq_close_for_later(dtape_sq_slot_t* slot)
+ {
+ 	dtape_sq_region_t* region = slot->region;
+@@ -437,33 +539,30 @@ static void sq_close_for_later(dtape_sq_slot_t* slot)
+ 	}
+ 
+ 	__atomic_store_n(&region->view.s->slots[slot->index].close_reason, DSQ_CLOSE_OTHER, __ATOMIC_RELEASE);
+-	dsq_close(&region->view, slot->index, &slot->closed_head, &slot->closed_deq);
+-	slot->closing = true;
++	sq_tell_sets_locked(slot, true);
++	sq_close_port_slot(slot);
+ 	sq_wake(region, &qslot->head);
+ 	sq_wake(region, &qslot->deq);
+-
+-	// (the set skips members that are closing already, this one included)
+-	if (slot->set != NULL) {
+-		sq_set_close_all_for_later(slot->set);
+-	}
++	sq_wake(region, (uint64_t*) &qslot->setword);
+ }
+ 
+ // ---- port sets ------------------------------------------------------------------------------------------
+ 
+-// `member` is no longer a member of its set (region locked). The set's bitmap, the member's S fields and the
+-// server's link are cleared; the set's receivers are woken. False if a thread of the task was looking for a
+-// message in the set at that moment (see dsq_set_member_remove()): it may still take one from `member`.
+-static bool sq_member_unlink_locked(dtape_sq_slot_t* member)
++// `member` is no longer a member of any set of the region (region locked): the members table, and with it the links
++// both ways, and what the task has hidden. The sets' words change. False if a thread of the task was looking for a
++// message in one of them at that moment (see dsq_set_member_remove()): it may still take one from `member`.
++// `left`: the port only leaves the mode, and stays a member of its sets for XNU (see dsq_set_member_left())
++static bool sq_member_unlink_locked(dtape_sq_slot_t* member, bool left)
+ {
+-	dtape_sq_slot_t* set = member->set;
+ 	dtape_sq_region_t* region = member->region;
+-	bool quiet;
++	bool quiet = true;
+ 
+-	if (!set) {
+-		return true;
++	SQ_FOREACH_IN_ROW(region, member->index, i) {
++		if (!(left ? dsq_set_member_left(&region->view, i, member->index) :
++		    dsq_set_member_remove(&region->view, i, member->index))) {
++			quiet = false;
++		}
+ 	}
+-	quiet = dsq_set_member_remove(&region->view, set->index, member->index);
+-	member->set = NULL;
+ 	return quiet;
+ }
+ 
+@@ -484,14 +583,10 @@ static void sq_set_close_all_for_later(dtape_sq_slot_t* set)
+ 	set->closing = true;
+ 	sq_wake(region, (uint64_t*) &qslot->setword);
+ 
+-	for (uint32_t w = 0; w < DSQ_SET_WORDS; w++) {
+-		uint32_t bits = __atomic_load_n(&region->view.s->members[set->index][w], __ATOMIC_ACQUIRE);
+-		while (bits != 0) {
+-			dtape_sq_slot_t* member = &region->slots[w * 32 + (uint32_t) __builtin_ctz(bits)];
+-			bits &= bits - 1;
+-			if (member->port != IP_NULL && !member->closing) {
+-				sq_close_for_later(member);
+-			}
++	SQ_FOREACH_IN_ROW(region, set->index, i) {
++		dtape_sq_slot_t* member = &region->slots[i];
++		if (member->port != IP_NULL && !member->closing) {
++			sq_close_for_later(member);
+ 		}
+ 	}
+ }
+@@ -501,17 +596,13 @@ static void sq_set_finalize_locked(dtape_sq_slot_t* set)
+ {
+ 	dtape_sq_region_t* region = set->region;
+ 
+-	for (uint32_t w = 0; w < DSQ_SET_WORDS; w++) {
+-		uint32_t bits = __atomic_load_n(&region->view.s->members[set->index][w], __ATOMIC_ACQUIRE);
+-		while (bits != 0) {
+-			dtape_sq_slot_t* member = &region->slots[w * 32 + (uint32_t) __builtin_ctz(bits)];
+-			bits &= bits - 1;
+-			// a thread of the task that is taking a message from the member through the set right now would
+-			// take it after the set is gone: the member leaves the mode instead, which makes that take fail
+-			// (as an extract does, sq_pset_member_removed())
+-			if (member->set == set && !sq_member_unlink_locked(member) && !member->closing) {
+-				sq_close_for_later(member);
+-			}
++	SQ_FOREACH_IN_ROW(region, set->index, i) {
++		dtape_sq_slot_t* member = &region->slots[i];
++		// a thread of the task that is taking a message from the member through the set right now would
++		// take it after the set is gone: the member leaves the mode instead, which makes that take fail
++		// (as an extract does, dtape_sq_pset_remove())
++		if (!dsq_set_member_remove(&region->view, set->index, i) && member->port != IP_NULL && !member->closing) {
++			sq_close_for_later(member);
+ 		}
+ 	}
+ 	if (!set->closing) {
+@@ -528,10 +619,122 @@ static void sq_set_finalize_locked(dtape_sq_slot_t* set)
+ 	set->name = MACH_PORT_NULL;
+ 	set->rights = 0;
+ 	set->closing = false;
++	set->drain = false;
+ 	set->next_free = region->free_slot;
+ 	region->free_slot = set->index;
+ }
+ 
++// Removes the port for real from the sets the task has hidden it in: XNU's link, and with it the port's prepost, and
++// then the task's own mark. The port is locked, its mqueue and the region are not. False if a thread of the task may
++// still take a message of the port through one of these sets: the port then has to leave the mode.
++static bool sq_port_flush_hidden(ipc_port_t port)
++{
++	dtape_sq_slot_t* slot = sq_port_slot(port);
++	dtape_sq_region_t* region;
++	bool quiet = true;
++
++	if (!slot) {
++		return true;
++	}
++	region = slot->region;
++
++	for (;;) {
++		ipc_pset_t pset = IPS_NULL;
++
++		lck_spin_lock(&region->lock);
++		SQ_FOREACH_IN_ROW(region, slot->index, i) {
++			dtape_sq_slot_t* set = &region->slots[i];
++			// once claimed, the task can't put it back any more, and asks the server to
++			if (pset == IPS_NULL && set->pset != NULL && dsq_set_member_claim(&region->view, i, slot->index)) {
++				pset = set->pset;
++				// (a set is in its slot for as long as it has not been destroyed)
++				ips_reference(pset);
++				if (!dsq_set_member_remove(&region->view, i, slot->index)) {
++					quiet = false;
++				}
++			}
++		}
++		lck_spin_unlock(&region->lock);
++
++		if (pset == IPS_NULL) {
++			return quiet;
++		}
++		// the set is not locked: the caller may have another one locked. The reference keeps its memory, and an
++		// unlink from a set that has just been destroyed finds nothing to do
++		(void) ipc_mqueue_remove(&port->ip_messages, &pset->ips_messages);
++		ips_release(pset);
++	}
++}
++
++void dtape_sq_port_flush_hidden(ipc_port_t port)
++{
++	if (!sq_port_flush_hidden(port)) {
++		dtape_sq_port_leave(port, DSQ_CLOSE_OTHER);
++	}
++}
++
++void dtape_sq_name_flush_hidden(ipc_space_t space, mach_port_name_t name)
++{
++	ipc_port_t port;
++
++	if (space == current_space() &&
++	    !__atomic_load_n(&dtape_task_for_xnu_task(current_task())->sq_region, __ATOMIC_ACQUIRE)) {
++		return;
++	}
++	if (ipc_port_translate_receive(space, name, &port) != KERN_SUCCESS) {
++		// the call itself says what is wrong with the name
++		return;
++	}
++	dtape_sq_port_flush_hidden(port);
++	ip_unlock(port);
++}
++
++void dtape_sq_pset_flush_hidden(ipc_pset_t pset)
++{
++	dtape_sq_slot_t* set;
++	ipc_port_t port = IP_NULL;
++
++	// the set's mqueue lock keeps the region: see dtape_sq_set_preposted()
++	imq_lock(&pset->ips_messages);
++	set = sq_pset_slot(pset);
++	if (set) {
++		dtape_sq_region_t* region = set->region;
++		lck_spin_lock(&region->lock);
++		SQ_FOREACH_IN_ROW(region, set->index, i) {
++			if (port == IP_NULL && region->slots[i].port != IP_NULL && dsq_set_is_hidden(&region->view, set->index, i)) {
++				port = region->slots[i].port;
++				ip_reference(port);
++			}
++		}
++		lck_spin_unlock(&region->lock);
++	}
++	imq_unlock(&pset->ips_messages);
++
++	if (port != IP_NULL) {
++		ip_lock(port);
++		dtape_sq_port_flush_hidden(port);
++		ip_unlock(port);
++		ip_release(port);
++	}
++}
++
++void dtape_sq_set_preposted(struct waitq_set* wqset)
++{
++	// (every waitq set here is that of a port set)
++	ipc_pset_t pset = ips_from_mq((ipc_mqueue_t) wqset);
++	dtape_sq_slot_t* set = sq_pset_slot(pset);
++
++	// a set that is destroyed takes its slot's address back before it takes the lock held here to unlink its
++	// members, and its task's region is only freed after that
++	if (set) {
++		lck_spin_lock(&set->region->lock);
++		if (set->pset == pset && !set->closing) {
++			sq_set_ready_locked(set);
++		}
++		lck_spin_unlock(&set->region->lock);
++	}
++}
++
+ void dtape_sq_port_leave_locked(ipc_port_t port, uint32_t reason)
+ {
+ 	dtape_sq_slot_t* slot = sq_port_slot(port);
+@@ -540,9 +743,11 @@ void dtape_sq_port_leave_locked(ipc_port_t port, uint32_t reason)
+ 	dsq_q_slot_t* qslot;
+ 	uint16_t nodes[DSQ_NODES];
+ 	uint64_t h, d;
++	uint64_t timer;
+ 	uint32_t len, found;
+ 	mach_port_mscount_t made;
+ 	bool corrupt = false;
++	bool hidden = false;
+ 
+ 	if (!slot) {
+ 		return;
+@@ -552,20 +757,31 @@ void dtape_sq_port_leave_locked(ipc_port_t port, uint32_t reason)
+ 
+ 	lck_spin_lock(&region->lock);
+ 
+-	// a member of a set: the set can't be received on through the region without it, unless the port is
+-	// only going away (destroyed, or its receive right moves), which is a removal from the set
+-	if (slot->set != NULL && reason != DSQ_CLOSE_DESTROYED && reason != DSQ_CLOSE_MOVED) {
+-		sq_set_close_all_for_later(slot->set);
++	if (!slot->closing) {
++		// a receiver woken by the close reads the reason
++		__atomic_store_n(&region->view.s->slots[slot->index].close_reason, reason, __ATOMIC_RELEASE);
++		if (reason != DSQ_CLOSE_DESTROYED) {
++			sq_tell_sets_locked(slot, false);
++		}
++		sq_close_port_slot(slot);
+ 	}
+ 
+-	// a receiver woken by the close reads the reason
+-	if (slot->closing) {
+-		h = slot->closed_head;
+-		d = slot->closed_deq;
+-	} else {
+-		__atomic_store_n(&region->view.s->slots[slot->index].close_reason, reason, __ATOMIC_RELEASE);
+-		dsq_close(&region->view, slot->index, &h, &d);
++	// The port is about to be an ordinary member of its sets, whose messages XNU hands to any receiver of them: the
++	// sets the task has taken it out of have to lose it first. (the task can hide it no more now: see dsq_set_hide().)
++	// The port stays locked, so it stays in this state while the mqueue is not locked
++	SQ_FOREACH_IN_ROW(region, slot->index, i) {
++		hidden = hidden || dsq_set_is_hidden(&region->view, i, slot->index);
+ 	}
++	if (hidden) {
++		lck_spin_unlock(&region->lock);
++		imq_unlock(mqueue);
++		(void) sq_port_flush_hidden(port);
++		imq_lock(mqueue);
++		lck_spin_lock(&region->lock);
++	}
++
++	h = slot->closed_head;
++	d = slot->closed_deq;
+ 	// the MAKE_SEND messages dequeued so far; the ones still queued are added below
+ 	made = DSQ_D_MADE(d);
+ 
+@@ -609,6 +825,18 @@ void dtape_sq_port_leave_locked(ipc_port_t port, uint32_t reason)
+ 		mqueue->imq_msgcount++;
+ 	}
+ 
++	// a timer that has expired without a thread of the task having seen it: its message is in the queue now
++	timer = (reason == DSQ_CLOSE_DESTROYED) ? 0 : slot->closed_timer;
++	if (sq_timer_expired(timer)) {
++		ipc_kmsg_t kmsg = dtape_kmsg_timer(port, FALSE);
++		if (kmsg != IKM_NULL) {
++			ipc_kmsg_enqueue(&mqueue->imq_messages, kmsg);
++			mqueue->imq_msgcount++;
++			len++;
++		}
++		timer = 0;
++	}
++
+ 	// what the port's counts are once the queue is its own again: every message dequeued from the shared
+ 	// queue took a seqno, and every MAKE_SEND message published counts, dequeued or still queued
+ 	mqueue->imq_seqno = dsq_seqno(&region->view, slot->index, d);
+@@ -620,8 +848,9 @@ void dtape_sq_port_leave_locked(ipc_port_t port, uint32_t reason)
+ 
+ 	sq_wake(region, &qslot->head);
+ 	sq_wake(region, &qslot->deq);
++	sq_wake(region, (uint64_t*) &qslot->setword);
+ 
+-	(void) sq_member_unlink_locked(slot);
++	(void) sq_member_unlink_locked(slot, true);
+ 	dsq_name_remove(&region->view, slot->name);
+ 	slot->port = IP_NULL;
+ 	slot->name = MACH_PORT_NULL;
+@@ -633,11 +862,16 @@ void dtape_sq_port_leave_locked(ipc_port_t port, uint32_t reason)
+ 
+ 	lck_spin_unlock(&region->lock);
+ 
++	if (timer != 0) {
++		dtape_mk_timer_resume(port, timer);
++	}
++
+ 	if (len > 0 && port->ip_in_pset != 0) {
+-		// the port is in sets of XNU's: its messages are in its queue now, and the sets have to know. A thread
+-		// may already be blocked in XNU's receive on such a set (another server thread let the set leave the
+-		// mode and found nothing in it while this port's queue was being moved), so each message goes to a
+-		// waiting receiver, and the port is preposted once none is left, as ipc_mqueue_post() does
++		// the port is still a member of its sets, now as one that is not in the mode: its messages are in its own
++		// queue, and the sets have to know. A thread may already be blocked in XNU's receive on such a set (another
++		// server thread let the set leave the mode and found nothing in it while this port's queue was being
++		// moved), so each message goes to a waiting receiver, and the port is preposted once none is left, as
++		// ipc_mqueue_post() does. (a set in the mode is told by the prepost: dtape_sq_set_preposted())
+ 		ipc_mqueue_post_queued(mqueue);
+ 	}
+ }
+@@ -705,7 +939,7 @@ void dtape_sq_set_created(ipc_space_t space, mach_port_name_t name)
+ 			region->free_slot = slot->next_free;
+ 			slot->port = IP_NULL;
+ 			slot->pset = pset;
+-			slot->set = NULL;
++			slot->drain = false;
+ 			slot->name = name;
+ 			slot->rights = rights;
+ 			slot->tokens_published = 0;
+@@ -725,66 +959,69 @@ out_space:
+ }
+ 
+ // `port` and `pset` locked (ipc_pset_add(), before the link is made)
+-void dtape_sq_pset_add(ipc_pset_t pset, ipc_port_t port)
++boolean_t dtape_sq_pset_add(ipc_pset_t pset, ipc_port_t port)
+ {
+ 	dtape_sq_slot_t* pslot = sq_pset_slot(pset);
+ 	dtape_sq_slot_t* mslot = sq_port_slot(port);
+ 
+-	if (!pslot && !mslot) {
+-		return;
++	if (!mslot) {
++		// a set in the mode may have any port as a member: XNU preposts the set when the port has a message
++		return FALSE;
+ 	}
+ 
+-	if (pslot && mslot && pslot->region == mslot->region) {
++	if (pslot && pslot->region == mslot->region) {
+ 		dtape_sq_region_t* region = pslot->region;
+ 		bool joined = false;
+ 
+ 		lck_spin_lock(&region->lock);
+-		if (mslot->set == pslot) {
++		if (pslot->pset != pset) {
++			// the set has left the mode meanwhile, and its slot is free or another one's
++			lck_spin_unlock(&region->lock);
++			dtape_sq_port_leave(port, DSQ_CLOSE_OTHER);
++			return FALSE;
++		}
++		if (dsq_set_has_member(&region->view, pslot->index, mslot->index)) {
+ 			// already a member: XNU answers that
+ 			lck_spin_unlock(&region->lock);
+-			return;
++			return FALSE;
+ 		}
+-		// not a member of another set, and nothing is leaving the mode. (a thread that waits on the port itself
+-		// goes on doing so: the port's own word changes at every publish too)
+-		if (!region->poisoned && !pslot->closing && !mslot->closing && mslot->set == NULL) {
++		// (a thread that waits on the port itself, or on another set it is in, goes on doing so: their words change
++		// at every publish too)
++		if (!region->poisoned && !pslot->closing && !mslot->closing) {
+ 			dsq_set_member_add(&region->view, pslot->index, mslot->index, dsq_stamp_next(&region->view));
+-			mslot->set = pslot;
+ 			joined = true;
+ 		}
+ 		lck_spin_unlock(&region->lock);
+ 		if (joined) {
+ 			// a receiver that is waiting looks again: the port may have messages
+-			if (__atomic_load_n(&region->view.q->slots[pslot->index].rcv_waiters, __ATOMIC_ACQUIRE) != 0) {
++			if (__atomic_load_n(&region->view.q->slots[pslot->index].rcv_waiters, __ATOMIC_SEQ_CST) != 0) {
+ 				sq_wake(region, (uint64_t*) &region->view.q->slots[pslot->index].setword);
+ 			}
+-			return;
++			return TRUE;
+ 		}
+ 	}
+ 
+-	// every other combination: a set can only be received on through the region if all its members are in it
+-	if (mslot) {
+-		dtape_sq_port_leave(port, DSQ_CLOSE_OTHER);
+-	}
+-	if (pslot) {
+-		lck_spin_lock(&pslot->region->lock);
+-		sq_set_close_all_for_later(pslot);
+-		lck_spin_unlock(&pslot->region->lock);
+-	}
++	// a set that is not in the mode (or is leaving it) only sees the messages in its members' own queues
++	dtape_sq_port_leave(port, DSQ_CLOSE_OTHER);
++	return FALSE;
+ }
+ 
+-// `port` leaves its set `pslot` (the port and the set locked)
+-static void sq_pset_member_removed(ipc_port_t port, dtape_sq_slot_t* mslot, dtape_sq_slot_t* pslot)
++void dtape_sq_pset_remove(ipc_pset_t pset, ipc_port_t port)
+ {
+-	dtape_sq_region_t* region = mslot->region;
+-	bool quiet;
++	dtape_sq_slot_t* pslot = sq_pset_slot(pset);
++	dtape_sq_slot_t* mslot = sq_port_slot(port);
++	dtape_sq_region_t* region;
++	bool quiet = true;
+ 
+-	lck_spin_lock(&region->lock);
+-	if (mslot->set != pslot) {
+-		lck_spin_unlock(&region->lock);
++	if (!pslot || !mslot || pslot->region != mslot->region) {
+ 		return;
+ 	}
+-	quiet = dsq_set_member_remove(&region->view, pslot->index, mslot->index);
+-	mslot->set = NULL;
++	region = mslot->region;
++
++	lck_spin_lock(&region->lock);
++	if (pslot->pset == pset && dsq_set_has_member(&region->view, pslot->index, mslot->index)) {
++		quiet = dsq_set_member_remove(&region->view, pslot->index, mslot->index);
++	}
+ 	lck_spin_unlock(&region->lock);
+ 
+ 	if (!quiet) {
+@@ -794,29 +1031,19 @@ static void sq_pset_member_removed(ipc_port_t port, dtape_sq_slot_t* mslot, dtap
+ 	}
+ }
+ 
+-void dtape_sq_pset_remove(ipc_pset_t pset, ipc_port_t port)
+-{
+-	dtape_sq_slot_t* pslot = sq_pset_slot(pset);
+-	dtape_sq_slot_t* mslot = sq_port_slot(port);
+-
+-	if (pslot && mslot) {
+-		sq_pset_member_removed(port, mslot, pslot);
+-	}
+-}
+-
+ void dtape_sq_port_removed_from_sets(ipc_port_t port)
+ {
+ 	dtape_sq_slot_t* mslot = sq_port_slot(port);
+-	dtape_sq_slot_t* pslot;
++	bool quiet;
+ 
+ 	if (!mslot) {
+ 		return;
+ 	}
+ 	lck_spin_lock(&mslot->region->lock);
+-	pslot = mslot->set;
++	quiet = sq_member_unlink_locked(mslot, false);
+ 	lck_spin_unlock(&mslot->region->lock);
+-	if (pslot) {
+-		sq_pset_member_removed(port, mslot, pslot);
++	if (!quiet) {
++		dtape_sq_port_leave(port, DSQ_CLOSE_OTHER);
+ 	}
+ }
+ 
+@@ -829,12 +1056,14 @@ void dtape_sq_pset_destroyed(ipc_pset_t pset)
+ 	}
+ 	// the members stay in the mode as plain ports
+ 	lck_spin_lock(&pslot->region->lock);
+-	sq_set_finalize_locked(pslot);
++	if (pslot->pset == pset) {
++		sq_set_finalize_locked(pslot);
++	}
+ 	lck_spin_unlock(&pslot->region->lock);
+ }
+ 
+-// the priority of the oldest message in a closed member's queue (0 if it has none)
+-static uint32_t sq_member_closed_prio(dtape_sq_region_t* region, dtape_sq_slot_t* member)
++// the priority of the oldest message in a closed member's queue (0 if it has none); `now` is the region's stamp
++static uint32_t sq_member_closed_prio(dtape_sq_region_t* region, dtape_sq_slot_t* member, uint32_t now)
+ {
+ 	uint16_t nodes[DSQ_NODES];
+ 	uint32_t len = DSQ_LEN(member->closed_head, member->closed_deq);
+@@ -851,12 +1080,13 @@ static uint32_t sq_member_closed_prio(dtape_sq_region_t* region, dtape_sq_slot_t
+ 		return floor;
+ 	}
+ 	uint32_t run = dsq_node(&region->view, nodes[0])->run;
+-	return (run == 0 || (int32_t) (run - floor) < 0) ? floor : run;
++	return (run == 0 || dsq_stamp_older(now, run, floor)) ? floor : run;
+ }
+ 
+-// Moves the queues of the members of a set that has left the mode to their ports (the server holds no lock of any
+-// port or set), the member that was ready longest first, so that XNU's own receive on the set finds the members
+-// preposted in the order the shared queue would have served them. Then the set's slot is free.
++// Moves the queues of members that have closed to their ports (the server holds no lock of any port or set): of every
++// member when the set itself has left the mode, and otherwise of those that have closed for later
++// (sq_close_for_later()). The member that was ready longest goes first, so that XNU's own receive on the set finds the
++// members preposted in the order the shared queue would have served them. The slot of a set that has left is free then.
+ static void sq_set_drain_members(ipc_pset_t pset)
+ {
+ 	struct entry {
+@@ -867,6 +1097,7 @@ static void sq_set_drain_members(ipc_pset_t pset)
+ 	dtape_sq_slot_t* pslot = sq_pset_slot(pset);
+ 	dtape_sq_region_t* region;
+ 	uint32_t count = 0;
++	uint32_t now;
+ 
+ 	if (!pslot) {
+ 		return;
+@@ -874,31 +1105,30 @@ static void sq_set_drain_members(ipc_pset_t pset)
+ 	region = pslot->region;
+ 
+ 	lck_spin_lock(&region->lock);
+-	if (!pslot->closing) {
++	if (pslot->pset != pset || (!pslot->closing && !pslot->drain)) {
+ 		lck_spin_unlock(&region->lock);
+ 		return;
+ 	}
+-	for (uint32_t w = 0; w < DSQ_SET_WORDS; w++) {
+-		uint32_t bits = __atomic_load_n(&region->view.s->members[pslot->index][w], __ATOMIC_ACQUIRE);
+-		while (bits != 0) {
+-			dtape_sq_slot_t* member = &region->slots[w * 32 + (uint32_t) __builtin_ctz(bits)];
+-			bits &= bits - 1;
+-			if (member->port != IP_NULL) {
+-				ip_reference(member->port);
+-				members[count].port = member->port;
+-				members[count].slot = member;
+-				members[count].prio = sq_member_closed_prio(region, member);
+-				count++;
+-			}
++	pslot->drain = false;
++	// (the queues are closed: no message in them is younger)
++	now = dsq_stamp_next(&region->view);
++	SQ_FOREACH_IN_ROW(region, pslot->index, i) {
++		dtape_sq_slot_t* member = &region->slots[i];
++		if (member->port != IP_NULL && member->closing) {
++			ip_reference(member->port);
++			members[count].port = member->port;
++			members[count].slot = member;
++			members[count].prio = sq_member_closed_prio(region, member, now);
++			count++;
+ 		}
+ 	}
+ 	lck_spin_unlock(&region->lock);
+ 
+-	// insertion sort, by priority (wrapping compare)
++	// insertion sort, the oldest first (0, a member without messages, is anywhere)
+ 	for (uint32_t i = 1; i < count; i++) {
+ 		struct entry e = members[i];
+ 		uint32_t k = i;
+-		while (k > 0 && (int32_t) (e.prio - members[k - 1].prio) < 0) {
++		while (k > 0 && dsq_stamp_older(now, e.prio, members[k - 1].prio)) {
+ 			members[k] = members[k - 1];
+ 			k--;
+ 		}
+@@ -932,7 +1162,9 @@ void dtape_sq_pset_leave(ipc_pset_t pset)
+ 		return;
+ 	}
+ 	lck_spin_lock(&pslot->region->lock);
+-	sq_set_close_all_for_later(pslot);
++	if (pslot->pset == pset) {
++		sq_set_close_all_for_later(pslot);
++	}
+ 	lck_spin_unlock(&pslot->region->lock);
+ 	sq_set_drain_members(pset);
+ }
+@@ -1049,7 +1281,8 @@ boolean_t dtape_sq_mqueue_send(ipc_port_t port, ipc_kmsg_t kmsg, mach_msg_option
+ 
+ 	lck_spin_lock(&region->lock);
+ 
+-	if (region->poisoned || slot->closing) {
++	// (a mk_timer port only has the messages of its expiry in the mode, one at most)
++	if (region->poisoned || slot->closing || sq_slot_is_timer(slot)) {
+ 		goto leave;
+ 	}
+ 
+@@ -1107,9 +1340,7 @@ boolean_t dtape_sq_mqueue_send(ipc_port_t port, ipc_kmsg_t kmsg, mach_msg_option
+ 		// one message, one receiver
+ 		sq_wake_count(region, &qslot->head, 1);
+ 	}
+-	if (set != DSQ_NONE && __atomic_load_n(&region->view.q->slots[set].rcv_waiters, __ATOMIC_ACQUIRE) != 0) {
+-		sq_wake_count(region, (uint64_t*) &region->view.q->slots[set].setword, 1);
+-	}
++	sq_wake_sets(region, slot->index, set);
+ 
+ 	current_task()->messages_sent++;
+ 	*mrp = MACH_MSG_SUCCESS;
+@@ -1157,6 +1388,11 @@ static int sq_receive_node(dtape_sq_slot_t* slot, ipc_port_t port, const dsq_set
+ 	if ((flags & DSQ_NODE_TOKEN) && index >= DSQ_TNODES) {
+ 		ipc_kmsg_t first = ipc_kmsg_queue_first(&slot->tokens);
+ 		if (first == IKM_NULL) {
++			// (another thread of the server may have received the message meanwhile)
++			if (dsq_load(&qslot->deq) != d) {
++				lck_spin_unlock(&region->lock);
++				return SQ_R_RETRY;
++			}
+ 			sq_poison(region, "a token without a message");
+ 			lck_spin_unlock(&region->lock);
+ 			return SQ_R_LEAVE;
+@@ -1233,6 +1469,69 @@ static void sq_receive_wait_locally(dtape_thread_t* dthread, thread_t thread)
+ 	thread->ith_state = MACH_RCV_TIMED_OUT;
+ }
+ 
++static int sq_prepost_has_message(void* context, struct waitq* waitq, struct waitq_set* wqset)
++{
++	// as XNU's own receive goes through them (mqueue_process_prepost_receive())
++	if (ipc_kmsg_queue_empty(&((ipc_mqueue_t) waitq)->imq_messages)) {
++		return WQ_ITERATE_INVALIDATE_CONTINUE;
++	}
++	return WQ_ITERATE_BREAK;
++}
++
++// Receives a message of a member that is not in the mode, as a receive on any other set does. False if there was
++// none (any more).
++static bool sq_set_receive_preposted(ipc_mqueue_t mqueue, dtape_sq_slot_t* pslot, mach_msg_option_t option,
++    mach_msg_size_t max_size, thread_t thread)
++{
++	ipc_pset_t pset = ips_from_mq(mqueue);
++	dtape_sq_region_t* region = pslot->region;
++	wait_result_t wresult;
++	bool more;
++
++	sq_set_drain_members(pset);
++
++	imq_lock(mqueue);
++	wresult = ipc_mqueue_receive_on_thread(mqueue, option | MACH_RCV_TIMEOUT, max_size, 0, THREAD_ABORTSAFE, thread);
++	/* mqueue unlocked */
++	if (wresult != THREAD_NOT_WAITING) {
++		// the set was destroyed meanwhile
++		return false;
++	}
++
++	imq_lock(mqueue);
++	more = waitq_set_iterate_preposts(&mqueue->imq_set_queue, NULL, sq_prepost_has_message) == WQ_ITERATE_BREAK;
++	// `ready` stays until this is known: a thread of the task that looks meanwhile must not find the set empty. (No member
++	// can prepost the set while it is locked, so none of them is missed)
++	lck_spin_lock(&region->lock);
++	if (pslot->pset == pset && !pslot->closing) {
++		if (more || pslot->drain) {
++			// a new turn, behind the members that have become ready since the last one
++			dsq_set_ready(&region->view, pslot->index, dsq_stamp_next(&region->view));
++			sq_wake_set(region, pslot->index);
++		} else {
++			dsq_set_ready(&region->view, pslot->index, 0);
++		}
++	}
++	lck_spin_unlock(&region->lock);
++	imq_unlock(mqueue);
++
++	return thread->ith_state != MACH_RCV_TIMED_OUT;
++}
++
++// the port of a slot, with a reference (IP_NULL: the slot is free). nothing locked
++static ipc_port_t sq_slot_port_reference(dtape_sq_slot_t* slot)
++{
++	ipc_port_t port;
++
++	lck_spin_lock(&slot->region->lock);
++	port = slot->port;
++	if (port != IP_NULL) {
++		ip_reference(port);
++	}
++	lck_spin_unlock(&slot->region->lock);
++	return port;
++}
++
+ // ipc_mqueue_receive() on a set of the mode: the member that has been ready longest gives its first message
+ static boolean_t sq_set_receive(ipc_mqueue_t mqueue, mach_msg_option_t option, mach_msg_size_t max_size,
+     mach_msg_timeout_t rcv_timeout, thread_t thread, dtape_thread_t* dthread, bool local_wait)
+@@ -1258,8 +1557,9 @@ static boolean_t sq_set_receive(ipc_mqueue_t mqueue, mach_msg_option_t option, m
+ 		bool usable;
+ 		int result, r;
+ 
++		// (another thread of the server may have let the set leave the mode meanwhile, and its slot be free)
+ 		lck_spin_lock(&region->lock);
+-		usable = !region->poisoned && !pslot->closing;
++		usable = pslot->pset == pset && !region->poisoned && !pslot->closing;
+ 		lck_spin_unlock(&region->lock);
+ 		if (!usable) {
+ 			goto leave;
+@@ -1268,6 +1568,22 @@ static boolean_t sq_set_receive(ipc_mqueue_t mqueue, mach_msg_option_t option, m
+ 		// from here to the take, a removal of a member has to see this receive (see dsq_set_member_remove())
+ 		dsq_set_enter(&region->view, pslot->index);
+ 		result = dsq_set_select(&region->view, pslot->index, DSQ_EPOCH_ANY, &pick);
++		if (!local_wait && sq_timer_expired(pick.timer_at)) {
++			// the timer of a member has expired, and no thread of the task has seen it: the member leaves the mode,
++			// with its message
++			dsq_set_exit(&region->view, pslot->index);
++			member = &region->slots[pick.timer];
++			port = sq_slot_port_reference(member);
++			if (port != IP_NULL) {
++				ip_lock(port);
++				if (sq_port_slot(port) == member) {
++					dtape_sq_port_leave(port, DSQ_CLOSE_OTHER);
++				}
++				ip_unlock(port);
++				ip_release(port);
++			}
++			continue;
++		}
+ 		if (result == DSQ_RETRY) {
+ 			dsq_set_exit(&region->view, pslot->index);
+ 			if (++retries >= SQ_SET_RETRIES) {
+@@ -1291,17 +1607,26 @@ static boolean_t sq_set_receive(ipc_mqueue_t mqueue, mach_msg_option_t option, m
+ 		if (result != DSQ_OK) {
+ 			dsq_set_exit(&region->view, pslot->index);
+ 			lck_spin_lock(&region->lock);
+-			if (!(result == DSQ_CLOSED_Q && pslot->closing)) {
++			if (!(result == DSQ_CLOSED_Q && (pslot->closing || pslot->pset != pset))) {
+ 				sq_poison(region, result == DSQ_CLOSED_Q ? "a queue was closed by the task" : "inconsistent queue");
+ 			}
+ 			lck_spin_unlock(&region->lock);
+ 			goto leave;
+ 		}
+ 
++		if (pick.member == DSQ_NONE) {
++			dsq_set_exit(&region->view, pslot->index);
++			if (sq_set_receive_preposted(mqueue, pslot, option, max_size, thread)) {
++				return TRUE;
++			}
++			continue;
++		}
++
+ 		member = &region->slots[pick.member];
+ 		lck_spin_lock(&region->lock);
+ 		port = member->port;
+-		usable = port != IP_NULL && !member->closing && member->set == pslot;
++		usable = pslot->pset == pset && port != IP_NULL && !member->closing &&
++		    dsq_set_has_member(&region->view, pslot->index, member->index);
+ 		if (usable) {
+ 			ip_reference(port);
+ 		}
+@@ -1383,6 +1708,10 @@ boolean_t dtape_sq_mqueue_receive(ipc_mqueue_t mqueue, mach_msg_option_t option,
+ 			continue;
+ 		}
+ 		if (result == DSQ_EMPTY) {
++			if (!local_wait && sq_slot_expired(slot)) {
++				// its message is in the port's queue once the port has left the mode
++				goto leave;
++			}
+ 			if ((option & MACH_RCV_TIMEOUT) && rcv_timeout == 0) {
+ 				// XNU's own path finds the (empty) port queue and times out
+ 				goto out;
+@@ -1463,6 +1792,10 @@ void dtape_sq_port_status(ipc_port_t port, mach_port_status_t* status)
+ 	tokens = slot->tokens_published - slot->tokens_taken;
+ 	len = DSQ_LEN(h, d);
+ 
++	if (len == 0 && sq_slot_expired(slot)) {
++		// the message XNU would have queued when the timer expired
++		len = 1;
++	}
+ 	status->mps_msgcount += len;
+ 	status->mps_seqno = dsq_seqno(&region->view, slot->index, d);
+ 	// every MAKE_SEND message published so far: the dequeued ones and the queued ones
+@@ -1483,19 +1816,22 @@ mach_port_msgcount_t dtape_sq_port_message_count(ipc_port_t port)
+ 		dsq_q_slot_t* qslot = &region->view.q->slots[slot->index];
+ 		uint64_t h, d;
+ 		uint32_t len;
++		bool expired;
+ 
+ 		lck_spin_lock(&region->lock);
+ 		if (slot->closing) {
+ 			// the close changed the deq word: the queue is what the close left
+ 			h = slot->closed_head;
+ 			d = slot->closed_deq;
++			expired = sq_timer_expired(slot->closed_timer);
+ 		} else {
+ 			d = dsq_load(&qslot->deq);
+ 			h = dsq_load(&qslot->head);
++			expired = sq_slot_expired(slot);
+ 		}
+ 		lck_spin_unlock(&region->lock);
+ 		len = DSQ_LEN(h, d);
+-		count += (len > DSQ_NODES) ? DSQ_NODES : len;
++		count += (len > DSQ_NODES) ? DSQ_NODES : (len == 0 && expired) ? 1 : len;
+ 	}
+ 	return count;
+ }
+diff --git a/duct-tape/xnu/osfmk/ipc/ipc_kmsg.c b/duct-tape/xnu/osfmk/ipc/ipc_kmsg.c
+index 5c517a1..2d86c26 100644
+--- a/duct-tape/xnu/osfmk/ipc/ipc_kmsg.c
++++ b/duct-tape/xnu/osfmk/ipc/ipc_kmsg.c
+@@ -145,6 +145,7 @@
+ #include <darlingserver/duct-tape/thread.h>
+ #include <darlingserver/duct-tape/memory.h>
+ #include <darlingserver/duct-tape/mach_sq.h>
++#include <mach/mk_timer.h>
+ #endif /* __DARLING__ */
+ 
+ #include <ptrauth.h>
+@@ -2173,6 +2174,59 @@ dtape_kmsg_from_shared(
+ 	ikm_sign(kmsg);
+ 	return kmsg;
+ }
++
++/*
++ *	Routine:	dtape_kmsg_timer
++ *	Purpose:
++ *		Makes the message mk_timer_expire() sends, for a timer whose
++ *		deadline the task kept in its shared region (see
++ *		duct-tape/mach_sq.h). As there, it is the port's preallocated
++ *		kmsg, so a port has one such message at most: with that in use,
++ *		only a message the task has `queued` already gets another one.
++ *	Conditions:
++ *		The port locked, and active.
++ *	Returns:
++ *		IKM_NULL if there is nothing to add.
++ */
++ipc_kmsg_t
++dtape_kmsg_timer(
++	ipc_port_t              port,
++	boolean_t               queued)
++{
++	const mach_msg_size_t size = sizeof(mk_timer_expire_msg_t);
++	mach_msg_max_trailer_t *trailer;
++	ipc_kmsg_t kmsg = IKM_NULL;
++
++	if (IP_PREALLOC(port) && !ikm_prealloc_inuse(port->ip_premsg)) {
++		kmsg = port->ip_premsg;
++		ikm_prealloc_set_inuse(kmsg, port);
++		ikm_set_header(kmsg, NULL, size + MAX_TRAILER_SIZE);
++		ikm_qos_init(kmsg);
++	} else if (queued) {
++		kmsg = ipc_kmsg_alloc(size + MAX_TRAILER_SIZE);
++	}
++	if (kmsg == IKM_NULL) {
++		return IKM_NULL;
++	}
++
++	bzero(kmsg->ikm_header, size + MAX_TRAILER_SIZE);
++	kmsg->ikm_header->msgh_size = size;
++	kmsg->ikm_header->msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_PORT_SEND, 0);
++	kmsg->ikm_header->msgh_remote_port = port;
++
++	trailer = (mach_msg_max_trailer_t *)((vm_offset_t)kmsg->ikm_header + size);
++	trailer->msgh_sender = KERNEL_SECURITY_TOKEN;
++	trailer->msgh_audit = KERNEL_AUDIT_TOKEN;
++	trailer->msgh_trailer_type = MACH_MSG_TRAILER_FORMAT_0;
++	trailer->msgh_trailer_size = MACH_MSG_TRAILER_MINIMUM_SIZE;
++
++	/* the destination right the message carries */
++	port->ip_srights++;
++	ip_reference(port);
++
++	ikm_sign(kmsg);
++	return kmsg;
++}
+ #endif /* __DARLING__ */
+ 
+ /*
+diff --git a/duct-tape/xnu/osfmk/ipc/ipc_kmsg.h b/duct-tape/xnu/osfmk/ipc/ipc_kmsg.h
+index bb75127..fa20c70 100644
+--- a/duct-tape/xnu/osfmk/ipc/ipc_kmsg.h
++++ b/duct-tape/xnu/osfmk/ipc/ipc_kmsg.h
+@@ -283,6 +283,11 @@ extern ipc_kmsg_t dtape_kmsg_from_shared(
+ 	boolean_t               made_send,
+ 	const security_token_t  *sec_token,
+ 	const audit_token_t     *audit_token);
++
++/* Make the message of a mk_timer port's expiry, for a timer the task kept itself */
++extern ipc_kmsg_t dtape_kmsg_timer(
++	ipc_port_t              port,
++	boolean_t               queued);
+ #endif /* __DARLING__ */
+ 
+ /* Allocate a kernel message buffer and copy a kernel message to the buffer */
+diff --git a/duct-tape/xnu/osfmk/ipc/ipc_pset.c b/duct-tape/xnu/osfmk/ipc/ipc_pset.c
+index c7ce90f..e003572 100644
+--- a/duct-tape/xnu/osfmk/ipc/ipc_pset.c
++++ b/duct-tape/xnu/osfmk/ipc/ipc_pset.c
+@@ -248,13 +248,19 @@ ipc_pset_add(
+ 	require_ip_active(port);
+ 
+ #ifdef __DARLING__
+-	/* both in the mode: the port becomes a member of the set there; otherwise one of them leaves it */
+-	dtape_sq_pset_add(pset, port);
++	/* both in the mode: the port becomes a member of the set there */
++	boolean_t joined = dtape_sq_pset_add(pset, port);
+ #endif /* __DARLING__ */
+ 
+ 	kr = ipc_mqueue_add(&port->ip_messages, &pset->ips_messages,
+ 	    reserved_link, reserved_prepost);
+ 
++#ifdef __DARLING__
++	if (joined && kr != KERN_SUCCESS) {
++		dtape_sq_pset_remove(pset, port);
++	}
++#endif /* __DARLING__ */
++
+ #if DSERVER_EXTENDED_DEBUG
+ 	if (kr == KERN_SUCCESS) {
+ 		dtape_hooks->task_add_port_set_member(dtape_task_for_xnu_task(current_task())->context, (dtape_port_set_id_t)pset, (dtape_port_id_t)port);
+diff --git a/duct-tape/xnu/osfmk/ipc/mach_port.c b/duct-tape/xnu/osfmk/ipc/mach_port.c
+index 0fca212..8ea7c81 100644
+--- a/duct-tape/xnu/osfmk/ipc/mach_port.c
++++ b/duct-tape/xnu/osfmk/ipc/mach_port.c
+@@ -1411,6 +1411,11 @@ mach_port_get_set_status(
+ 		ips_reference(pset);
+ 		ips_unlock(pset);
+ 
++#ifdef __DARLING__
++		/* the task may have taken a member out of the set itself */
++		dtape_sq_pset_flush_hidden(pset);
++#endif /* __DARLING__ */
++
+ 		names = (mach_port_name_t *) addr;
+ 		maxnames = (ipc_entry_num_t)(size / sizeof(mach_port_name_t));
+ 
+@@ -1536,6 +1541,11 @@ mach_port_move_member(
+ 		return KERN_INVALID_RIGHT;
+ 	}
+ 
++#ifdef __DARLING__
++	/* the sets the task has taken it out of itself */
++	dtape_sq_name_flush_hidden(space, member);
++#endif /* __DARLING__ */
++
+ 	if (after == MACH_PORT_DEAD) {
+ 		return KERN_INVALID_RIGHT;
+ 	} else if (after == MACH_PORT_NULL) {
+@@ -1896,6 +1906,11 @@ mach_port_get_status_helper(
+ 	ipc_port_t              port,
+ 	mach_port_status_t      *statusp)
+ {
++#ifdef __DARLING__
++	/* the sets the task has taken it out of itself */
++	dtape_sq_port_flush_hidden(port);
++#endif /* __DARLING__ */
++
+ 	imq_lock(&port->ip_messages);
+ 	/* don't leak set IDs, just indicate that the port is in one or not */
+ 	statusp->mps_pset = !!(port->ip_in_pset);
+@@ -2286,6 +2301,11 @@ mach_port_insert_member(
+ 		return KERN_INVALID_RIGHT;
+ 	}
+ 
++#ifdef __DARLING__
++	/* the sets the task has taken it out of itself */
++	dtape_sq_name_flush_hidden(space, name);
++#endif /* __DARLING__ */
++
+ 	wq_link_id = waitq_link_reserve(NULL);
+ 	wq_reserved_prepost = waitq_prepost_reserve(NULL, 10,
+ 	    WAITQ_DONT_LOCK);
+@@ -2356,6 +2376,11 @@ mach_port_extract_member(
+ 		return KERN_INVALID_RIGHT;
+ 	}
+ 
++#ifdef __DARLING__
++	/* the sets the task has taken it out of itself */
++	dtape_sq_name_flush_hidden(space, name);
++#endif /* __DARLING__ */
++
+ 	kr = ipc_object_translate_two(space,
+ 	    name, MACH_PORT_RIGHT_RECEIVE, &obj,
+ 	    psname, MACH_PORT_RIGHT_PORT_SET, &psobj);
+diff --git a/duct-tape/xnu/osfmk/kern/mk_timer.c b/duct-tape/xnu/osfmk/kern/mk_timer.c
+index 68a279f..73bdc69 100644
+--- a/duct-tape/xnu/osfmk/kern/mk_timer.c
++++ b/duct-tape/xnu/osfmk/kern/mk_timer.c
+@@ -49,6 +49,7 @@
+ 
+ #ifdef __DARLING__
+ #include <darlingserver/duct-tape/mach_sq.h>
++#include <darlingserver/mach-sq.h>
+ #endif /* __DARLING__ */
+ 
+ struct mk_timer {
+@@ -288,6 +289,31 @@ mk_timer_arm_trap_internal(mach_port_name_t name, uint64_t expire_time, uint64_t
+ 	}
+ 
+ 	if (ip_kotype(port) == IKOT_TIMER) {
++#ifdef __DARLING__
++		/*
++		 * 0 (the task gives 1 for a timer that is to expire at once): a thread of the task has taken the deadline of
++		 * an expiry out of the region, and then could not queue the message. This is for the message only: another
++		 * thread may have armed the timer again since.
++		 */
++		if (expire_time == 0) {
++			ipc_kmsg_t kmsg;
++
++			dtape_sq_port_leave(port, DSQ_CLOSE_OTHER);
++			kmsg = dtape_kmsg_timer(port, FALSE);
++			if (kmsg != IKM_NULL) {
++				ipc_mqueue_t mqueue = &port->ip_messages;
++				imq_lock(mqueue);
++				ipc_kmsg_enqueue(&mqueue->imq_messages, kmsg);
++				mqueue->imq_msgcount++;
++				ipc_mqueue_post_queued(mqueue);
++				imq_unlock(mqueue);
++			}
++			ip_unlock(port);
++			return KERN_SUCCESS;
++		}
++		/* a port in shared-queue mode has its deadline in the task's region: the task asks for the server's timer */
++		dtape_sq_port_leave(port, DSQ_CLOSE_OTHER);
++#endif /* __DARLING__ */
+ 
+ 		timer = (struct mk_timer*) ip_get_kobject(port);
+ 		assert(timer != NULL);
+@@ -330,6 +356,28 @@ mk_timer_arm_trap_internal(mach_port_name_t name, uint64_t expire_time, uint64_t
+ 	return result;
+ }
+ 
++#ifdef __DARLING__
++void
++dtape_mk_timer_resume(ipc_port_t port, uint64_t expire_time)
++{
++	struct mk_timer* timer;
++
++	if (ip_kotype(port) != IKOT_TIMER) {
++		return;
++	}
++	timer = (struct mk_timer*) ip_get_kobject(port);
++	simple_lock(&timer->lock, LCK_GRP_NULL);
++	if (!timer->is_dead) {
++		timer->is_armed = TRUE;
++		if (!thread_call_enter_delayed_with_leeway(&timer->mkt_thread_call, NULL,
++		    expire_time, 0, THREAD_CALL_DELAY_USER_NORMAL)) {
++			timer->active++;
++		}
++	}
++	simple_unlock(&timer->lock);
++}
++#endif /* __DARLING__ */
++
+ kern_return_t
+ mk_timer_arm_trap(struct mk_timer_arm_trap_args *args)
+ {
+@@ -373,6 +421,9 @@ mk_timer_cancel_trap(
+ 	}
+ 
+ 	if (ip_kotype(port) == IKOT_TIMER) {
++#ifdef __DARLING__
++		dtape_sq_port_leave(port, DSQ_CLOSE_OTHER);
++#endif /* __DARLING__ */
+ 		timer = (struct mk_timer*) ip_get_kobject(port);
+ 		assert(timer != NULL);
+ 		simple_lock(&timer->lock, LCK_GRP_NULL);
+diff --git a/duct-tape/xnu/osfmk/kern/waitq.c b/duct-tape/xnu/osfmk/kern/waitq.c
+index 0c556b9..10712bf 100644
+--- a/duct-tape/xnu/osfmk/kern/waitq.c
++++ b/duct-tape/xnu/osfmk/kern/waitq.c
+@@ -94,6 +94,7 @@
+ 
+ #ifdef __DARLING__
+ #include <darlingserver/duct-tape/log.h>
++#include <darlingserver/duct-tape/mach_sq.h>
+ #define wqdbg(fmt, ...) dtape_log_debug("WQ[%s]: " fmt, __func__, ## __VA_ARGS__)
+ #define wqdbg_v(fmt, ...) wqdbg(fmt, ## __VA_ARGS__)
+ #define wqinfo(fmt, ...) dtape_log_info("WQ[%s]: " fmt, __func__, ## __VA_ARGS__)
+@@ -2150,6 +2151,10 @@ waitq_select_walk_cb(struct waitq *waitq, void *ctx,
+ 		if (waitq_set_can_prepost(wqset)) {
+ 			wq_prepost_do_post_locked(
+ 				wqset, waitq, args.reserved_preposts);
++#ifdef __DARLING__
++			/* a port set whose receivers wait in their task */
++			dtape_sq_set_preposted(wqset);
++#endif /* __DARLING__ */
+ 		} else if (waitq_set_has_prepost_hook(wqset)) {
+ 			waitq_set_prepost_hook_t *hook = wqset->wqset_prepost_hook;
+ 
+@@ -4675,7 +4680,10 @@ waitq_unlink(struct waitq *waitq, struct waitq_set *wqset)
+ {
+ 	kern_return_t kr = KERN_SUCCESS;
+ 
+-	assert(waitqs_is_set(wqset));
++	/* (dtape_sq_port_flush_hidden() has the set referenced, not locked: it may have been destroyed) */
++	if (!waitqs_is_set(wqset)) {
++		return KERN_NOT_IN_SET;
++	}
+ 
+ 	/*
+ 	 * we allow the waitq to be invalid because the caller may be trying
+diff --git a/include/darlingserver/mach-sq.h b/include/darlingserver/mach-sq.h
+index 0d09f21..35c021e 100644
+--- a/include/darlingserver/mach-sq.h
++++ b/include/darlingserver/mach-sq.h
+@@ -49,7 +49,7 @@ extern "C" {
+ #endif
+ 
+ #define DSQ_MAGIC        0x31515344u // "DSQ1"
+-#define DSQ_VERSION      3
++#define DSQ_VERSION      4
+ 
+ #define DSQ_SLOTS        512
+ #define DSQ_TNODES       1024        // nodes of the task (in Q), indices [0, DSQ_TNODES)
+@@ -59,7 +59,8 @@ extern "C" {
+ #define DSQ_NAMES        1024        // name table entries (a power of two)
+ #define DSQ_TOKEN_HISTORY 8          // audit token history entries (a power of two)
+ #define DSQ_HINTS        8           // hint ring entries per slot (a power of two)
+-#define DSQ_NONE         0xffffu     // "no node"
++#define DSQ_NONE         0xffffu     // "no node", "no set"
++#define DSQ_MANY         0xfffeu     // S slot `set_slot`: a member of more than one set
+ 
+ #define DSQ_NODE_SIZE    256
+ #define DSQ_NODE_HEADER  20
+@@ -78,7 +79,7 @@ extern "C" {
+ #define DSQ_RIGHT_SEND    0x1
+ #define DSQ_RIGHT_RECEIVE 0x2
+ #define DSQ_RIGHT_SET     0x4 // the name is a port set (with DSQ_RIGHT_RECEIVE): a set slot, no queue of its own
+-#define DSQ_RIGHT_NOSEND  0x8 // user sends to this name always go to the server (a mk_timer port)
++#define DSQ_RIGHT_NOSEND  0x8 // a mk_timer port: its deadline is in its Q slot (`timer`), and user sends to it go to the server
+ 
+ // S slot kinds
+ #define DSQ_KIND_PORT 0
+@@ -126,6 +127,23 @@ extern "C" {
+ // empty and the receive would wait, so the task waits for the queue itself
+ #define DSQ_RCV_WAIT_LOCALLY 0x7fff5351
+ 
++// Q slot `hidden`: port slot `slot`, as a slot number and a value made of the `gen` of that slot and of the set's own
++// (dsq_mark()), so that the word stands for this port in this set only, and for no other that has one of the slots later.
++// With DSQ_HIDDEN_CLAIMED the server is removing the member for real, and the task leaves the word alone
++#define DSQ_HIDDEN(slot, gen) ((((uint32_t)(gen) & 0xffffu) << 16) | ((uint32_t)(slot) + 1))
++#define DSQ_HIDDEN_CLAIMED 0x8000u
++
++// Q slot `timer`: when a mk_timer port's timer expires (CLOCK_MONOTONIC, ns). While it is not armed the word has the
++// slot's `gen`, and so does a deadline so far away that many ports may have the same one: a thread that read the word and
++// changes it after the slot was given to another port finds another value there. DSQ_TIMER_OFF: the deadline is not kept
++// here (no timer, or the port has left the mode)
++#define DSQ_TIMER_IDLE(gen)  ((uint64_t) (uint32_t) (gen))
++#define DSQ_TIMER_FAR        0x4000000000000000ull // 146 years
++#define DSQ_TIMER_NEVER(gen) (DSQ_TIMER_FAR | (uint32_t) (gen))
++#define DSQ_TIMER_OFF        0x8000000000000000ull
++#define DSQ_TIMER_ARMED(t)   ((t) > UINT32_MAX && (t) < DSQ_TIMER_OFF)
++#define DSQ_TIMER_MSG_SIZE   48 // the message of an expiry (mk_timer_expire_msg_t)
++
+ #define DSQ_ALIGN(n) __attribute__((aligned(n)))
+ 
+ // every queue word is 8-byte aligned, also on i386 (where uint64_t alone is only 4-byte aligned), so its
+@@ -179,17 +197,19 @@ typedef struct dsq_s_slot {
+ 	uint32_t close_reason; // DSQ_CLOSE_*, written before the slot closes
+ 	uint32_t gen;          // changes whenever the slot is given to another port
+ 	uint32_t seqno_base;   // the port's next seqno is the deq word's deq + this (mod 2^32)
+-	uint16_t set_slot;     // a port: the set slot it is a member of (DSQ_NONE: none)
++	uint16_t set_slot;     // a port: the set slot it is a member of (DSQ_NONE: none; DSQ_MANY: see `members`)
+ 	uint16_t kind;         // DSQ_KIND_*
+-	uint32_t floor;        // a member: its priority is at least this stamp (set when it joined the set)
+-	uint32_t pad;
++	uint32_t floor;        // a member: its priority is at least this stamp (set when it joined its first set)
++	uint32_t ready;        // a set: not 0 while the server may have a message for it that is in no queue of the
++	                       // region (a member that is not in the mode has one); a stamp, its priority
+ } DSQ_ALIGN(8) dsq_s_slot_t;
+ 
+ typedef struct dsq_s_region {
+ 	dsq_s_header_t hdr;
+ 	dsq_name_entry_t names[DSQ_NAMES];
+ 	dsq_s_slot_t slots[DSQ_SLOTS];
+-	// the members of each set slot: bit m of members[set] is set while port slot m is a member
++	// who belongs to whom. members[set slot]: bit m is set while port slot m is a member of the set.
++	// members[port slot]: bit s is set while the port is a member of set slot s
+ 	uint32_t members[DSQ_SLOTS][DSQ_SET_WORDS];
+ 	dsq_node_t nodes[DSQ_SNODES];
+ } DSQ_ALIGN(64) dsq_s_region_t;
+@@ -201,9 +221,11 @@ typedef struct dsq_q_slot {
+ 	uint32_t snd_waiters;       // senders waiting for room on the low half of `deq`
+ 	uint16_t hint[DSQ_HINTS];   // hint[seq % DSQ_HINTS] = the node published at seq (only a hint)
+ 	uint32_t setword;           // futex word of a set slot's receivers: changes at every publish on a member, at every
+-	                            // membership change and at the close
++	                            // membership change and at the close. a mk_timer port's receivers wait on theirs
+ 	uint32_t inflight;          // a set slot: threads between looking for a message and having taken it (or not)
+-	uint8_t pad[16];
++	uint32_t hidden;            // a set slot: the member the task has taken out of the set itself (DSQ_HIDDEN()); 0: none
++	uint32_t pad;
++	dsq_word_t timer;           // DSQ_TIMER_*
+ } DSQ_ALIGN(64) dsq_q_slot_t;
+ 
+ typedef struct dsq_q_region {
+@@ -260,8 +282,9 @@ static inline uint64_t dsq_load(const volatile dsq_word_t* p)
+ // `epoch`: the epoch the caller's rights belong to, or DSQ_EPOCH_ANY (server).
+ // `qlimit`: UINT32_MAX for no limit. `attempts`: 0 for no bound. On DSQ_OK, `*seq_out` (if not NULL)
+ // is the node's seq. A MAKE_SEND message is a node with DSQ_NODE_MADE_SEND: nothing else is counted here.
+-// A port that is a member of a set gives the node its ready run (a stamp), and the set's word changes after the
+-// publish: `*set_out` (if not NULL) is the set slot whose `setword` changed, whose receivers the caller wakes, or DSQ_NONE.
++// A port that is a member of a set gives the node its ready run (a stamp), and the words of all its sets change after
++// the publish: `*set_out` (if not NULL) is the set slot whose `setword` changed, DSQ_NONE, or DSQ_MANY (every set in
++// members[slot]). The caller wakes a receiver of each.
+ int dsq_publish(const dsq_view_t* v, uint32_t slot, uint32_t index, uint32_t epoch, uint32_t qlimit,
+ 		uint32_t attempts, uint32_t* seq_out, uint32_t* set_out);
+ 
+@@ -297,20 +320,40 @@ int dsq_snapshot(const dsq_view_t* v, uint32_t slot, uint32_t attempts, uint64_t
+ 		uint64_t* deq_out, uint32_t* made_queued_out);
+ 
+ // --- port sets ----------------------------------------------------------------------------------------
++//
++// A port may be a member of any number of sets. A set in the mode may have members that are not in it (a port whose
++// queue is the server's own): the server says in the set's S slot (`ready`) that one of them has a message, and a
++// receive on the set then goes to the server when it is that message's turn.
++//
++// CF's run loops take the main queue's port into their set before each wait and out of it afterwards. The task does
++// that itself: the port stays a member for the server, and the set's `hidden` word says that the task does not count
++// it as one. Only one member of a set is hidden at a time; any other change of members is the server's. The server
++// removes a hidden member for real before it does anything in which the difference would show.
+ 
++// what dsq_set_select() found: the message, and the first timer among the members
+ typedef struct dsq_set_pick {
+-	uint32_t member;  // the member's slot
++	uint32_t member;  // the member's slot; DSQ_NONE: the message is the server's (S slot `ready`), it has no node
+ 	uint64_t deq;     // its deq word (what dsq_set_take() passes to dsq_take())
+ 	uint32_t index;   // its head node
+ 	uint32_t flags;   // the node's flags, size and aux, read while deq still had that value
+ 	uint32_t size;
+ 	uint32_t aux;
+ 	uint32_t prio;
++	uint32_t set_epoch; // the epoch the set had
++	uint32_t timer;    // the member whose timer expires first (if `timer_at` is not 0), and when. it is filled in
++	uint64_t timer_at; // whatever the result is
+ } dsq_set_pick_t;
+ 
+ // The next stamp (never 0).
+ uint32_t dsq_stamp_next(const dsq_view_t* v);
+ 
++// Whether stamp `a` is older than `b`. `now` is the region's stamp, read after both: their ages are compared, not their
++// values, so that a stamp stays older than all that came after it until 2^32 have been given out.
++static inline bool dsq_stamp_older(uint32_t now, uint32_t a, uint32_t b)
++{
++	return now - a > now - b;
++}
++
+ // A thread that looks for a message in set slot `set` and may take it does so between these two calls.
+ void dsq_set_enter(const dsq_view_t* v, uint32_t set);
+ void dsq_set_exit(const dsq_view_t* v, uint32_t set);
+@@ -320,19 +363,71 @@ void dsq_set_exit(const dsq_view_t* v, uint32_t set);
+ // DSQ_CLOSED_Q / DSQ_STALE: of the set slot (`epoch` as for dsq_head()); DSQ_RETRY: a member kept changing, try again.
+ int dsq_set_select(const dsq_view_t* v, uint32_t set, uint32_t epoch, dsq_set_pick_t* pick);
+ 
+-// Takes the picked node (see dsq_take()). False: the member is not in the set any more, or the take lost.
++// Takes the picked node (see dsq_take()). False: the set is not the one that was looked at any more, the member is not
++// in it any more, or the take lost.
+ bool dsq_set_take(const dsq_view_t* v, uint32_t set, const dsq_set_pick_t* pick, bool made_send, uint32_t* seqno_out);
+ 
+-// Server only (serialized by the caller): `member` joins `set` with priority floor `floor`; the set's word changes.
++// Server only (serialized by the caller): `member` joins `set`; `floor` is its priority floor if this is its first
++// set. The set's word changes.
+ void dsq_set_member_add(const dsq_view_t* v, uint32_t set, uint32_t member, uint32_t floor);
+ 
+-// Server only: `member` leaves `set`; the set's word changes. Returns false if a thread of the task was inside its
+-// look for a message at that moment: it may still take from `member`, so the caller has to close the member's slot
+-// as well (which makes every such take fail).
++// Server only: `member` leaves `set` (hidden or not); the set's word changes. Returns false if a thread of the task
++// was inside its look for a message at that moment: it may still take from `member`, so the caller has to close the
++// member's slot as well (which makes every such take fail).
+ bool dsq_set_member_remove(const dsq_view_t* v, uint32_t set, uint32_t member);
+ 
+-// whether `member` is a member of `set`
++// Server only: the same for a port that leaves the mode but stays a member of the set. A mark of the task in `hidden`
++// that the server has not claimed is left alone: the thread that has just made it finds the port closed, takes the mark
++// back and asks the server. If it were gone, the thread would take the member for removed.
++bool dsq_set_member_left(const dsq_view_t* v, uint32_t set, uint32_t member);
++
++// Server only: whether the task has hidden `member` in `set`. True: it can't put it back itself any more, and the
++// caller removes the member for real, last with dsq_set_member_remove().
++bool dsq_set_member_claim(const dsq_view_t* v, uint32_t set, uint32_t member);
++
++// whether `member` is a member of `set` for the server, and whether the task has hidden it there
+ bool dsq_set_has_member(const dsq_view_t* v, uint32_t set, uint32_t member);
++bool dsq_set_is_hidden(const dsq_view_t* v, uint32_t set, uint32_t member);
++
++// Server only: a message for the set is in no queue of the region (`stamp`, not 0), or is there no longer (0).
++// The set's word changes when there is one.
++void dsq_set_ready(const dsq_view_t* v, uint32_t set, uint32_t stamp);
++
++// Task side: takes `member` out of `set`, or puts it back. The epochs are those of the name table entries the caller
++// looked the two up with, `gen` is the member's S slot `gen`, read before that.
++// DSQ_OK: done. After a hide no receive on the set takes a message of the member any more; after an unhide the set's
++// word has changed, and the caller wakes one of its receivers. DSQ_UNSUPPORTED: nothing was done, the server does it.
++// DSQ_RETRY (hide only): undone again, the caller wakes one of the set's receivers and then asks the server.
++int dsq_set_hide(const dsq_view_t* v, uint32_t set, uint32_t set_epoch, uint32_t member, uint32_t member_epoch,
++		uint32_t gen);
++int dsq_set_unhide(const dsq_view_t* v, uint32_t set, uint32_t set_epoch, uint32_t member, uint32_t member_epoch,
++		uint32_t gen);
++
++// --- timers ---------------------------------------------------------------------------------------------
++//
++// A mk_timer port in the mode has its deadline in its Q slot. The task arms and cancels it there. No one waits for the
++// deadline on the timer's behalf: whichever thread of the task looks at the port, or at a set it is in, after that
++// time takes the deadline out and puts the message of the expiry into the port's queue (an INLINE node with `aux` 0,
++// which stands for the kernel's tokens), and a thread that waits for one of them waits until the first deadline at
++// most. A thread that brings a deadline forward wakes them. The server takes the deadline out when the port leaves the
++// mode, and arms its own timer.
++
++// The word of `slot`: a deadline (DSQ_TIMER_ARMED()), DSQ_TIMER_IDLE() or DSQ_TIMER_OFF.
++uint64_t dsq_timer_get(const dsq_view_t* v, uint32_t slot);
++
++// Task side: replaces the word `from` with `to`. False: it is not `from` any more, and nothing was done. True: the slot
++// was still that of the port `from` was read for, and the server finds `to` when it takes the port out of the mode.
++bool dsq_timer_swap(const dsq_view_t* v, uint32_t slot, uint64_t from, uint64_t to);
++
++// Task side: the port's deadline came forward, or its queue has a message: the words of all who may wait for it change,
++// and the caller wakes them. Returns their sets, as dsq_publish() does.
++uint32_t dsq_timer_changed(const dsq_view_t* v, uint32_t slot);
++
++// Server only: a timer's slot, before its name is in the table: it can have a deadline from here on.
++void dsq_timer_open(const dsq_view_t* v, uint32_t slot);
++
++// Server only, after dsq_close(): takes the deadline out for good; 0: there was none.
++uint64_t dsq_timer_close(const dsq_view_t* v, uint32_t slot);
+ 
+ // Server only: collects the nodes [deq, seq) of a closed slot in queue order into `out` (room for
+ // DSQ_NODES entries). Returns how many it found; a node that can't be found ends the walk.
+@@ -362,9 +457,9 @@ bool dsq_slot_bump_epoch(const dsq_view_t* v, uint32_t slot, uint32_t attempts,
+ 
+ // --- name table ---------------------------------------------------------------------------------
+ 
+-// Task side: looks `name` up. Returns false if the name has no shared-mode port (or the table kept
+-// changing).
+-bool dsq_name_lookup(const dsq_view_t* v, uint32_t name, dsq_name_entry_t* out);
++// Task side: looks `name` up. DSQ_OK; DSQ_EMPTY: the name has no port or set in the mode; DSQ_CONTENDED: the server is
++// changing the table, and did not finish that in the time a thousand tries take (it has lost its CPU).
++int dsq_name_lookup(const dsq_view_t* v, uint32_t name, dsq_name_entry_t* out);
+ 
+ // Server only (serialized by the caller): adds, changes or removes the entry of `name`.
+ bool dsq_name_set(const dsq_view_t* v, uint32_t name, uint32_t slot, uint32_t rights, uint32_t epoch);
+@@ -378,8 +473,9 @@ void dsq_tokens_push(const dsq_view_t* v, const uint32_t sec_token[2], const uin
+ // Task side: the current generation.
+ uint32_t dsq_tokens_current(const dsq_view_t* v);
+ 
+-// Task side: the tokens of generation `gen`, or the current ones if it is no longer in the history.
+-void dsq_tokens_lookup(const dsq_view_t* v, uint32_t gen, uint32_t sec_token[2], uint32_t audit_token[8]);
++// Task side: the tokens of generation `gen`, or the current ones if it is no longer in the history. 0 stands for the
++// kernel's. False: the server is changing them (as DSQ_CONTENDED of dsq_name_lookup()).
++bool dsq_tokens_lookup(const dsq_view_t* v, uint32_t gen, uint32_t sec_token[2], uint32_t audit_token[8]);
+ 
+ // --- received messages -----------------------------------------------------------------------------
+ 
+diff --git a/sq/mach-sq.c b/sq/mach-sq.c
+index a4d270c..212034a 100644
+--- a/sq/mach-sq.c
++++ b/sq/mach-sq.c
+@@ -32,12 +32,16 @@ _Static_assert(sizeof(dsq_name_entry_t) == 12, "name entry size");
+ _Static_assert(sizeof(dsq_s_slot_t) == 40, "S slot size");
+ _Static_assert(sizeof(dsq_q_slot_t) == 64, "Q slot size");
+ _Static_assert(offsetof(dsq_q_slot_t, deq) == 8, "Q slot layout");
++_Static_assert(offsetof(dsq_q_slot_t, timer) == 56, "Q slot layout");
++_Static_assert(DSQ_TIMER_MSG_SIZE <= DSQ_MSG_MAX, "an expiry's message fits in a node");
+ _Static_assert(DSQ_SET_WORDS * 32 == DSQ_SLOTS, "set bitmaps cover every slot");
+ _Static_assert(DSQ_NODES < DSQ_NONE, "node indices fit in 16 bits");
+-_Static_assert(DSQ_SLOTS <= 0x10000, "slot numbers fit in 16 bits");
++_Static_assert(DSQ_SLOTS < DSQ_HIDDEN_CLAIMED, "slot numbers fit below DSQ_HIDDEN_CLAIMED");
+ 
+ #define DSQ_NAME_MASK (DSQ_NAMES - 1)
+ #define DSQ_SEQLOCK_TRIES 1000
++// how often a thread that hides a member looks whether every receive that was looking for a message is done
++#define DSQ_HIDE_SPINS 200
+ 
+ static inline void dsq_pause(void)
+ {
+@@ -74,6 +78,25 @@ uint32_t dsq_stamp_next(const dsq_view_t* v)
+ 	return s != 0 ? s : 1;
+ }
+ 
++// the words of the sets `slot` is in change; returns S slot `set_slot`
++static uint32_t dsq_change_sets(const dsq_view_t* v, uint32_t slot)
++{
++	uint32_t set = __atomic_load_n(&v->s->slots[slot].set_slot, __ATOMIC_SEQ_CST);
++
++	if (set < DSQ_SLOTS)
++		__atomic_add_fetch(&v->q->slots[set].setword, 1, __ATOMIC_SEQ_CST);
++	else if (set == DSQ_MANY)
++	{
++		for (uint32_t w = 0; w < DSQ_SET_WORDS; w++)
++		{
++			uint32_t bits = __atomic_load_n(&v->s->members[slot][w], __ATOMIC_SEQ_CST);
++			for (; bits != 0; bits &= bits - 1)
++				__atomic_add_fetch(&v->q->slots[w * 32 + (uint32_t) __builtin_ctz(bits)].setword, 1, __ATOMIC_SEQ_CST);
++		}
++	}
++	return set;
++}
++
+ int dsq_publish(const dsq_view_t* v, uint32_t slot, uint32_t index, uint32_t epoch, uint32_t qlimit,
+ 		uint32_t attempts, uint32_t* seq_out, uint32_t* set_out)
+ {
+@@ -91,7 +114,7 @@ int dsq_publish(const dsq_view_t* v, uint32_t slot, uint32_t index, uint32_t epo
+ 	for (uint32_t i = 0; attempts == 0 || i < attempts; i++)
+ 	{
+ 		// a port in a set: the message gets the ready run of its queue (below)
+-		bool in_set = __atomic_load_n(&ss->set_slot, __ATOMIC_ACQUIRE) < DSQ_SLOTS;
++		bool in_set = __atomic_load_n(&ss->set_slot, __ATOMIC_ACQUIRE) != DSQ_NONE;
+ 		// deq before head: deq only grows, so a length computed from an older deq is never too small,
+ 		// and an open head means deq was read before the slot closed
+ 		uint64_t d = (qlimit != UINT32_MAX || in_set) ? dsq_load(&qs->deq) : 0;
+@@ -143,15 +166,11 @@ int dsq_publish(const dsq_view_t* v, uint32_t slot, uint32_t index, uint32_t epo
+ 			if (seq_out != NULL)
+ 				*seq_out = seq;
+ 
+-			// the set's receivers: its word changes after the message is queued. the load is after the
++			// the sets' receivers: their words change after the message is queued. set_slot is read after the
+ 			// CAS in the total order, and a join of the server stores set_slot before it changes the word
+-			uint32_t set = __atomic_load_n(&ss->set_slot, __ATOMIC_SEQ_CST);
+-			if (set < DSQ_SLOTS)
+-			{
+-				__atomic_add_fetch(&v->q->slots[set].setword, 1, __ATOMIC_SEQ_CST);
+-				if (set_out != NULL)
+-					*set_out = set;
+-			}
++			uint32_t set = dsq_change_sets(v, slot);
++			if (set_out != NULL)
++				*set_out = set;
+ 			return DSQ_OK;
+ 		}
+ 	}
+@@ -329,11 +348,6 @@ uint32_t dsq_collect(const dsq_view_t* v, uint32_t slot, uint64_t head, uint64_t
+ 
+ // --- port sets -----------------------------------------------------------------------------------------
+ 
+-static inline bool dsq_prio_before(uint32_t a, uint32_t b)
+-{
+-	return (int32_t) (a - b) < 0;
+-}
+-
+ void dsq_set_enter(const dsq_view_t* v, uint32_t set)
+ {
+ 	__atomic_add_fetch(&v->q->slots[set].inflight, 1, __ATOMIC_SEQ_CST);
+@@ -351,8 +365,31 @@ bool dsq_set_has_member(const dsq_view_t* v, uint32_t set, uint32_t member)
+ 	return (__atomic_load_n(&v->s->members[set][member / 32], __ATOMIC_SEQ_CST) & (1u << (member % 32))) != 0;
+ }
+ 
++// the word that says that the task has taken `member` out of `set`; `gen` is the member's generation. The set's is in it
++// too: its slot may be given to another set, with the same member
++static inline uint32_t dsq_mark(const dsq_view_t* v, uint32_t set, uint32_t member, uint32_t gen)
++{
++	return DSQ_HIDDEN(member, gen + 0x9e37u * __atomic_load_n(&v->s->slots[set].gen, __ATOMIC_SEQ_CST));
++}
++
++// `hidden` is the word of `set`: whether it says that the task has taken `member` out of the set
++static inline bool dsq_hides(const dsq_view_t* v, uint32_t hidden, uint32_t set, uint32_t member)
++{
++	return (hidden & ~DSQ_HIDDEN_CLAIMED) ==
++		dsq_mark(v, set, member, __atomic_load_n(&v->s->slots[member].gen, __ATOMIC_ACQUIRE));
++}
++
++bool dsq_set_is_hidden(const dsq_view_t* v, uint32_t set, uint32_t member)
++{
++	if (set >= DSQ_SLOTS || member >= DSQ_SLOTS)
++		return false;
++	return dsq_hides(v, __atomic_load_n(&v->q->slots[set].hidden, __ATOMIC_SEQ_CST), set, member);
++}
++
+ int dsq_set_select(const dsq_view_t* v, uint32_t set, uint32_t epoch, dsq_set_pick_t* pick)
+ {
++	pick->timer = DSQ_NONE;
++	pick->timer_at = 0;
+ 	if (set >= DSQ_SLOTS)
+ 		return DSQ_CORRUPT;
+ 
+@@ -365,6 +402,24 @@ int dsq_set_select(const dsq_view_t* v, uint32_t set, uint32_t epoch, dsq_set_pi
+ 		return DSQ_CLOSED_Q;
+ 	if (epoch != DSQ_EPOCH_ANY && DSQ_H_EPOCH(h) != epoch)
+ 		return DSQ_STALE;
++	pick->set_epoch = DSQ_H_EPOCH(h);
++
++	// a message of a member that is not in the mode: only the server can receive it, in its turn
++	uint32_t ready = __atomic_load_n(&v->s->slots[set].ready, __ATOMIC_SEQ_CST);
++	if (ready != 0)
++	{
++		pick->member = DSQ_NONE;
++		pick->deq = 0;
++		pick->index = DSQ_NONE;
++		pick->flags = DSQ_NODE_TOKEN;
++		pick->size = 0;
++		pick->aux = 0;
++		pick->prio = ready;
++		found = true;
++	}
++
++	// (read after the caller has counted itself in, see dsq_set_hide())
++	uint32_t hidden = __atomic_load_n(&qs->hidden, __ATOMIC_SEQ_CST);
+ 
+ 	for (uint32_t w = 0; w < DSQ_SET_WORDS; w++)
+ 	{
+@@ -374,6 +429,16 @@ int dsq_set_select(const dsq_view_t* v, uint32_t set, uint32_t epoch, dsq_set_pi
+ 			uint32_t m = w * 32 + (uint32_t) __builtin_ctz(bits);
+ 			bits &= bits - 1;
+ 
++			if (hidden != 0 && dsq_hides(v, hidden, set, m))
++				continue;
++
++			uint64_t at = dsq_timer_get(v, m);
++			if (DSQ_TIMER_ARMED(at) && (pick->timer_at == 0 || at < pick->timer_at))
++			{
++				pick->timer = m;
++				pick->timer_at = at;
++			}
++
+ 			bool settled = false;
+ 			for (unsigned int attempt = 0; attempt < 4 && !settled; attempt++)
+ 			{
+@@ -405,8 +470,9 @@ int dsq_set_select(const dsq_view_t* v, uint32_t set, uint32_t epoch, dsq_set_pi
+ 					continue;
+ 				}
+ 
+-				uint32_t prio = (run == 0 || dsq_prio_before(run, floor)) ? floor : run;
+-				if (!found || dsq_prio_before(prio, pick->prio))
++				uint32_t now = __atomic_load_n(&v->q->stamp, __ATOMIC_SEQ_CST);
++				uint32_t prio = (run == 0 || dsq_stamp_older(now, run, floor)) ? floor : run;
++				if (!found || dsq_stamp_older(now, prio, pick->prio))
+ 				{
+ 					pick->member = m;
+ 					pick->deq = d;
+@@ -428,36 +494,186 @@ int dsq_set_select(const dsq_view_t* v, uint32_t set, uint32_t epoch, dsq_set_pi
+ 	return retry ? DSQ_RETRY : DSQ_EMPTY;
+ }
+ 
++static inline bool dsq_is_at(const dsq_view_t* v, uint32_t slot, uint32_t epoch);
++
+ bool dsq_set_take(const dsq_view_t* v, uint32_t set, const dsq_set_pick_t* pick, bool made_send, uint32_t* seqno_out)
+ {
+ 	// still a member, after the caller has counted itself in (dsq_set_enter()): a server that removed the member
+ 	// before that sees no one inside, and one that removed it later closes the member, which fails the CAS below
+ 	if (!dsq_set_has_member(v, set, pick->member))
+ 		return false;
++	// and of the set that was looked at, not of one that was given its slot meanwhile
++	if (!dsq_is_at(v, set, pick->set_epoch))
++		return false;
+ 	return dsq_take(v, pick->member, pick->deq, made_send, seqno_out);
+ }
+ 
++// the S slot `set_slot` of a port that is a member of the sets in `members[member]`
++static uint32_t dsq_member_sets(const dsq_view_t* v, uint32_t member)
++{
++	uint32_t set = DSQ_NONE;
++
++	for (uint32_t w = 0; w < DSQ_SET_WORDS; w++)
++	{
++		uint32_t bits = __atomic_load_n(&v->s->members[member][w], __ATOMIC_RELAXED);
++		if (bits == 0)
++			continue;
++		if (set != DSQ_NONE || (bits & (bits - 1)) != 0)
++			return DSQ_MANY;
++		set = w * 32 + (uint32_t) __builtin_ctz(bits);
++	}
++	return set;
++}
++
+ void dsq_set_member_add(const dsq_view_t* v, uint32_t set, uint32_t member, uint32_t floor)
+ {
++	dsq_s_slot_t* ms = &v->s->slots[member];
++
+ 	// the port's own fields first: a sender that sees the set stamps its messages above the floor, and one that
+ 	// does not leaves them with run 0, which is ordered by the floor
+-	__atomic_store_n(&v->s->slots[member].floor, floor, __ATOMIC_RELEASE);
+-	__atomic_store_n(&v->s->slots[member].set_slot, (uint16_t) set, __ATOMIC_SEQ_CST);
++	if (dsq_member_sets(v, member) == DSQ_NONE)
++		__atomic_store_n(&ms->floor, floor, __ATOMIC_RELEASE);
++	__atomic_fetch_or(&v->s->members[member][set / 32], 1u << (set % 32), __ATOMIC_SEQ_CST);
++	__atomic_store_n(&ms->set_slot, (uint16_t) dsq_member_sets(v, member), __ATOMIC_SEQ_CST);
+ 	__atomic_fetch_or(&v->s->members[set][member / 32], 1u << (member % 32), __ATOMIC_SEQ_CST);
+ 	__atomic_add_fetch(&v->q->slots[set].setword, 1, __ATOMIC_SEQ_CST);
+ }
+ 
+-bool dsq_set_member_remove(const dsq_view_t* v, uint32_t set, uint32_t member)
++// `marks`: a mark the task has made and the server has not claimed goes with the membership
++static bool dsq_member_remove(const dsq_view_t* v, uint32_t set, uint32_t member, bool marks)
+ {
++	dsq_q_slot_t* qs = &v->q->slots[set];
++	uint32_t hidden = dsq_mark(v, set, member, v->s->slots[member].gen);
++	uint32_t claimed = hidden | DSQ_HIDDEN_CLAIMED;
+ 	bool quiet;
+ 
+ 	__atomic_fetch_and(&v->s->members[set][member / 32], ~(1u << (member % 32)), __ATOMIC_SEQ_CST);
+-	quiet = __atomic_load_n(&v->q->slots[set].inflight, __ATOMIC_SEQ_CST) == 0;
+-	__atomic_store_n(&v->s->slots[member].set_slot, (uint16_t) DSQ_NONE, __ATOMIC_SEQ_CST);
+-	__atomic_add_fetch(&v->q->slots[set].setword, 1, __ATOMIC_SEQ_CST);
++	// (a thread that makes one from here on finds that the port is no member and clears it again)
++	if (marks && !__atomic_compare_exchange_n(&qs->hidden, &hidden, 0, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
++		__atomic_compare_exchange_n(&qs->hidden, &claimed, 0, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
++	quiet = __atomic_load_n(&qs->inflight, __ATOMIC_SEQ_CST) == 0;
++	__atomic_fetch_and(&v->s->members[member][set / 32], ~(1u << (set % 32)), __ATOMIC_SEQ_CST);
++	__atomic_store_n(&v->s->slots[member].set_slot, (uint16_t) dsq_member_sets(v, member), __ATOMIC_SEQ_CST);
++	__atomic_add_fetch(&qs->setword, 1, __ATOMIC_SEQ_CST);
+ 	return quiet;
+ }
+ 
++bool dsq_set_member_remove(const dsq_view_t* v, uint32_t set, uint32_t member)
++{
++	return dsq_member_remove(v, set, member, true);
++}
++
++bool dsq_set_member_left(const dsq_view_t* v, uint32_t set, uint32_t member)
++{
++	return dsq_member_remove(v, set, member, false);
++}
++
++bool dsq_set_member_claim(const dsq_view_t* v, uint32_t set, uint32_t member)
++{
++	uint32_t hidden = dsq_mark(v, set, member, v->s->slots[member].gen);
++
++	// either this or the task's dsq_set_unhide() changes the word
++	return __atomic_compare_exchange_n(&v->q->slots[set].hidden, &hidden, hidden | DSQ_HIDDEN_CLAIMED, false,
++		__ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
++}
++
++void dsq_set_ready(const dsq_view_t* v, uint32_t set, uint32_t stamp)
++{
++	__atomic_store_n(&v->s->slots[set].ready, stamp, __ATOMIC_SEQ_CST);
++	if (stamp != 0)
++		__atomic_add_fetch(&v->q->slots[set].setword, 1, __ATOMIC_SEQ_CST);
++}
++
++// whether the slot is open and still at `epoch`
++static inline bool dsq_is_at(const dsq_view_t* v, uint32_t slot, uint32_t epoch)
++{
++	uint64_t h = __atomic_load_n(&v->q->slots[slot].head, __ATOMIC_SEQ_CST);
++	return !DSQ_IS_CLOSED(h) && DSQ_H_EPOCH(h) == epoch;
++}
++
++int dsq_set_hide(const dsq_view_t* v, uint32_t set, uint32_t set_epoch, uint32_t member, uint32_t member_epoch,
++		uint32_t gen)
++{
++	dsq_q_slot_t* qs = &v->q->slots[set];
++	const uint32_t hidden = dsq_mark(v, set, member, gen);
++	uint32_t expected = 0;
++
++	// The generations in the mark were read before this, so they are those of the port and the set the names stand for.
++	// (With that of a port that was given the slot since, the mark would take the wrong port out of the set)
++	if (!dsq_is_at(v, set, set_epoch) || !dsq_is_at(v, member, member_epoch) || !dsq_set_has_member(v, set, member))
++		return DSQ_UNSUPPORTED;
++	if (!__atomic_compare_exchange_n(&qs->hidden, &expected, hidden, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
++		return DSQ_UNSUPPORTED;
++
++	// Every step of the server that ends the membership, or takes one of the two out of the mode, comes before it
++	// looks at `hidden`. So either it is seen here, or the server sees the word and removes the member itself.
++	if (dsq_is_at(v, set, set_epoch) && dsq_is_at(v, member, member_epoch) &&
++			__atomic_load_n(&v->s->slots[member].gen, __ATOMIC_SEQ_CST) == gen && dsq_set_has_member(v, set, member))
++	{
++		// a receive that counted itself in before the word changed may still take a message of the member. One that
++		// does so from now on sees the word
++		for (uint32_t i = 0; i < DSQ_HIDE_SPINS; i++)
++		{
++			if (__atomic_load_n(&qs->inflight, __ATOMIC_SEQ_CST) == 0)
++				return DSQ_OK;
++			dsq_pause();
++		}
++	}
++
++	expected = hidden;
++	if (!__atomic_compare_exchange_n(&qs->hidden, &expected, 0, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
++		return DSQ_OK; // the server is removing the member, or has done so
++	// a receiver that looked meanwhile has not seen the member's messages
++	__atomic_add_fetch(&qs->setword, 1, __ATOMIC_SEQ_CST);
++	return DSQ_RETRY;
++}
++
++int dsq_set_unhide(const dsq_view_t* v, uint32_t set, uint32_t set_epoch, uint32_t member, uint32_t member_epoch,
++		uint32_t gen)
++{
++	dsq_q_slot_t* qs = &v->q->slots[set];
++	uint32_t expected = dsq_mark(v, set, member, gen);
++
++	if (__atomic_load_n(&qs->hidden, __ATOMIC_SEQ_CST) != expected)
++		return DSQ_UNSUPPORTED;
++	// the names still stand for this port and this set. (what changes after this does so after the unhide)
++	if (!dsq_is_at(v, set, set_epoch) || !dsq_is_at(v, member, member_epoch) || !dsq_set_has_member(v, set, member))
++		return DSQ_UNSUPPORTED;
++	if (!__atomic_compare_exchange_n(&qs->hidden, &expected, 0, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
++		return DSQ_UNSUPPORTED;
++	__atomic_add_fetch(&qs->setword, 1, __ATOMIC_SEQ_CST);
++	return DSQ_OK;
++}
++
++// --- timers ----------------------------------------------------------------------------------------------
++
++uint64_t dsq_timer_get(const dsq_view_t* v, uint32_t slot)
++{
++	return __atomic_load_n(&v->q->slots[slot].timer, __ATOMIC_SEQ_CST);
++}
++
++bool dsq_timer_swap(const dsq_view_t* v, uint32_t slot, uint64_t from, uint64_t to)
++{
++	return __atomic_compare_exchange_n(&v->q->slots[slot].timer, &from, to, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
++}
++
++uint32_t dsq_timer_changed(const dsq_view_t* v, uint32_t slot)
++{
++	__atomic_add_fetch(&v->q->slots[slot].setword, 1, __ATOMIC_SEQ_CST);
++	return dsq_change_sets(v, slot);
++}
++
++void dsq_timer_open(const dsq_view_t* v, uint32_t slot)
++{
++	__atomic_store_n(&v->q->slots[slot].timer, DSQ_TIMER_IDLE(v->s->slots[slot].gen), __ATOMIC_SEQ_CST);
++}
++
++uint64_t dsq_timer_close(const dsq_view_t* v, uint32_t slot)
++{
++	uint64_t at = __atomic_exchange_n(&v->q->slots[slot].timer, DSQ_TIMER_OFF, __ATOMIC_SEQ_CST);
++	return DSQ_TIMER_ARMED(at) ? at : 0;
++}
++
+ static void dsq_push_chain(dsq_word_t* top, uint16_t* next, uint32_t first, uint32_t last)
+ {
+ 	uint64_t t = __atomic_load_n(top, __ATOMIC_ACQUIRE);
+@@ -551,6 +767,7 @@ void dsq_region_init(const dsq_view_t* v)
+ 		q->slots[i].deq = DSQ_D_MAKE(0, 0);
+ 		for (uint32_t k = 0; k < DSQ_HINTS; k++)
+ 			q->slots[i].hint[k] = DSQ_NONE;
++		q->slots[i].timer = DSQ_TIMER_OFF;
+ 		s->slots[i].set_slot = DSQ_NONE;
+ 	}
+ 
+@@ -582,7 +799,13 @@ uint32_t dsq_slot_open(const dsq_view_t* v, uint32_t slot, uint32_t seqno)
+ 	// not in a set; for a set slot the word moves on, so a stale waiter's futex word no longer matches either
+ 	__atomic_store_n(&v->s->slots[slot].set_slot, (uint16_t) DSQ_NONE, __ATOMIC_RELEASE);
+ 	__atomic_store_n(&v->s->slots[slot].floor, 0, __ATOMIC_RELAXED);
++	__atomic_store_n(&v->s->slots[slot].ready, 0, __ATOMIC_RELAXED);
+ 	__atomic_store_n(&v->s->slots[slot].kind, (uint16_t) DSQ_KIND_PORT, __ATOMIC_RELAXED);
++	for (uint32_t w = 0; w < DSQ_SET_WORDS; w++)
++		__atomic_store_n(&v->s->members[slot][w], 0, __ATOMIC_RELAXED);
++	// `hidden` stays: what is in it is the mark of a thread that is about to find that its set has left the mode, and to
++	// take it back (dsq_set_hide()). If it did not find it, it would take its member for removed. Until then the mark says
++	// nothing about a set that has this slot now
+ 	__atomic_add_fetch(&qs->setword, 1, __ATOMIC_SEQ_CST);
+ 	__atomic_store_n(&qs->deq, DSQ_D_MAKE(count, 0), __ATOMIC_RELEASE);
+ 	__atomic_store_n(&qs->head, DSQ_H_MAKE(seq, false, DSQ_NONE, epoch), __ATOMIC_RELEASE);
+@@ -615,12 +838,12 @@ static inline uint32_t dsq_name_hash(uint32_t name)
+ }
+ _Static_assert(DSQ_NAMES == 1 << 10, "dsq_name_hash() makes 10-bit hashes");
+ 
+-bool dsq_name_lookup(const dsq_view_t* v, uint32_t name, dsq_name_entry_t* out)
++int dsq_name_lookup(const dsq_view_t* v, uint32_t name, dsq_name_entry_t* out)
+ {
+ 	const dsq_s_region_t* s = v->s;
+ 
+ 	if (name == 0)
+-		return false;
++		return DSQ_EMPTY;
+ 
+ 	for (uint32_t tries = 0; tries < DSQ_SEQLOCK_TRIES; tries++)
+ 	{
+@@ -654,9 +877,9 @@ bool dsq_name_lookup(const dsq_view_t* v, uint32_t name, dsq_name_entry_t* out)
+ 
+ 		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+ 		if (__atomic_load_n(&s->hdr.names_seq, __ATOMIC_RELAXED) == s1)
+-			return found && out->slot < DSQ_SLOTS;
++			return found && out->slot < DSQ_SLOTS ? DSQ_OK : DSQ_EMPTY;
+ 	}
+-	return false;
++	return DSQ_CONTENDED;
+ }
+ 
+ static inline void dsq_names_write_begin(dsq_s_region_t* s)
+@@ -757,10 +980,20 @@ uint32_t dsq_tokens_current(const dsq_view_t* v)
+ 	return __atomic_load_n(&v->s->hdr.token_gen, __ATOMIC_ACQUIRE);
+ }
+ 
+-void dsq_tokens_lookup(const dsq_view_t* v, uint32_t gen, uint32_t sec_token[2], uint32_t audit_token[8])
++bool dsq_tokens_lookup(const dsq_view_t* v, uint32_t gen, uint32_t sec_token[2], uint32_t audit_token[8])
+ {
+ 	const dsq_s_header_t* hdr = &v->s->hdr;
+ 
++	if (gen == 0)
++	{
++		// KERNEL_SECURITY_TOKEN and KERNEL_AUDIT_TOKEN
++		sec_token[0] = 0;
++		sec_token[1] = 1;
++		for (int i = 0; i < 8; i++)
++			audit_token[i] = 0;
++		return true;
++	}
++
+ 	for (uint32_t tries = 0; tries < DSQ_SEQLOCK_TRIES; tries++)
+ 	{
+ 		uint32_t s1 = __atomic_load_n(&hdr->token_seq, __ATOMIC_ACQUIRE);
+@@ -780,8 +1013,9 @@ void dsq_tokens_lookup(const dsq_view_t* v, uint32_t gen, uint32_t sec_token[2],
+ 
+ 		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+ 		if (__atomic_load_n(&hdr->token_seq, __ATOMIC_RELAXED) == s1)
+-			return;
++			return true;
+ 	}
++	return false;
+ }
+ 
+ uint32_t dsq_trailer_size(uint32_t option)

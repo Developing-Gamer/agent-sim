@@ -311,6 +311,39 @@ Counting only phones that played, the means of the twelve runs are 20.4 fps with
 patched one. The spread between sessions is the host: with little or no steal both reach 25 to 26 fps. A phone failed
 to play in 3 of the 12 runs with x86Sim's server (and in 2 of its 4 warm-ups), and in none of the patched server's.
 
+### Run loops that wait without calls to Darling's server (Boat `large`, 8 vCPU / 16 GB, AMD EPYC)
+
+In the profile of six phones above, 28% of the busy CPU goes into system calls, nearly all of them for messages between
+a phone's programs. Counted in the server, with one phone that plays the same game at 30 fps, two of three calls to it
+were for the waits of run loops: before each one a run loop puts its main queue's port into its port set and sets its
+timer, and after it takes the port out again. Since patches 0052 and 0053 a program does that itself, in memory it
+shares with the server, and it also waits there on more of its sets.
+
+| Calls to the server in a second of the game | 0.4.0 | with 0052 and 0053 |
+|---|---|---|
+| All | 8,960 | 2,880 |
+| Ports put into a set or taken out of it | 2,660 | 0 |
+| Timers set or cancelled | 760 | 0 |
+| Receives, and looks for a message | 2,950 | 810 |
+| Sends | 1,720 | 1,150 |
+| Requests that wait for their reply, and all others | 870 | 920 |
+
+What that saves: two phones at once on one VM, one with the server and library of 0.4.0 and one with the new ones, under
+the same load. They swap after half of the run, because other guests of the host slow a phone down by up to a half.
+New as a share of old, over both halves (4 to 6 times 10 s each; the 8 minutes are 24 times 20 s, and the new one was
+ahead in each). Where there are several runs, the host was quiet in the last one (other guests took at most 8% of the
+CPU):
+
+| Load | CPU time | Kernel's part | Darling's server | Instructions | Frames per second |
+|---|---|---|---|---|---|
+| The game, four runs | 0.81, 0.84, 0.85, 0.80 | 0.69, 0.71, 0.72, 0.69 | 0.54, 0.64, 0.62, 0.57 | 0.92, 0.90, 0.90 (three runs) | 1.00, 1.05, 1.01, 1.03 |
+| The game for 8 minutes while other guests took 3 to 33% of the CPU time, not swapped | 0.85 | 0.72 | 0.66 | 0.94 | 1.07 |
+| Settings scrolling (`agent-sim scroll`), two runs | 0.96, 0.95 | 0.92, 0.89 | 0.71, 0.69 | 1.01, 0.98 | |
+| Home screen, nothing moves, two runs | 0.67, 0.80 | 0.57, 0.79 | 0.14, 0.27 | 0.83, 0.96 | |
+
+A boot takes as many instructions as before (0.42 to 0.53 million million, four boots each). A single message costs the
+same (`bench/mach-ping/run`), and setting a timer 0.06 µs instead of 8 to 10.
+
 ## Fidelity: fast and high (Zen 5 EPYC 4585PX, 8 vCPU)
 
 `agent-sim setup --fidelity high` makes a phone that looks like Apple's simulator: the iPhone 17 Pro's own 3x and every
