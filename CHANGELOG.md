@@ -1,13 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.4.1
 
 - Watching a phone (`agent-sim serve`) takes a quarter less CPU for each frame, and up to half on a busy machine: the
   colours are converted with AVX2 where the CPU has it, and no longer on four new threads for every frame. Recordings
   convert their frames the same way, and a JPEG screenshot is made in about a fifth less time. The pictures are the same.
 - A phone takes less CPU, 15 to 20% while a game plays at the same frame rate: the run loops of its programs wait
-  without asking Darling's server, which took two of three of their 9,000 calls a second. A phone that runs during the
-  next `agent-sim setup` has this once it was started again.
+  without asking Darling's server, which took two of three of their 9,000 calls a second. A phone that runs during an
+  update has this once it was started again, as `agent-sim up` does.
+- Four rare faults in the messages between a phone's programs are fixed: a program could miss a message that was there,
+  go on getting those of a port it had stopped listening to, or, when a port was closed at that moment, get a message of
+  the one that came in its place or wait for room in it.
 
 ## 0.4.0
 

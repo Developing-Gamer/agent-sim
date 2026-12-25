@@ -3,7 +3,7 @@
 # CircleCI, a shell on a self-hosted runner) runs the same ones:
 #
 #   scripts/ci-action.sh install [VERSION]   agent-sim on PATH: `source` builds this checkout (default), `latest` or a
-#                                           tag (v0.4.0) downloads a release with install.sh
+#                                           tag (v0.4.1) downloads a release with install.sh
 #   scripts/ci-action.sh cache-paths         the directories worth caching between jobs, one per line, and the key
 #   scripts/ci-action.sh prepare             x86Sim, the iOS runtime and the pool's base phone (scripts/setup-vm.sh;
 #                                           skips what a restored cache already holds)

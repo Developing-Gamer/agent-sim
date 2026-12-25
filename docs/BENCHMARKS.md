@@ -316,10 +316,10 @@ to play in 3 of the 12 runs with x86Sim's server (and in 2 of its 4 warm-ups), a
 In the profile of six phones above, 28% of the busy CPU goes into system calls, nearly all of them for messages between
 a phone's programs. Counted in the server, with one phone that plays the same game at 30 fps, two of three calls to it
 were for the waits of run loops: before each one a run loop puts its main queue's port into its port set and sets its
-timer, and after it takes the port out again. Since patches 0052 and 0053 a program does that itself, in memory it
-shares with the server, and it also waits there on more of its sets.
+timer, and after it takes the port out again. Since 0.4.1 (patches 0052 and 0053) a program does that itself, in memory
+it shares with the server, and it also waits there on more of its sets.
 
-| Calls to the server in a second of the game | 0.4.0 | with 0052 and 0053 |
+| Calls to the server in a second of the game | 0.4.0 | 0.4.1 |
 |---|---|---|
 | All | 8,960 | 2,880 |
 | Ports put into a set or taken out of it | 2,660 | 0 |
@@ -328,11 +328,11 @@ shares with the server, and it also waits there on more of its sets.
 | Sends | 1,720 | 1,150 |
 | Requests that wait for their reply, and all others | 870 | 920 |
 
-What that saves: two phones at once on one VM, one with the server and library of 0.4.0 and one with the new ones, under
-the same load. They swap after half of the run, because other guests of the host slow a phone down by up to a half.
-New as a share of old, over both halves (4 to 6 times 10 s each; the 8 minutes are 24 times 20 s, and the new one was
-ahead in each). Where there are several runs, the host was quiet in the last one (other guests took at most 8% of the
-CPU):
+What that saves: two phones at once on one VM, one with the server and library of 0.4.0 and one with those of 0.4.1,
+under the same load. They swap after half of the run, because other guests of the host slow a phone down by up to a
+half. New as a share of old, over both halves (4 to 6 times 10 s each; the 8 minutes are 24 times 20 s, and the new one
+was ahead in each). Where there are several runs, the host was quiet in the last one (other guests took at most 8% of
+the CPU):
 
 | Load | CPU time | Kernel's part | Darling's server | Instructions | Frames per second |
 |---|---|---|---|---|---|
@@ -415,7 +415,7 @@ them again). For the 2x phone at full size (804×1748):
 | Quality (luma PSNR) | 43.5 dB | 54.3 dB |
 | Conversion + encode, Zen 5 VM | | 0.9 + 8.9 ms |
 
-Since December 23 the pixel loops run with AVX2 and the bit instructions that come with it where the CPU has them,
+Since 0.4.1 the pixel loops run with AVX2 and the bit instructions that come with it where the CPU has them,
 picked at run time (`crates/agent-sim/src/wide.rs`); a 2x frame is converted on one thread instead of four and a 3x one
 on two, into planes the stream keeps. The bytes are the same. CPU time per frame or picture, old and new code in turns in
 one program, on six Boat `large` VMs (AMD Zen 4 and 5) with 4 to 15% steal; the hosts with little of it are at the low
